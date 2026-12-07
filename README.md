@@ -1,0 +1,200 @@
+# Lathe
+
+Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
+
+This repository currently contains the **control-plane foundation**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, and a React operator UI. The actual agent runtime and inference integration are deliberately not wired yet.
+
+## Current status
+
+Implemented:
+
+- Markdown PRD intake with content hashing
+- Agent templates stored as Markdown files under `agents/`
+- Locked, mandatory planner template
+- Roster configuration with a hard eight-agent ceiling
+- Per-run snapshot of effective agent templates
+- SQLite persistence for projects, runs, agents, plan versions, and events
+- Structured plan validation:
+  - unique requirement and task IDs
+  - every planned requirement mapped to work
+  - deferred requirements require an explicit reason
+  - dependency existence and cycle detection
+  - task roles must exist in the configured roster
+  - a reviewer must be present
+- Explicit design approval gate
+- Single active run across all projects
+- Stop and resume of planning/approved runs
+- Versioned plan history and append-only event log
+- Deterministic task dispatcher with dependency and concurrency tests
+- React UI for project intake, roster setup, run state, traceability review, approval, and event inspection
+
+Not implemented yet:
+
+- TensorFold or any inference integration
+- Planner conversation and question flow
+- Agent process execution, VM lifecycle, worktrees, or tool execution
+- Wiring the scheduler to real agents
+- UI editing of agent templates
+- Editable communication topology
+- SSE/WebSocket event streaming
+- Full reviewer sign-off and remediation workflow
+- Stop/edit/resume migration semantics for changed rosters or templates
+- Tailscale deployment automation
+- Authentication or multi-user access
+- Secret redaction, because no inference credentials or agent logs are stored yet
+
+## Requirements
+
+- Node.js 22 or newer
+- macOS, Linux, or another platform supported by `better-sqlite3`
+
+## Development
+
+```bash
+npm install
+npm run dev
+```
+
+The API listens on `http://127.0.0.1:4310`. Vite serves the UI on `http://127.0.0.1:5173` and proxies `/api` to the server.
+
+## Production build
+
+```bash
+npm run build
+npm start
+```
+
+The built server serves the UI and API from `http://127.0.0.1:4310`.
+
+Environment variables:
+
+| Variable           | Default         | Purpose                  |
+| ------------------ | --------------- | ------------------------ |
+| `HOST`             | `127.0.0.1`     | API bind address         |
+| `PORT`             | `4310`          | API port                 |
+| `LATHE_DB_PATH`    | `data/lathe.db` | SQLite database path     |
+| `LATHE_AGENTS_DIR` | `agents`        | Agent template directory |
+| `LATHE_STATIC_DIR` | `dist/client`   | Built UI directory       |
+
+The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
+
+## Tests and checks
+
+```bash
+npm test
+npm run typecheck
+npm run build
+npm run format:check
+```
+
+Current coverage is focused on:
+
+- plan schema and semantic validation
+- template loading, roster construction, and planner invariants
+- scheduler concurrency, dependencies, role matching, and failure propagation
+- the API lifecycle from project creation through approval
+- single-active-run enforcement
+- component behavior for roster setup, project intake, agent graph, and plan review
+
+## Agent templates
+
+Templates are Markdown files with YAML frontmatter:
+
+```markdown
+---
+key: worker
+name: Worker
+role: worker
+description: Implements scoped changes.
+locked: false
+tools:
+  - repo.read
+  - repo.write
+  - shell
+permissions:
+  - workspace.read
+  - workspace.write
+maxTurns: 80
+---
+
+System prompt goes here.
+```
+
+The planner is special:
+
+- exactly one template with `role: planner` is required
+- it must declare `locked: true`
+- a run always receives exactly one planner instance
+- it is not configurable through normal roster counts
+
+A run snapshots the effective template content, hash, tools, permissions, and source path. Later changes to `agents/` do not silently mutate an existing run snapshot.
+
+## Plan contract
+
+The server accepts a plan with this shape:
+
+```json
+{
+  "summary": "Short design summary",
+  "designMarkdown": "# Design\n\nDetails...",
+  "requirements": [
+    {
+      "id": "R-1",
+      "title": "Requirement title",
+      "source": "PRD section or source reference",
+      "disposition": "planned"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T-1",
+      "title": "Task title",
+      "description": "What to do",
+      "role": "worker",
+      "requirementIds": ["R-1"],
+      "dependsOn": [],
+      "acceptanceCriteria": ["Objective evidence"],
+      "fileScopes": ["src/example"]
+    }
+  ]
+}
+```
+
+The UI includes a temporary JSON import bridge on planning runs so the approval and traceability path can be exercised before the planner runtime exists.
+
+## Key design choices
+
+- **Planner proposes; the deterministic core schedules.** The planner may output tasks and priorities, but queueing, concurrency, retries, and state transitions live in the platform.
+- **The planner is not configurable through the normal UI.** Only a direct file edit can violate the template invariant, and the loader rejects an unlocked or missing planner.
+- **Plans are validated before storage.** A planner cannot bypass traceability, role availability, or dependency checks.
+- **Configuration is snapshotted.** Roster and template versions are frozen at run creation.
+- **One active run globally.** Draft runs can exist, but starting another run while one is active returns a conflict.
+- **Permissions are advisory.** All agents are expected to share one VM and shell identity in v1. Agent permissions describe expected behavior, not a security boundary.
+- **The user approves the design.** No execution should begin before explicit plan approval, and the user remains the final authority on completion.
+
+## Project layout
+
+```text
+agents/                 Editable Markdown agent templates
+src/shared/             Plan schemas, statuses, shared API types
+src/server/domain/      Plan validation, templates, roster, scheduler
+src/server/persistence/ SQLite schema and store
+src/server/services/    Run lifecycle and approval logic
+src/server/routes.ts    Fastify API
+src/client/             React operator UI
+src/test/               Client test setup
+```
+
+## Open design work
+
+The next engineering pass should resolve and implement:
+
+1. Agent runtime and TensorFold session management
+2. Planner chat, persisted conversation, and blocking questions
+3. Scheduler-to-runtime integration, retries, and task evidence
+4. Reviewer gate, remediation limits, and escalation rules
+5. Stop/edit/resume migration for changed templates and rosters
+6. Communication topology: advisory messaging versus control-plane delegation
+7. VM lifecycle, worktree creation, and environment constraints
+8. Real-time event streaming and log redaction
+9. Tailscale-only deployment packaging

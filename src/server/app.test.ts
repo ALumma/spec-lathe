@@ -1,0 +1,298 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { PlanContent } from '../shared/plan';
+import { buildApp } from './app';
+
+function templateMarkdown(options: {
+  key: string;
+  name: string;
+  role: string;
+  locked?: boolean;
+}): string {
+  return `---
+key: ${options.key}
+name: ${options.name}
+role: ${options.role}
+description: Test template
+locked: ${options.locked ?? false}
+tools:
+  - shell
+permissions:
+  - workspace.read
+maxTurns: 30
+---
+
+You are the ${options.name} in a test run.
+`;
+}
+
+function plan(): PlanContent {
+  return {
+    summary: 'Build a project intake flow with an approval gate.',
+    designMarkdown: '# Design\n\nUse SQLite for state and validate plans before approval.',
+    requirements: [
+      {
+        id: 'R-1',
+        title: 'Save a PRD',
+        source: 'PRD §1',
+        disposition: 'planned',
+      },
+      {
+        id: 'R-2',
+        title: 'Require design approval',
+        source: 'PRD §2',
+        disposition: 'planned',
+      },
+    ],
+    tasks: [
+      {
+        id: 'T-1',
+        title: 'Implement intake',
+        description: 'Persist the project and expose a run.',
+        role: 'worker',
+        requirementIds: ['R-1'],
+        dependsOn: [],
+        acceptanceCriteria: ['The project and run can be fetched'],
+        fileScopes: ['src/server'],
+      },
+      {
+        id: 'T-2',
+        title: 'Verify approval gate',
+        description: 'Review the requirement traceability and approval behavior.',
+        role: 'reviewer',
+        requirementIds: ['R-2'],
+        dependsOn: ['T-1'],
+        acceptanceCriteria: ['Execution cannot begin before approval'],
+        fileScopes: [],
+      },
+    ],
+  };
+}
+
+describe('control-plane API', () => {
+  let app: FastifyInstance;
+  let agentsDir: string;
+
+  beforeAll(async () => {
+    agentsDir = await mkdtemp(join(tmpdir(), 'lathe-api-agents-'));
+    await Promise.all([
+      writeFile(
+        join(agentsDir, 'planner.md'),
+        templateMarkdown({ key: 'planner', name: 'Planner', role: 'planner', locked: true }),
+      ),
+      writeFile(
+        join(agentsDir, 'worker.md'),
+        templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+      ),
+      writeFile(
+        join(agentsDir, 'reviewer.md'),
+        templateMarkdown({ key: 'reviewer', name: 'Reviewer', role: 'reviewer' }),
+      ),
+      writeFile(
+        join(agentsDir, 'tester.md'),
+        templateMarkdown({ key: 'tester', name: 'Tester', role: 'tester' }),
+      ),
+    ]);
+  });
+
+  afterAll(async () => {
+    await rm(agentsDir, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    app = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+    });
+    await app.ready();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  async function createProject(name = 'Test project') {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name, prdMarkdown: '# PRD\n\nBuild a thing.' },
+    });
+    expect(response.statusCode).toBe(201);
+    return response.json().project as { id: string; name: string; prdHash: string };
+  }
+
+  async function createRun(projectId: string, agentCounts: Record<string, number> = {}) {
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/runs`,
+      payload: { agentCounts },
+    });
+    expect(response.statusCode).toBe(201);
+    return response.json() as {
+      run: { id: string; status: string };
+      roster: { id: string; role: string; name: string }[];
+    };
+  }
+
+  it('reports health and lists the locked planner template', async () => {
+    const health = await app.inject({ method: 'GET', url: '/api/health' });
+    expect(health.statusCode).toBe(200);
+    expect(health.json()).toMatchObject({ status: 'ok', service: 'lathe' });
+
+    const templates = await app.inject({ method: 'GET', url: '/api/templates' });
+    expect(templates.statusCode).toBe(200);
+    const planner = templates
+      .json()
+      .templates.find((template: { role: string }) => template.role === 'planner');
+    expect(planner).toMatchObject({ key: 'planner', locked: true });
+  });
+
+  it('runs the full project, plan review, and approval flow', async () => {
+    const project = await createProject();
+    expect(project.prdHash).toHaveLength(64);
+
+    const created = await createRun(project.id, { worker: 1, reviewer: 1, tester: 1 });
+    expect(created.run.status).toBe('draft');
+    expect(created.roster).toHaveLength(4);
+    expect(created.roster.map((agent) => agent.name)).toContain('Planner');
+
+    const started = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/start`,
+    });
+    expect(started.statusCode).toBe(200);
+    expect(started.json().run.status).toBe('planning');
+
+    const invalid = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${created.run.id}/plan`,
+      payload: { ...plan(), requirements: [] },
+    });
+    expect(invalid.statusCode).toBe(422);
+    expect(invalid.json().error.code).toBe('PLAN_INVALID');
+
+    const submitted = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${created.run.id}/plan`,
+      payload: plan(),
+    });
+    expect(submitted.statusCode).toBe(200);
+    const submittedBody = submitted.json();
+    expect(submittedBody.run.status).toBe('plan_review');
+    expect(submittedBody.plan.version).toBe(1);
+    expect(submittedBody.plan.tasks).toHaveLength(2);
+
+    const approved = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/approve`,
+    });
+    expect(approved.statusCode).toBe(200);
+    const approvedBody = approved.json();
+    expect(approvedBody.run.status).toBe('approved');
+    expect(approvedBody.run.approvedPlanVersion).toBe(1);
+    expect(approvedBody.run.designApprovedAt).toBeTruthy();
+
+    const events = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${created.run.id}/events?after=0`,
+    });
+    const eventTypes = events.json().events.map((event: { type: string }) => event.type);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining(['run.created', 'run.started', 'plan.submitted', 'plan.approved']),
+    );
+  });
+
+  it('allows only one active run across projects', async () => {
+    const firstProject = await createProject('First');
+    const firstRun = await createRun(firstProject.id, { reviewer: 1, worker: 1 });
+    const firstStart = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${firstRun.run.id}/start`,
+    });
+    expect(firstStart.statusCode).toBe(200);
+
+    const secondProject = await createProject('Second');
+    const secondRun = await createRun(secondProject.id, { reviewer: 1, worker: 1 });
+    const blocked = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${secondRun.run.id}/start`,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().error.code).toBe('PROJECT_ALREADY_ACTIVE');
+
+    const stopped = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${firstRun.run.id}/stop`,
+    });
+    expect(stopped.statusCode).toBe(200);
+
+    const secondStart = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${secondRun.run.id}/start`,
+    });
+    expect(secondStart.statusCode).toBe(200);
+  });
+
+  it('resumes a stopped approved run at its approval gate', async () => {
+    const project = await createProject();
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/start` });
+    await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${created.run.id}/plan`,
+      payload: plan(),
+    });
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/approve` });
+
+    const stopped = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/stop`,
+    });
+    expect(stopped.statusCode).toBe(200);
+    expect(stopped.json().run.status).toBe('stopped');
+
+    const resumed = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/resume`,
+    });
+    expect(resumed.statusCode).toBe(200);
+    expect(resumed.json().run.status).toBe('approved');
+
+    const active = await app.inject({ method: 'GET', url: '/api/active-run' });
+    expect(active.json().run.id).toBe(created.run.id);
+  });
+
+  it('rejects a plan whose tasks need unconfigured roles', async () => {
+    const project = await createProject();
+    const created = await createRun(project.id, {});
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/start` });
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${created.run.id}/plan`,
+      payload: plan(),
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(
+      response.json().error.details.issues.map((issue: { code: string }) => issue.code),
+    ).toEqual(expect.arrayContaining(['NO_REVIEWER_AGENT', 'TASK_ROLE_UNAVAILABLE']));
+  });
+
+  it('returns structured errors for invalid requests and missing entities', async () => {
+    const invalid = await app.inject({ method: 'POST', url: '/api/projects', payload: {} });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json().error.code).toBe('INVALID_REQUEST');
+
+    const missing = await app.inject({
+      method: 'GET',
+      url: '/api/projects/00000000-0000-4000-8000-000000000000',
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error.code).toBe('PROJECT_NOT_FOUND');
+  });
+});

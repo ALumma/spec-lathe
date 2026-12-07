@@ -1,0 +1,427 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { PlanContent } from '../shared/plan';
+import { isActiveRunStatus } from '../shared/status';
+import type {
+  AgentTemplateSummary,
+  CreateProjectInput,
+  Project,
+  ProjectDetail,
+  Run,
+  RunDetail,
+} from '../shared/types';
+import { api, ApiRequestError } from './api';
+import { ProjectForm } from './components/ProjectForm';
+import { RosterBuilder } from './components/RosterBuilder';
+import { RunWorkspace } from './components/RunWorkspace';
+
+function formatError(error: unknown): string {
+  if (error instanceof ApiRequestError) {
+    const details = error.details as { issues?: { message?: string }[] } | undefined;
+    const issues = details?.issues
+      ?.map((issue) => issue.message)
+      .filter((message): message is string => Boolean(message));
+    return issues && issues.length > 0 ? `${error.message}: ${issues.join(' ')}` : error.message;
+  }
+  return error instanceof Error ? error.message : 'Something went wrong.';
+}
+
+function defaultCounts(templates: AgentTemplateSummary[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const template of templates) {
+    if (template.role === 'planner' || template.locked) continue;
+    counts[template.key] =
+      template.role === 'worker'
+        ? 2
+        : template.role === 'reviewer' || template.role === 'tester'
+          ? 1
+          : 0;
+  }
+  return counts;
+}
+
+function plannerAgentId(detail: RunDetail): string | null {
+  return (
+    detail.roster.find((agent) => agent.role === 'planner')?.id ?? detail.roster[0]?.id ?? null
+  );
+}
+
+export default function App() {
+  const [templates, setTemplates] = useState<AgentTemplateSummary[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
+  const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const initialize = async () => {
+      try {
+        const [templateResponse, projectResponse, activeResponse] = await Promise.all([
+          api.listTemplates(),
+          api.listProjects(),
+          api.getActiveRun(),
+        ]);
+        if (cancelled) return;
+
+        setTemplates(templateResponse.templates);
+        setProjects(projectResponse.projects);
+        setCounts(defaultCounts(templateResponse.templates));
+
+        const projectId = activeResponse.run?.projectId ?? projectResponse.projects[0]?.id ?? null;
+        setSelectedProjectId(projectId);
+      } catch (caught) {
+        if (!cancelled) setError(formatError(caught));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    void initialize();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedProjectId) {
+      setProjectDetail(null);
+      setRunDetail(null);
+      setSelectedAgentId(null);
+      return;
+    }
+
+    let cancelled = false;
+    setProjectDetail(null);
+    setRunDetail(null);
+    setSelectedAgentId(null);
+
+    const loadProject = async () => {
+      try {
+        const detail = await api.getProject(selectedProjectId);
+        if (cancelled) return;
+        setProjectDetail(detail);
+
+        const active = detail.runs.find((run) => isActiveRunStatus(run.status));
+        const target = active ?? detail.runs[0];
+        if (target) {
+          const run = await api.getRun(target.id);
+          if (cancelled) return;
+          setRunDetail(run);
+          setSelectedAgentId(plannerAgentId(run));
+        }
+      } catch (caught) {
+        if (!cancelled) setError(formatError(caught));
+      }
+    };
+
+    void loadProject();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedProjectId]);
+
+  const selectedProject =
+    projectDetail?.project ?? projects.find((p) => p.id === selectedProjectId);
+
+  const totalAgents = useMemo(
+    () => 1 + Object.values(counts).reduce((sum, count) => sum + count, 0),
+    [counts],
+  );
+
+  const replaceRun = useCallback((run: Run) => {
+    setProjectDetail((current) =>
+      current
+        ? {
+            ...current,
+            runs: current.runs.some((candidate) => candidate.id === run.id)
+              ? current.runs.map((candidate) => (candidate.id === run.id ? run : candidate))
+              : [run, ...current.runs],
+          }
+        : current,
+    );
+  }, []);
+
+  const refreshRun = useCallback(
+    async (runId: string) => {
+      const detail = await api.getRun(runId);
+      setRunDetail(detail);
+      setSelectedAgentId((current) => current ?? plannerAgentId(detail));
+      replaceRun(detail.run);
+      return detail;
+    },
+    [replaceRun],
+  );
+
+  const handleCreateProject = async (input: CreateProjectInput) => {
+    setBusy('project');
+    setError(null);
+    setNotice(null);
+    try {
+      const { project } = await api.createProject(input);
+      setProjects((current) => [project, ...current]);
+      setSelectedProjectId(project.id);
+      setNotice('Project saved. Configure the roster, then create a run.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCreateRun = async () => {
+    if (!selectedProjectId) return;
+    setBusy('run');
+    setError(null);
+    setNotice(null);
+    try {
+      const { run } = await api.createRun(selectedProjectId, { agentCounts: counts });
+      const detail = await refreshRun(run.id);
+      setSelectedAgentId(plannerAgentId(detail));
+      setNotice('Run created with an immutable roster snapshot. Start planning when ready.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const withRunAction = async (label: string, action: () => Promise<Run>) => {
+    setBusy(label);
+    setError(null);
+    setNotice(null);
+    try {
+      const run = await action();
+      await refreshRun(run.id);
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePlan = async (plan: PlanContent) => {
+    if (!runDetail) return;
+    setBusy('plan');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.submitPlan(runDetail.run.id, plan);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setNotice('Plan validated and stored. Review the traceability matrix before approving.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleApprove = async () => {
+    if (!runDetail) return;
+    setBusy('approve');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.approvePlan(runDetail.run.id);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setSelectedAgentId((current) => current ?? plannerAgentId(detail));
+      setNotice('Design approved. Execution remains stopped at the foundation boundary.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="brand">
+          <span className="brand__mark" aria-hidden="true">
+            L
+          </span>
+          <div>
+            <h1>Lathe</h1>
+            <p>Local-first software orchestration</p>
+          </div>
+        </div>
+        <div className="app-header__status">
+          <span className="pulse" aria-hidden="true" />
+          <span>control plane online</span>
+          <span className="app-header__divider">·</span>
+          <span>127.0.0.1</span>
+        </div>
+      </header>
+
+      <main className="app-main">
+        <aside className="sidebar">
+          <section className="panel project-list" aria-labelledby="projects-title">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">Workspace</p>
+                <h2 id="projects-title">Projects</h2>
+              </div>
+              <span className="count">{projects.length}</span>
+            </div>
+            {projects.length > 0 ? (
+              <ul>
+                {projects.map((project) => (
+                  <li key={project.id}>
+                    <button
+                      type="button"
+                      className={
+                        project.id === selectedProjectId
+                          ? 'project-list__item project-list__item--active'
+                          : 'project-list__item'
+                      }
+                      onClick={() => {
+                        setSelectedProjectId(project.id);
+                        setError(null);
+                        setNotice(null);
+                      }}
+                    >
+                      <span>{project.name}</span>
+                      <span className="project-list__meta">
+                        {new Date(project.createdAt).toLocaleDateString()}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="empty-state">No projects yet.</p>
+            )}
+          </section>
+
+          <ProjectForm onCreate={handleCreateProject} busy={busy === 'project'} />
+
+          <p className="sidebar__footnote">
+            Local core only. Remote access should be exposed through Tailscale, never a public
+            listener.
+          </p>
+        </aside>
+
+        <section className="workspace" aria-live="polite">
+          {error ? (
+            <div className="notice notice--error" role="alert">
+              <strong>Request failed.</strong> {error}
+              <button
+                type="button"
+                className="notice__close"
+                aria-label="Dismiss error"
+                onClick={() => setError(null)}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+          {notice ? (
+            <div className="notice notice--success">
+              {notice}
+              <button
+                type="button"
+                className="notice__close"
+                aria-label="Dismiss notice"
+                onClick={() => setNotice(null)}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+
+          {loading ? <p className="empty-state">Loading workspace…</p> : null}
+
+          {!loading && !selectedProject ? (
+            <section className="empty-hero">
+              <p className="eyebrow">No active project</p>
+              <h2>Save a Markdown PRD to begin.</h2>
+              <p>
+                Lathe snapshots the agent roster, validates planner output against requirement
+                traceability, and gates execution on explicit design approval.
+              </p>
+            </section>
+          ) : null}
+
+          {selectedProject ? (
+            <>
+              <section className="project-header">
+                <div>
+                  <p className="eyebrow">Project</p>
+                  <h2>{selectedProject.name}</h2>
+                  <p className="project-header__meta">
+                    PRD {selectedProject.prdHash.slice(0, 12)} · saved{' '}
+                    {new Date(selectedProject.createdAt).toLocaleDateString()}
+                  </p>
+                </div>
+                <details className="prd-disclosure">
+                  <summary>View PRD</summary>
+                  <pre>{selectedProject.prdMarkdown}</pre>
+                </details>
+              </section>
+
+              {runDetail ? (
+                <RunWorkspace
+                  detail={runDetail}
+                  busy={busy}
+                  selectedAgentId={selectedAgentId}
+                  onSelectAgent={setSelectedAgentId}
+                  onStart={() =>
+                    void withRunAction('start', () =>
+                      api.startRun(runDetail.run.id).then((r) => r.run),
+                    )
+                  }
+                  onStop={() =>
+                    void withRunAction('stop', () =>
+                      api.stopRun(runDetail.run.id).then((r) => r.run),
+                    )
+                  }
+                  onResume={() =>
+                    void withRunAction('resume', () =>
+                      api.resumeRun(runDetail.run.id).then((r) => r.run),
+                    )
+                  }
+                  onApprove={() => void handleApprove()}
+                  onImportPlan={handlePlan}
+                />
+              ) : projectDetail ? (
+                <section className="panel run-setup">
+                  <RosterBuilder
+                    templates={templates}
+                    counts={counts}
+                    onChange={(key, count) =>
+                      setCounts((current) => ({ ...current, [key]: count }))
+                    }
+                  />
+                  <div className="run-setup__footer">
+                    <p className="muted">
+                      Creating a run freezes this roster and the effective template versions.
+                      Configuration changes during execution require stopping the run.
+                    </p>
+                    <button
+                      className="button button--primary"
+                      type="button"
+                      onClick={() => void handleCreateRun()}
+                      disabled={busy !== null || totalAgents > 8 || templates.length === 0}
+                    >
+                      {busy === 'run' ? 'Creating…' : 'Create run'}
+                    </button>
+                  </div>
+                </section>
+              ) : (
+                <p className="empty-state">Loading project…</p>
+              )}
+            </>
+          ) : null}
+        </section>
+      </main>
+    </div>
+  );
+}

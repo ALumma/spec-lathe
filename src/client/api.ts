@@ -1,0 +1,118 @@
+import type { PlanContent } from '../shared/plan';
+import type {
+  AgentTemplateSummary,
+  ApiErrorBody,
+  CreateRunInput,
+  HealthResponse,
+  Project,
+  ProjectDetail,
+  Run,
+  RunAgent,
+  RunDetail,
+} from '../shared/types';
+
+const API_BASE = '/api';
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: unknown;
+
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body !== undefined && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json');
+  }
+
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const text = await response.text();
+  const body: unknown = text ? JSON.parse(text) : null;
+
+  if (!response.ok) {
+    const errorBody = body as ApiErrorBody | null;
+    throw new ApiRequestError(
+      response.status,
+      errorBody?.error?.code ?? 'REQUEST_FAILED',
+      errorBody?.error?.message ?? `Request failed with status ${response.status}`,
+      errorBody?.error?.details,
+    );
+  }
+
+  return body as T;
+}
+
+function jsonBody(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+export const api = {
+  health(): Promise<HealthResponse> {
+    return request('/health');
+  },
+
+  listTemplates(): Promise<{ templates: AgentTemplateSummary[] }> {
+    return request('/templates');
+  },
+
+  listProjects(): Promise<{ projects: Project[] }> {
+    return request('/projects');
+  },
+
+  createProject(input: { name: string; prdMarkdown: string }): Promise<{ project: Project }> {
+    return request('/projects', {
+      method: 'POST',
+      body: jsonBody(input),
+    });
+  },
+
+  getProject(projectId: string): Promise<ProjectDetail> {
+    return request(`/projects/${projectId}`);
+  },
+
+  createRun(projectId: string, input: CreateRunInput): Promise<{ run: Run; roster: RunAgent[] }> {
+    return request(`/projects/${projectId}/runs`, {
+      method: 'POST',
+      body: jsonBody(input),
+    });
+  },
+
+  getRun(runId: string): Promise<RunDetail> {
+    return request(`/runs/${runId}`);
+  },
+
+  getActiveRun(): Promise<{ run: Run | null }> {
+    return request('/active-run');
+  },
+
+  startRun(runId: string): Promise<{ run: Run }> {
+    return request(`/runs/${runId}/start`, { method: 'POST' });
+  },
+
+  submitPlan(runId: string, plan: PlanContent): Promise<RunDetail> {
+    return request(`/runs/${runId}/plan`, {
+      method: 'PUT',
+      body: jsonBody(plan),
+    });
+  },
+
+  approvePlan(runId: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/approve`, { method: 'POST' });
+  },
+
+  stopRun(runId: string): Promise<{ run: Run }> {
+    return request(`/runs/${runId}/stop`, { method: 'POST' });
+  },
+
+  resumeRun(runId: string): Promise<{ run: Run }> {
+    return request(`/runs/${runId}/resume`, { method: 'POST' });
+  },
+};

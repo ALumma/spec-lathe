@@ -1,0 +1,204 @@
+import type { PlanContent } from '../../shared/plan';
+import { AGENT_STATUS_LABELS, RUN_STATUS_LABELS } from '../../shared/status';
+import type { RunDetail } from '../../shared/types';
+import { AgentGraph } from './AgentGraph';
+import { PlanImport } from './PlanImport';
+import { PlanReview } from './PlanReview';
+import { StatusBadge } from './StatusBadge';
+
+interface RunWorkspaceProps {
+  detail: RunDetail;
+  busy: string | null;
+  selectedAgentId: string | null;
+  onSelectAgent: (agentId: string) => void;
+  onStart: () => void;
+  onStop: () => void;
+  onResume: () => void;
+  onApprove: () => void;
+  onImportPlan: (plan: PlanContent) => Promise<void> | void;
+}
+
+const ACTIVE_STATUSES = new Set([
+  'planning',
+  'awaiting_answers',
+  'plan_review',
+  'approved',
+  'executing',
+  'waiting_for_user',
+]);
+
+export function RunWorkspace({
+  detail,
+  busy,
+  selectedAgentId,
+  onSelectAgent,
+  onStart,
+  onStop,
+  onResume,
+  onApprove,
+  onImportPlan,
+}: RunWorkspaceProps) {
+  const { run, roster, plan, events } = detail;
+  const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
+  const isActive = ACTIVE_STATUSES.has(run.status);
+  const canImportPlan = run.status === 'planning' || run.status === 'awaiting_answers';
+
+  return (
+    <div className="run-workspace">
+      <section className="panel run-header">
+        <div>
+          <p className="eyebrow">Current run</p>
+          <div className="run-header__title">
+            <h2>{RUN_STATUS_LABELS[run.status]}</h2>
+            <StatusBadge status={run.status} label={RUN_STATUS_LABELS[run.status]} />
+          </div>
+          <p className="run-header__meta">
+            <span>run {run.id.slice(0, 8)}</span>
+            <span>plan v{run.planVersion}</span>
+            {run.designApprovedAt ? (
+              <span>approved {new Date(run.designApprovedAt).toLocaleString()}</span>
+            ) : null}
+          </p>
+        </div>
+
+        <div className="run-header__actions">
+          {run.status === 'draft' ? (
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={onStart}
+              disabled={busy !== null}
+            >
+              {busy === 'start' ? 'Starting…' : 'Start planning'}
+            </button>
+          ) : null}
+          {run.status === 'stopped' ? (
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={onResume}
+              disabled={busy !== null}
+            >
+              {busy === 'resume' ? 'Resuming…' : 'Resume run'}
+            </button>
+          ) : null}
+          {isActive ? (
+            <button
+              className="button button--danger"
+              type="button"
+              onClick={onStop}
+              disabled={busy !== null}
+            >
+              {busy === 'stop' ? 'Stopping…' : 'Stop run'}
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      {run.status === 'approved' ? (
+        <p className="notice notice--info">
+          The design is approved. The agent execution loop is intentionally not connected in this
+          foundation commit; only the control-plane state and event log are implemented.
+        </p>
+      ) : null}
+
+      {run.status === 'draft' ? (
+        <p className="notice">
+          This run is a draft. Starting it activates the planner slot and makes it the single active
+          project run.
+        </p>
+      ) : null}
+
+      <div className="workspace-grid">
+        <section className="panel graph-panel" aria-labelledby="graph-title">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Topology</p>
+              <h2 id="graph-title">Agent graph</h2>
+            </div>
+            <span className="count">{roster.length} agents</span>
+          </div>
+          <AgentGraph
+            agents={roster}
+            selectedAgentId={selectedAgent?.id ?? null}
+            onSelectAgent={onSelectAgent}
+          />
+        </section>
+
+        <section className="panel inspector" aria-labelledby="inspector-title">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Selected agent</p>
+              <h2 id="inspector-title">{selectedAgent?.name ?? 'None'}</h2>
+            </div>
+          </div>
+          {selectedAgent ? (
+            <dl className="inspector-list">
+              <div>
+                <dt>Role</dt>
+                <dd>{selectedAgent.role}</dd>
+              </div>
+              <div>
+                <dt>Status</dt>
+                <dd>{AGENT_STATUS_LABELS[selectedAgent.status]}</dd>
+              </div>
+              <div>
+                <dt>Template</dt>
+                <dd>{selectedAgent.templateKey}</dd>
+              </div>
+              <div>
+                <dt>Identity</dt>
+                <dd>{selectedAgent.id.slice(0, 8)}</dd>
+              </div>
+            </dl>
+          ) : (
+            <p className="muted">Select an agent in the graph.</p>
+          )}
+          <p className="fine-print">
+            Permissions are advisory in the shared-VM model. They describe expected behavior, not a
+            security boundary.
+          </p>
+        </section>
+      </div>
+
+      {plan ? (
+        <PlanReview
+          plan={plan}
+          canApprove={run.status === 'plan_review'}
+          busy={busy === 'approve'}
+          onApprove={onApprove}
+        />
+      ) : null}
+
+      {canImportPlan ? <PlanImport onImport={onImportPlan} busy={busy === 'plan'} /> : null}
+
+      <section className="panel event-panel" aria-labelledby="event-title">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Observability</p>
+            <h2 id="event-title">Event log</h2>
+          </div>
+          <span className="count">{events.length}</span>
+        </div>
+        {events.length > 0 ? (
+          <ol className="event-list">
+            {[...events]
+              .reverse()
+              .slice(0, 12)
+              .map((event) => (
+                <li key={event.seq}>
+                  <span className="event-list__seq">#{event.seq}</span>
+                  <span className="event-list__type">{event.type}</span>
+                  <time dateTime={event.createdAt}>
+                    {new Date(event.createdAt).toLocaleTimeString()}
+                  </time>
+                </li>
+              ))}
+          </ol>
+        ) : (
+          <p className="empty-state">No events recorded.</p>
+        )}
+      </section>
+    </div>
+  );
+}

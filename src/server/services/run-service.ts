@@ -1,0 +1,274 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
+import { materializePlan, validatePlanContent } from '../../shared/plan';
+import type { RunStatus } from '../../shared/status';
+import type {
+  AgentTemplateSummary,
+  Project,
+  ProjectDetail,
+  Run,
+  RunAgent,
+  RunDetail,
+} from '../../shared/types';
+import { conflict, notFound, unprocessable } from '../errors';
+import { buildRoster, loadAgentTemplates } from '../domain/templates';
+import { validatePlanAgainstRoster } from '../domain/roster-plan';
+import type { Store } from '../persistence/store';
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export interface CreateRunResult {
+  run: Run;
+  roster: RunAgent[];
+}
+
+export class RunService {
+  constructor(
+    private readonly store: Store,
+    private readonly agentsDir: string,
+    private readonly maxAgents = 8,
+  ) {}
+
+  listTemplates(): Promise<AgentTemplateSummary[]> {
+    return loadAgentTemplates(this.agentsDir).then((templates) =>
+      templates.map((template) => ({
+        key: template.key,
+        name: template.name,
+        role: template.role,
+        description: template.description,
+        locked: template.locked,
+        tools: template.tools,
+        permissions: template.permissions,
+        maxTurns: template.maxTurns,
+        hash: template.hash,
+        systemPrompt: template.systemPrompt,
+      })),
+    );
+  }
+
+  createProject(input: { name: string; prdMarkdown: string }): Project {
+    const id = randomUUID();
+    return this.store.createProject({
+      id,
+      name: input.name.trim(),
+      prdMarkdown: input.prdMarkdown,
+      prdHash: sha256(input.prdMarkdown),
+    });
+  }
+
+  listProjects(): Project[] {
+    return this.store.listProjects();
+  }
+
+  getProjectDetail(projectId: string): ProjectDetail {
+    const project = this.store.getProject(projectId);
+    if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
+    return {
+      project,
+      runs: this.store.listRunsForProject(projectId),
+    };
+  }
+
+  async createRun(
+    projectId: string,
+    agentCounts: Record<string, number>,
+  ): Promise<CreateRunResult> {
+    const project = this.store.getProject(projectId);
+    if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
+
+    const templates = await loadAgentTemplates(this.agentsDir);
+    const roster = buildRoster(templates, agentCounts, { maxAgents: this.maxAgents });
+    const runId = randomUUID();
+    const config = {
+      maxAgents: this.maxAgents,
+      agentCounts,
+      templateHashes: Object.fromEntries(
+        templates.map((template) => [template.key, template.hash]),
+      ),
+      inference: 'standard',
+    };
+
+    const run = this.store.createRunWithAgents({
+      id: runId,
+      projectId,
+      config,
+      roster,
+    });
+    this.store.appendEvent({
+      runId,
+      type: 'run.created',
+      payload: {
+        projectId,
+        agentCount: roster.length,
+        maxAgents: this.maxAgents,
+      },
+    });
+
+    return { run, roster: this.store.listRunAgents(runId) };
+  }
+
+  getRunDetail(runId: string): RunDetail {
+    const run = this.requireRun(runId);
+    return {
+      run,
+      roster: this.store.listRunAgents(runId),
+      plan: this.store.getPlan(runId),
+      events: this.store.listEvents(runId),
+    };
+  }
+
+  startRun(runId: string): Run {
+    const run = this.requireRun(runId);
+    if (run.status !== 'draft') {
+      throw conflict('RUN_NOT_DRAFT', `Run ${runId} cannot start from status ${run.status}`);
+    }
+    this.assertNoOtherActiveRun(runId);
+    const updated = this.store.startRun(runId);
+    this.store.appendEvent({
+      runId,
+      type: 'run.started',
+      payload: { status: updated.status },
+    });
+    return updated;
+  }
+
+  submitPlan(runId: string, rawPlan: unknown): RunDetail {
+    const run = this.requireRun(runId);
+    if (!['planning', 'awaiting_answers', 'plan_review'].includes(run.status)) {
+      throw conflict(
+        'PLAN_NOT_ACCEPTING',
+        `Run ${runId} cannot accept a plan from status ${run.status}`,
+      );
+    }
+
+    const validation = validatePlanContent(rawPlan);
+    const issues: PlanIssue[] = [...validation.issues];
+    if (validation.plan) {
+      issues.push(...validatePlanAgainstRoster(validation.plan, this.store.listRunAgents(runId)));
+    }
+    if (!validation.plan || issues.length > 0) {
+      throw unprocessable('PLAN_INVALID', 'The submitted plan failed validation', {
+        issues,
+      });
+    }
+
+    const version = run.planVersion + 1;
+    const plan = materializePlan(validation.plan, version);
+    this.store.savePlan(runId, plan);
+    this.store.appendEvent({
+      runId,
+      type: 'plan.submitted',
+      payload: {
+        version,
+        requirementCount: plan.requirements.length,
+        taskCount: plan.tasks.length,
+      },
+    });
+
+    return this.getRunDetail(runId);
+  }
+
+  approvePlan(runId: string): RunDetail {
+    const run = this.requireRun(runId);
+    if (run.status !== 'plan_review') {
+      throw conflict('PLAN_NOT_IN_REVIEW', `Run ${runId} is not awaiting plan approval`);
+    }
+    if (run.planVersion < 1) {
+      throw conflict('PLAN_MISSING', `Run ${runId} has no plan to approve`);
+    }
+
+    this.store.approvePlan(runId, run.planVersion);
+    this.store.appendEvent({
+      runId,
+      type: 'plan.approved',
+      payload: { version: run.planVersion },
+    });
+    return this.getRunDetail(runId);
+  }
+
+  stopRun(runId: string): Run {
+    const run = this.requireRun(runId);
+    if (
+      ![
+        'planning',
+        'awaiting_answers',
+        'plan_review',
+        'approved',
+        'executing',
+        'waiting_for_user',
+      ].includes(run.status)
+    ) {
+      throw conflict('RUN_NOT_ACTIVE', `Run ${runId} is not active and cannot be stopped`);
+    }
+
+    const updated = this.store.stopRun(runId);
+    this.store.appendEvent({
+      runId,
+      type: 'run.stopped',
+      payload: { status: updated.status },
+    });
+    return updated;
+  }
+
+  resumeRun(runId: string): Run {
+    const run = this.requireRun(runId);
+    if (run.status !== 'stopped') {
+      throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
+    }
+    this.assertNoOtherActiveRun(runId);
+
+    const nextStatus: RunStatus =
+      run.approvedPlanVersion === run.planVersion && run.planVersion > 0
+        ? 'approved'
+        : run.planVersion > 0
+          ? 'plan_review'
+          : 'planning';
+    const updated = this.store.resumeRun(runId, nextStatus);
+    this.store.appendEvent({
+      runId,
+      type: 'run.resumed',
+      payload: { status: nextStatus },
+    });
+    return updated;
+  }
+
+  startExecution(runId: string): Run {
+    const run = this.requireRun(runId);
+    if (run.status !== 'approved') {
+      throw conflict('PLAN_NOT_APPROVED', `Run ${runId} must be approved before execution`);
+    }
+    const updated = this.store.startExecution(runId);
+    this.store.appendEvent({
+      runId,
+      type: 'run.execution_started',
+      payload: { planVersion: run.planVersion },
+    });
+    return updated;
+  }
+
+  getActiveRun(): Run | null {
+    return this.store.findActiveRun();
+  }
+
+  private requireRun(runId: string): Run {
+    const run = this.store.getRun(runId);
+    if (!run) throw notFound('RUN_NOT_FOUND', `Run not found: ${runId}`);
+    return run;
+  }
+
+  private assertNoOtherActiveRun(runId: string): void {
+    const active = this.store.findActiveRun();
+    if (active && active.id !== runId) {
+      throw conflict('PROJECT_ALREADY_ACTIVE', 'Another project run is already active', {
+        runId: active.id,
+        projectId: active.projectId,
+        status: active.status,
+      });
+    }
+  }
+}
+
+// Re-exported for convenience in route and future planner code.
+export type { Plan, PlanContent };

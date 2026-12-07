@@ -1,0 +1,106 @@
+import type { AgentStatus, RunStatus, TaskStatus } from './status';
+import type { Plan } from './plan';
+
+export interface Project {
+  id: string;
+  name: string;
+  prdMarkdown: string;
+  prdHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentTemplateSummary {
+  key: string;
+  name: string;
+  role: string;
+  description: string;
+  locked: boolean;
+  tools: string[];
+  permissions: string[];
+  maxTurns: number;
+  hash: string;
+  systemPrompt: string;
+}
+
+export interface RunAgent {
+  id: string;
+  runId: string;
+  templateKey: string;
+  name: string;
+  role: string;
+  ordinal: number;
+  status: AgentStatus;
+  createdAt: string;
+}
+
+export interface Run {
+  id: string;
+  projectId: string;
+  status: RunStatus;
+  planVersion: number;
+  approvedPlanVersion: number | null;
+  designApprovedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  stoppedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+}
+
+export interface RunDetail {
+  run: Run;
+  roster: RunAgent[];
+  plan: Plan | null;
+  events: RunEvent[];
+}
+
+export interface RunEvent {
+  seq: number;
+  runId: string;
+  type: string;
+  agentId: string | null;
+  taskId: string | null;
+  payload: unknown;
+  createdAt: string;
+}
+
+export interface ProjectDetail {
+  project: Project;
+  runs: Run[];
+}
+
+export interface CreateProjectInput {
+  name: string;
+  prdMarkdown: string;
+}
+
+export interface CreateRunInput {
+  agentCounts: Record<string, number>;
+}
+
+export interface ApiErrorBody {
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+export interface GraphConnection {
+  source: string;
+  target: string;
+}
+
+export interface TaskState {
+  id: string;
+  status: TaskStatus;
+  assignedAgentId?: string;
+}
+
+export interface HealthResponse {
+  status: 'ok';
+  service: string;
+  time: string;
+}

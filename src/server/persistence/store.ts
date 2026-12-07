@@ -1,0 +1,363 @@
+import type { Plan } from '../../shared/plan';
+import { planSchema } from '../../shared/plan';
+import type { AgentStatus, RunStatus } from '../../shared/status';
+import { ACTIVE_RUN_STATUSES } from '../../shared/status';
+import type { Project, Run, RunAgent, RunEvent } from '../../shared/types';
+import type { DatabaseConnection } from './database';
+import type { RunAgentSnapshot } from '../domain/templates';
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  prd_markdown: string;
+  prd_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RunRow {
+  id: string;
+  project_id: string;
+  status: RunStatus;
+  config_json: string;
+  plan_json: string | null;
+  plan_version: number;
+  approved_plan_version: number | null;
+  design_approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  stopped_at: string | null;
+  completed_at: string | null;
+  error: string | null;
+}
+
+interface RunAgentRow {
+  id: string;
+  run_id: string;
+  template_key: string;
+  template_name: string;
+  display_name: string;
+  role: string;
+  ordinal: number;
+  system_prompt: string;
+  tools_json: string;
+  permissions_json: string;
+  max_turns: number;
+  config_hash: string;
+  source_path: string;
+  status: AgentStatus;
+  created_at: string;
+}
+
+interface EventRow {
+  seq: number;
+  run_id: string;
+  type: string;
+  agent_id: string | null;
+  task_id: string | null;
+  payload_json: string;
+  created_at: string;
+}
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function mapProject(row: ProjectRow): Project {
+  return {
+    id: row.id,
+    name: row.name,
+    prdMarkdown: row.prd_markdown,
+    prdHash: row.prd_hash,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRun(row: RunRow): Run {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    status: row.status,
+    planVersion: row.plan_version,
+    approvedPlanVersion: row.approved_plan_version,
+    designApprovedAt: row.design_approved_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    startedAt: row.started_at,
+    stoppedAt: row.stopped_at,
+    completedAt: row.completed_at,
+    error: row.error,
+  };
+}
+
+function mapAgent(row: RunAgentRow): RunAgent {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    templateKey: row.template_key,
+    name: row.display_name,
+    role: row.role,
+    ordinal: row.ordinal,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function mapEvent(row: EventRow): RunEvent {
+  return {
+    seq: row.seq,
+    runId: row.run_id,
+    type: row.type,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    payload: JSON.parse(row.payload_json) as unknown,
+    createdAt: row.created_at,
+  };
+}
+
+export class Store {
+  constructor(readonly db: DatabaseConnection) {}
+
+  createProject(input: {
+    id: string;
+    name: string;
+    prdMarkdown: string;
+    prdHash: string;
+  }): Project {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, prd_markdown, prd_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.id, input.name, input.prdMarkdown, input.prdHash, timestamp, timestamp);
+
+    const project = this.getProject(input.id);
+    if (!project) throw new Error('Project insert failed');
+    return project;
+  }
+
+  getProject(id: string): Project | null {
+    const row = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as
+      ProjectRow | undefined;
+    return row ? mapProject(row) : null;
+  }
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare('SELECT * FROM projects ORDER BY created_at DESC')
+      .all() as ProjectRow[];
+    return rows.map(mapProject);
+  }
+
+  createRunWithAgents(input: {
+    id: string;
+    projectId: string;
+    config: unknown;
+    roster: RunAgentSnapshot[];
+  }): Run {
+    const timestamp = now();
+    const insertRun = this.db.prepare(
+      `INSERT INTO runs (id, project_id, status, config_json, created_at, updated_at)
+       VALUES (?, ?, 'draft', ?, ?, ?)`,
+    );
+    const insertAgent = this.db.prepare(
+      `INSERT INTO run_agents (
+        id, run_id, template_key, template_name, display_name, role, ordinal, system_prompt,
+        tools_json, permissions_json, max_turns, config_hash, source_path, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    this.db.transaction(() => {
+      insertRun.run(input.id, input.projectId, JSON.stringify(input.config), timestamp, timestamp);
+      for (const agent of input.roster) {
+        insertAgent.run(
+          agent.id,
+          input.id,
+          agent.templateKey,
+          agent.templateName,
+          agent.displayName,
+          agent.role,
+          agent.ordinal,
+          agent.systemPrompt,
+          JSON.stringify(agent.tools),
+          JSON.stringify(agent.permissions),
+          agent.maxTurns,
+          agent.configHash,
+          agent.sourcePath,
+          agent.status,
+          timestamp,
+        );
+      }
+    })();
+
+    const run = this.getRun(input.id);
+    if (!run) throw new Error('Run insert failed');
+    return run;
+  }
+
+  getRun(id: string): Run | null {
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRow | undefined;
+    return row ? mapRun(row) : null;
+  }
+
+  listRunsForProject(projectId: string): Run[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC')
+      .all(projectId) as RunRow[];
+    return rows.map(mapRun);
+  }
+
+  findActiveRun(): Run | null {
+    const placeholders = ACTIVE_RUN_STATUSES.map(() => '?').join(', ');
+    const row = this.db
+      .prepare(
+        `SELECT * FROM runs WHERE status IN (${placeholders}) ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(...ACTIVE_RUN_STATUSES) as RunRow | undefined;
+    return row ? mapRun(row) : null;
+  }
+
+  listRunAgents(runId: string): RunAgent[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM run_agents WHERE run_id = ? ORDER BY ordinal ASC, role ASC, template_key ASC',
+      )
+      .all(runId) as RunAgentRow[];
+    return rows.map(mapAgent);
+  }
+
+  getPlan(runId: string): Plan | null {
+    const row = this.db.prepare('SELECT plan_json FROM runs WHERE id = ?').get(runId) as
+      { plan_json: string | null } | undefined;
+    if (!row?.plan_json) return null;
+    return planSchema.parse(JSON.parse(row.plan_json) as unknown);
+  }
+
+  savePlan(runId: string, plan: Plan): Run {
+    const timestamp = now();
+    const planJson = JSON.stringify(plan);
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE runs
+           SET plan_json = ?, plan_version = ?, approved_plan_version = NULL,
+               design_approved_at = NULL, status = 'plan_review', updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(planJson, plan.version, timestamp, runId);
+      this.db
+        .prepare(
+          `INSERT INTO plan_versions (run_id, version, plan_json, created_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(runId, plan.version, planJson, timestamp);
+    })();
+
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after plan save');
+    return run;
+  }
+
+  approvePlan(runId: string, version: number): Run {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `UPDATE runs
+         SET status = 'approved', approved_plan_version = ?, design_approved_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(version, timestamp, timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after plan approval');
+    return run;
+  }
+
+  startRun(runId: string): Run {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `UPDATE runs
+         SET status = 'planning', started_at = COALESCE(started_at, ?), stopped_at = NULL,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(timestamp, timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after start');
+    return run;
+  }
+
+  resumeRun(runId: string, status: RunStatus): Run {
+    const timestamp = now();
+    this.db
+      .prepare(`UPDATE runs SET status = ?, stopped_at = NULL, updated_at = ? WHERE id = ?`)
+      .run(status, timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after resume');
+    return run;
+  }
+
+  stopRun(runId: string): Run {
+    const timestamp = now();
+    this.db
+      .prepare(`UPDATE runs SET status = 'stopped', stopped_at = ?, updated_at = ? WHERE id = ?`)
+      .run(timestamp, timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after stop');
+    return run;
+  }
+
+  startExecution(runId: string): Run {
+    const timestamp = now();
+    this.db
+      .prepare(`UPDATE runs SET status = 'executing', updated_at = ? WHERE id = ?`)
+      .run(timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after execution start');
+    return run;
+  }
+
+  appendEvent(input: {
+    runId: string;
+    type: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    payload?: unknown;
+  }): RunEvent {
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `INSERT INTO events (run_id, type, agent_id, task_id, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.type,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        JSON.stringify(input.payload ?? null),
+        timestamp,
+      );
+
+    const seq = Number(result.lastInsertRowid);
+    const event = this.db.prepare('SELECT * FROM events WHERE seq = ?').get(seq) as
+      EventRow | undefined;
+    if (!event) throw new Error('Event insert failed');
+    return mapEvent(event);
+  }
+
+  listEvents(runId: string, afterSeq = 0, limit = 1_000): RunEvent[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 5_000);
+    const rows = this.db
+      .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+      .all(runId, afterSeq, safeLimit) as EventRow[];
+    return rows.map(mapEvent);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
