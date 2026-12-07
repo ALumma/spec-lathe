@@ -1,19 +1,9 @@
 import { z } from 'zod';
 import { planContentSchema, type Plan, type PlanContent, type PlanIssue } from '../../shared/plan';
-import type {
-  PlannerMessage,
-  Project,
-  Run,
-  RunAgent,
-  RunDetail,
-} from '../../shared/types';
+import type { PlannerMessage, Project, Run, RunAgent, RunDetail } from '../../shared/types';
 import { conflict, notFound, unprocessable, AppError } from '../errors';
 import { InferenceError } from '../inference/errors';
-import type {
-  InferenceChatResponse,
-  InferenceClient,
-  InferenceMessage,
-} from '../inference/types';
+import type { InferenceChatResponse, InferenceClient, InferenceMessage } from '../inference/types';
 import type { Store } from '../persistence/store';
 import type { RunService } from './run-service';
 
@@ -168,16 +158,11 @@ function inferenceErrorToAppError(error: unknown): unknown {
 
   const unavailable =
     error.code === 'TENSORFOLD_UNAVAILABLE' || error.code === 'TENSORFOLD_TIMEOUT';
-  return new AppError(
-    unavailable ? 503 : 502,
-    error.code,
-    error.message,
-    {
-      inferenceCode: error.code,
-      status: error.status,
-      details: error.details,
-    },
-  );
+  return new AppError(unavailable ? 503 : 502, error.code, error.message, {
+    inferenceCode: error.code,
+    status: error.status,
+    details: error.details,
+  });
 }
 
 export class PlannerService {

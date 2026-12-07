@@ -135,10 +135,7 @@ export class RunService {
     return updated;
   }
 
-  validatePlanForRun(
-    runId: string,
-    rawPlan: unknown,
-  ): { plan?: PlanContent; issues: PlanIssue[] } {
+  validatePlanForRun(runId: string, rawPlan: unknown): { plan?: PlanContent; issues: PlanIssue[] } {
     this.requireRun(runId);
     const validation = validatePlanContent(rawPlan);
     const issues: PlanIssue[] = [...validation.issues];

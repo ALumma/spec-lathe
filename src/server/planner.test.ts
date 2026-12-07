@@ -282,8 +282,7 @@ describe('planner chat and plan synthesis', () => {
     const retryMessages = inference.requests[1]?.messages ?? [];
     expect(
       retryMessages.some(
-        (message) =>
-          message.role === 'user' && message.content.includes('INVALID_JSON'),
+        (message) => message.role === 'user' && message.content?.includes('INVALID_JSON'),
       ),
     ).toBe(true);
 

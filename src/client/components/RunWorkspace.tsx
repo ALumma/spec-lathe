@@ -4,6 +4,7 @@ import type { RunDetail } from '../../shared/types';
 import { AgentGraph } from './AgentGraph';
 import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
+import { PlannerChat } from './PlannerChat';
 import { StatusBadge } from './StatusBadge';
 
 interface RunWorkspaceProps {
@@ -15,6 +16,8 @@ interface RunWorkspaceProps {
   onStop: () => void;
   onResume: () => void;
   onApprove: () => void;
+  onSendMessage: (message: string) => Promise<void>;
+  onGeneratePlan: () => Promise<void>;
   onImportPlan: (plan: PlanContent) => Promise<void> | void;
 }
 
@@ -36,12 +39,30 @@ export function RunWorkspace({
   onStop,
   onResume,
   onApprove,
+  onSendMessage,
+  onGeneratePlan,
   onImportPlan,
 }: RunWorkspaceProps) {
-  const { run, roster, plan, events } = detail;
+  const { run, roster, plan, messages, events } = detail;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
-  const canImportPlan = run.status === 'planning' || run.status === 'awaiting_answers';
+  const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
+  const canGeneratePlan = ['planning', 'awaiting_answers', 'plan_review'].includes(run.status);
+  const canImportPlan = canGeneratePlan;
+  const plannerDisabledReason =
+    run.status === 'draft'
+      ? 'Start planning to open the planner chat.'
+      : run.status === 'approved'
+        ? 'The design is approved. Start a new run to change it.'
+        : run.status === 'executing' || run.status === 'waiting_for_user'
+          ? 'Stop the run before giving the planner new instructions.'
+          : run.status === 'stopped'
+            ? 'Chat is available. Resume the run to draft or update a plan.'
+            : run.status === 'completed'
+              ? 'This run is complete.'
+              : run.status === 'failed'
+                ? 'This run failed.'
+                : null;
 
   return (
     <div className="run-workspace">
@@ -108,6 +129,17 @@ export function RunWorkspace({
           project run.
         </p>
       ) : null}
+
+      <PlannerChat
+        messages={messages}
+        canChat={canChat}
+        canGeneratePlan={canGeneratePlan}
+        hasPlan={Boolean(plan)}
+        busy={busy}
+        disabledReason={plannerDisabledReason}
+        onSend={onSendMessage}
+        onGeneratePlan={onGeneratePlan}
+      />
 
       <div className="workspace-grid">
         <section className="panel graph-panel" aria-labelledby="graph-title">
