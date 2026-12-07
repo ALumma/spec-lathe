@@ -1,10 +1,7 @@
 export type InferenceMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 
 export type InferenceToolChoice =
-  | 'auto'
-  | 'none'
-  | 'required'
-  | { type: 'function'; function: { name: string } };
+  'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
 
 export interface InferenceToolCall {
   id: string;

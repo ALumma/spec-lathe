@@ -41,6 +41,7 @@ function plan(): PlanContent {
   return {
     summary: 'Build a project intake flow with an approval gate.',
     designMarkdown: '# Design\n\nUse SQLite for state and validate plans before approval.',
+    integrationPolicy: 'auto-merge',
     requirements: [
       {
         id: 'R-1',
@@ -174,7 +175,11 @@ describe('planner chat and plan synthesis', () => {
     const projectResponse = await app.inject({
       method: 'POST',
       url: '/api/projects',
-      payload: { name: 'Planner test', prdMarkdown: '# PRD\n\nBuild a thing with approval.' },
+      payload: {
+        name: 'Planner test',
+        prdMarkdown: '# PRD\n\nBuild a thing with approval.',
+        repoUrl: 'git@github.com:example/planner-test.git',
+      },
     });
     expect(projectResponse.statusCode).toBe(201);
     const project = projectResponse.json().project as { id: string };
@@ -218,6 +223,7 @@ describe('planner chat and plan synthesis', () => {
     const request = inference.requests[0];
     expect(request?.messages[0]?.role).toBe('system');
     expect(request?.messages[0]?.content).toContain('Build a thing with approval.');
+    expect(request?.messages[0]?.content).toContain('git@github.com:example/planner-test.git');
     expect(request?.messages[0]?.content).toContain('role: reviewer');
     expect(request?.messages.at(-1)).toMatchObject({
       role: 'user',
@@ -274,6 +280,8 @@ describe('planner chat and plan synthesis', () => {
     expect(request?.temperature).toBe(0);
     expect(request?.messages[0]?.content).toContain('Plan JSON Schema');
     expect(request?.messages[0]?.content).toContain('separate synthesis step');
+    expect(request?.messages[0]?.content).toContain('integrationPolicy');
+    expect(body.plan.integrationPolicy).toBe('auto-merge');
 
     const eventTypes = body.events.map((event: { type: string }) => event.type);
     expect(eventTypes).toEqual(

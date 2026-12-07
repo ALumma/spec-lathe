@@ -26,6 +26,16 @@ function formatRoster(roster: RunAgent[]): string {
   return roster.map((agent) => `- ${agent.name} (role: ${agent.role})`).join('\n');
 }
 
+function formatProjectRepository(project: Project): string {
+  if (!project.repoUrl) return 'Repository: not configured.';
+  return [
+    `Repository: ${project.repoUrl}`,
+    `Base branch: ${project.baseBranch}`,
+    `Access: ${project.repoAccess}`,
+    `Credential reference: ${project.credentialRef ?? 'none'}`,
+  ].join('\n');
+}
+
 function formatCurrentPlan(plan: Plan | null): string {
   if (!plan) return 'Current plan: none.';
   return [
@@ -391,6 +401,8 @@ export class PlannerService {
       'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
       '',
       `Project: ${project.name}`,
+      formatProjectRepository(project),
+      '',
       'PRD:',
       '<prd>',
       truncate(project.prdMarkdown, MAX_PRD_CHARS),
@@ -422,6 +434,7 @@ export class PlannerService {
       'You are producing the complete plan artifact in a separate synthesis step. Return only one JSON object that matches the schema below.',
       'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
       'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria.',
+      'Set integrationPolicy to "review" when the PRD requires human review before merging; otherwise use "auto-merge". Never propose force-push or automatic branch deletion.',
       'Use the conversation as design context, but produce a complete plan, not a patch or a description of a plan.',
       'Keep the design concise (aim for under 1,500 words) and use the minimum number of tasks that satisfies the PRD. Do not repeat the PRD verbatim inside designMarkdown.',
       '',
@@ -431,6 +444,7 @@ export class PlannerService {
 
     const user = [
       `Project: ${project.name}`,
+      formatProjectRepository(project),
       '',
       'PRD:',
       '<prd>',

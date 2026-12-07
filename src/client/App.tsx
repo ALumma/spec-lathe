@@ -396,7 +396,15 @@ export default function App() {
                   <p className="eyebrow">Project</p>
                   <h2>{selectedProject.name}</h2>
                   <p className="project-header__meta">
-                    PRD {selectedProject.prdHash.slice(0, 12)} · saved{' '}
+                    {selectedProject.repoUrl ? (
+                      <>
+                        {selectedProject.repoUrl} · {selectedProject.baseBranch} ·{' '}
+                        {selectedProject.repoAccess} access
+                      </>
+                    ) : (
+                      'repository not configured'
+                    )}
+                    {' · '}PRD {selectedProject.prdHash.slice(0, 12)} · saved{' '}
                     {new Date(selectedProject.createdAt).toLocaleDateString()}
                   </p>
                 </div>

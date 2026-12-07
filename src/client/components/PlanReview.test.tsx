@@ -8,6 +8,7 @@ const plan: Plan = {
   version: 2,
   summary: 'Add the import pipeline and keep the existing API stable.',
   designMarkdown: '# Design\n\nPersist the plan and validate role availability.',
+  integrationPolicy: 'review',
   requirements: [
     {
       id: 'R-1',
@@ -47,6 +48,7 @@ describe('PlanReview', () => {
     expect(screen.getByText('T-1')).toBeInTheDocument();
     expect(screen.getByText('Deferred until the next milestone')).toBeInTheDocument();
     expect(screen.getByText(/Implement plan storage/)).toBeInTheDocument();
+    expect(screen.getByText(/Integration policy: Review branch/)).toBeInTheDocument();
   });
 
   it('only exposes the approval gate when requested', async () => {

@@ -4,7 +4,17 @@ import Database from 'better-sqlite3';
 
 export type DatabaseConnection = Database.Database;
 
-const SCHEMA = `
+export interface SchemaMigration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+/**
+ * The original control-plane schema. Migration 1 is deliberately idempotent
+ * so it also adopts databases created before schema_migrations existed.
+ */
+export const INITIAL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -87,6 +97,272 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_run_seq_idx ON events(run_id, seq);
 `;
 
+const PROJECT_REPOSITORY_MIGRATION = `
+ALTER TABLE projects ADD COLUMN repo_url TEXT;
+ALTER TABLE projects ADD COLUMN base_branch TEXT NOT NULL DEFAULT 'main';
+ALTER TABLE projects ADD COLUMN repo_access TEXT NOT NULL DEFAULT 'read'
+  CHECK (repo_access IN ('read', 'write'));
+ALTER TABLE projects ADD COLUMN credential_ref TEXT;
+`;
+
+const EXECUTION_SCHEMA_MIGRATION = `
+CREATE TABLE IF NOT EXISTS vm_instances (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  vm_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  ip_address TEXT,
+  ssh_user TEXT,
+  workspace_root TEXT,
+  health_state TEXT,
+  last_started_at TEXT,
+  last_stopped_at TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(provider, vm_name)
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  plan_version INTEGER NOT NULL,
+  plan_task_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  role TEXT NOT NULL,
+  status TEXT NOT NULL,
+  assigned_agent_id TEXT REFERENCES run_agents(id),
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  requirement_ids_json TEXT NOT NULL DEFAULT '[]',
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  file_scopes_json TEXT NOT NULL DEFAULT '[]',
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  branch TEXT,
+  worktree_path TEXT,
+  base_commit TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  error TEXT,
+  UNIQUE(run_id, plan_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS tasks_run_status_idx ON tasks(run_id, status);
+CREATE INDEX IF NOT EXISTS tasks_assigned_agent_idx ON tasks(assigned_agent_id);
+
+CREATE TABLE IF NOT EXISTS run_workspaces (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  vm_instance_id TEXT REFERENCES vm_instances(id),
+  repo_url TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  base_commit TEXT,
+  vm_workspace_path TEXT NOT NULL,
+  clone_status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS run_worktrees (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  run_workspace_id TEXT NOT NULL REFERENCES run_workspaces(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  branch TEXT NOT NULL,
+  path TEXT NOT NULL,
+  base_commit TEXT,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id, branch),
+  UNIQUE(path)
+);
+
+CREATE INDEX IF NOT EXISTS run_worktrees_run_idx ON run_worktrees(run_id);
+
+CREATE TABLE IF NOT EXISTS task_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  attempt_number INTEGER NOT NULL,
+  agent_id TEXT REFERENCES run_agents(id),
+  status TEXT NOT NULL,
+  started_at TEXT,
+  ended_at TEXT,
+  inference_usage_json TEXT NOT NULL DEFAULT '{}',
+  result_summary TEXT,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  error TEXT,
+  UNIQUE(task_id, attempt_number)
+);
+
+CREATE INDEX IF NOT EXISTS task_attempts_task_idx ON task_attempts(task_id);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES run_agents(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  stopped_at TEXT,
+  last_activity_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS agent_sessions_agent_idx ON agent_sessions(agent_id);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id),
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  model TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  request_duration_ms INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS usage_ledger_run_idx ON usage_ledger(run_id);
+
+CREATE TABLE IF NOT EXISTS task_evidence (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  task_attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  summary TEXT,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS task_evidence_task_idx ON task_evidence(task_id);
+
+CREATE TABLE IF NOT EXISTS repo_credentials (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  credential_kind TEXT NOT NULL,
+  access_level TEXT NOT NULL CHECK (access_level IN ('read', 'write')),
+  vm_key_path TEXT,
+  public_key TEXT,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, credential_kind)
+);
+
+CREATE INDEX IF NOT EXISTS repo_credentials_project_idx ON repo_credentials(project_id);
+
+CREATE TABLE IF NOT EXISTS git_operations (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  operation_kind TEXT NOT NULL CHECK (operation_kind IN ('push', 'merge')),
+  source_branch TEXT,
+  target_branch TEXT,
+  source_commit TEXT,
+  target_commit TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS git_operations_run_idx ON git_operations(run_id);
+
+CREATE TABLE IF NOT EXISTS confirmations (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS confirmations_run_status_idx ON confirmations(run_id, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS runs_single_active_idx
+  ON runs((1))
+  WHERE status IN (
+    'planning',
+    'awaiting_answers',
+    'plan_review',
+    'approved',
+    'executing',
+    'waiting_for_user'
+  );
+`;
+
+export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
+  { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
+  { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
+  { version: 3, name: 'durable_execution_schema', sql: EXECUTION_SCHEMA_MIGRATION },
+];
+
+export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;
+
+const MIGRATIONS_TABLE = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+`;
+
+function assertMigrationPlan(): void {
+  const versions = SCHEMA_MIGRATIONS.map((migration) => migration.version);
+  const unique = new Set(versions);
+  if (unique.size !== versions.length || versions.some((version, index) => version !== index + 1)) {
+    throw new Error('Schema migrations must be unique and sequential starting at 1');
+  }
+}
+
+export function migrateDatabase(db: DatabaseConnection): void {
+  assertMigrationPlan();
+  db.exec(MIGRATIONS_TABLE);
+
+  const appliedRows = db
+    .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
+    .all() as { version: number }[];
+  const applied = new Set(appliedRows.map((row) => row.version));
+  const knownVersions = new Set(SCHEMA_MIGRATIONS.map((migration) => migration.version));
+
+  for (const version of applied) {
+    if (!knownVersions.has(version)) {
+      throw new Error(
+        `Database schema version ${version} is newer than this server supports (${CURRENT_SCHEMA_VERSION})`,
+      );
+    }
+  }
+
+  const sortedApplied = [...applied].sort((left, right) => left - right);
+  sortedApplied.forEach((version, index) => {
+    if (version !== index + 1) {
+      throw new Error(`Database schema migration history has a gap at version ${index + 1}`);
+    }
+  });
+
+  for (const migration of SCHEMA_MIGRATIONS) {
+    if (applied.has(migration.version)) continue;
+
+    const apply = db.transaction(() => {
+      db.exec(migration.sql);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        migration.version,
+        migration.name,
+        new Date().toISOString(),
+      );
+    });
+    apply();
+  }
+
+  db.pragma(`user_version = ${CURRENT_SCHEMA_VERSION}`);
+}
+
 export function openDatabase(path: string): DatabaseConnection {
   if (path !== ':memory:') {
     mkdirSync(dirname(path), { recursive: true });
@@ -96,7 +372,8 @@ export function openDatabase(path: string): DatabaseConnection {
   db.pragma('foreign_keys = ON');
   if (path !== ':memory:') {
     db.pragma('journal_mode = WAL');
+    db.pragma('busy_timeout = 5000');
   }
-  db.exec(SCHEMA);
+  migrateDatabase(db);
   return db;
 }

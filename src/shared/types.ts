@@ -1,13 +1,25 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { Plan } from './plan';
+import type { RepoAccess } from './repository';
 
 export interface Project {
   id: string;
   name: string;
   prdMarkdown: string;
   prdHash: string;
+  repoUrl: string | null;
+  baseBranch: string;
+  repoAccess: RepoAccess;
+  credentialRef: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RunRepositorySnapshot {
+  repoUrl: string;
+  baseBranch: string;
+  repoAccess: RepoAccess;
+  credentialRef: string | null;
 }
 
 export interface AgentTemplateSummary {
@@ -38,6 +50,7 @@ export interface Run {
   id: string;
   projectId: string;
   status: RunStatus;
+  repository: RunRepositorySnapshot | null;
   planVersion: number;
   approvedPlanVersion: number | null;
   designApprovedAt: string | null;
@@ -85,6 +98,10 @@ export interface ProjectDetail {
 export interface CreateProjectInput {
   name: string;
   prdMarkdown: string;
+  repoUrl: string;
+  baseBranch?: string;
+  repoAccess?: RepoAccess;
+  credentialRef?: string;
 }
 
 export interface CreateRunInput {

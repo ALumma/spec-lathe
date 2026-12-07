@@ -4,12 +4,14 @@ import { materializePlan, validatePlanContent } from '../../shared/plan';
 import type { RunStatus } from '../../shared/status';
 import type {
   AgentTemplateSummary,
+  CreateProjectInput,
   Project,
   ProjectDetail,
   Run,
   RunAgent,
   RunDetail,
 } from '../../shared/types';
+import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
 import { conflict, notFound, unprocessable } from '../errors';
 import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
@@ -48,13 +50,17 @@ export class RunService {
     );
   }
 
-  createProject(input: { name: string; prdMarkdown: string }): Project {
+  createProject(input: CreateProjectInput): Project {
     const id = randomUUID();
     return this.store.createProject({
       id,
       name: input.name.trim(),
       prdMarkdown: input.prdMarkdown,
       prdHash: sha256(input.prdMarkdown),
+      repoUrl: input.repoUrl.trim(),
+      baseBranch: input.baseBranch?.trim() || DEFAULT_BASE_BRANCH,
+      repoAccess: input.repoAccess ?? 'read',
+      credentialRef: input.credentialRef?.trim() || null,
     });
   }
 
@@ -77,6 +83,12 @@ export class RunService {
   ): Promise<CreateRunResult> {
     const project = this.store.getProject(projectId);
     if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
+    if (!project.repoUrl) {
+      throw unprocessable(
+        'PROJECT_REPOSITORY_MISSING',
+        `Project ${projectId} has no repository configured`,
+      );
+    }
 
     const templates = await loadAgentTemplates(this.agentsDir);
     const roster = buildRoster(templates, agentCounts, { maxAgents: this.maxAgents });
@@ -88,6 +100,12 @@ export class RunService {
         templates.map((template) => [template.key, template.hash]),
       ),
       inference: 'standard',
+      repository: {
+        repoUrl: project.repoUrl,
+        baseBranch: project.baseBranch,
+        repoAccess: project.repoAccess,
+        credentialRef: project.credentialRef,
+      },
     };
 
     const run = this.store.createRunWithAgents({

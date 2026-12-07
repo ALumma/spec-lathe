@@ -49,7 +49,7 @@ export function PlanImport({ onImport, busy = false }: PlanImportProps) {
             rows={10}
             spellCheck={false}
             placeholder={
-              '{\n  "summary": "…",\n  "designMarkdown": "…",\n  "requirements": [],\n  "tasks": []\n}'
+              '{\n  "summary": "…",\n  "designMarkdown": "…",\n  "integrationPolicy": "auto-merge",\n  "requirements": [],\n  "tasks": []\n}'
             }
           />
         </label>
