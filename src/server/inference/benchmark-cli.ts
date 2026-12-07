@@ -15,7 +15,7 @@ Options:
   --base-url URL      TensorFold server URL (default: TENSORFOLD_BASE_URL or http://127.0.0.1:8080/v1)
   --model ID          Served model name (default: TENSORFOLD_MODEL or first model listed)
   --concurrency N     Concurrent sessions to verify, 1-8 (default: 8)
-  --timeout MS        Request timeout in milliseconds (default: TENSORFOLD_TIMEOUT_MS or 120000)
+  --timeout MS        Request timeout in milliseconds (default: TENSORFOLD_TIMEOUT_MS or 300000)
   --out PATH          Write the full JSON report to a file
   --json              Print the JSON report instead of the human-readable summary
   --help              Show this help

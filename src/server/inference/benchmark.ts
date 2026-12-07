@@ -86,8 +86,7 @@ function addUsage(total: InferenceUsage, usage: InferenceUsage): void {
   total.outputTokens += usage.outputTokens;
   total.totalTokens += usage.totalTokens;
   total.reasoningTokens = (total.reasoningTokens ?? 0) + (usage.reasoningTokens ?? 0);
-  total.cachedInputTokens =
-    (total.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+  total.cachedInputTokens = (total.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
 }
 
 async function runCheck(
@@ -245,16 +244,14 @@ export async function runTensorFoldBenchmark(
           },
         ],
         tools: [benchmarkTool],
-        toolChoice: { type: 'function', function: { name: 'record_benchmark' } },
+        toolChoice: 'auto',
         parallelToolCalls: false,
         maxTokens: options.maxTokens ?? 128,
         temperature: 0,
       });
       addUsage(usage, response.usage);
 
-      const call = response.toolCalls.find(
-        (candidate) => candidate.name === 'record_benchmark',
-      );
+      const call = response.toolCalls.find((candidate) => candidate.name === 'record_benchmark');
       if (!call) {
         throw new Error('Model did not return a record_benchmark tool call');
       }

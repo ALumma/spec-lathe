@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, and a React operator UI. The actual agent runtime and inference integration are deliberately not wired yet.
+This repository currently contains the **control-plane foundation plus the planner inference path**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime is not wired yet.
 
 ## Current status
 
@@ -26,12 +26,19 @@ Implemented:
 - Stop and resume of planning/approved runs
 - Versioned plan history and append-only event log
 - Deterministic task dispatcher with dependency and concurrency tests
-- React UI for project intake, roster setup, run state, traceability review, approval, and event inspection
+- TensorFold OpenAI-compatible adapter with health, model discovery, chat, tool calls, usage accounting, and typed errors
+- Persisted freeform planner chat
+- Separate plan synthesis:
+  - native JSON schema enforcement when the model reports structured-output support
+  - prompt-validated JSON fallback with JSON extraction and bounded repair turns
+  - schema and roster validation before a plan version is stored
+- TensorFold benchmark CLI for health, discovery, chat, structured output, tools, concurrency, and usage
+- React UI for project intake, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
+
+The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
-- TensorFold or any inference integration
-- Planner conversation and question flow
 - Agent process execution, VM lifecycle, worktrees, or tool execution
 - Wiring the scheduler to real agents
 - UI editing of agent templates
@@ -41,7 +48,7 @@ Not implemented yet:
 - Stop/edit/resume migration semantics for changed rosters or templates
 - Tailscale deployment automation
 - Authentication or multi-user access
-- Secret redaction, because no inference credentials or agent logs are stored yet
+- Secret redaction, because agent logs are not stored yet
 
 ## Requirements
 
@@ -52,8 +59,12 @@ Not implemented yet:
 
 ```bash
 npm install
+cp .env.example .env
+# Set TENSORFOLD_BASE_URL, TENSORFOLD_MODEL, and TENSORFOLD_API_KEY in .env.
 npm run dev
 ```
+
+The server and benchmark CLI load `.env` automatically. Variables already present in the host environment take precedence. `.env` is gitignored and must never be committed.
 
 The API listens on `http://127.0.0.1:4310`. Vite serves the UI on `http://127.0.0.1:5173` and proxies `/api` to the server.
 
@@ -68,15 +79,30 @@ The built server serves the UI and API from `http://127.0.0.1:4310`.
 
 Environment variables:
 
-| Variable           | Default         | Purpose                  |
-| ------------------ | --------------- | ------------------------ |
-| `HOST`             | `127.0.0.1`     | API bind address         |
-| `PORT`             | `4310`          | API port                 |
-| `SPEC_LATHE_DB_PATH`    | `data/spec-lathe.db` | SQLite database path     |
-| `SPEC_LATHE_AGENTS_DIR` | `agents`             | Agent template directory |
-| `SPEC_LATHE_STATIC_DIR` | `dist/client`        | Built UI directory       |
+| Variable                | Default                 | Purpose                                                           |
+| ----------------------- | ----------------------- | ----------------------------------------------------------------- |
+| `HOST`                  | `127.0.0.1`             | API bind address                                                  |
+| `PORT`                  | `4310`                  | API port                                                          |
+| `SPEC_LATHE_DB_PATH`    | `data/spec-lathe.db`    | SQLite database path                                              |
+| `SPEC_LATHE_AGENTS_DIR` | `agents`                | Agent template directory                                          |
+| `SPEC_LATHE_STATIC_DIR` | `dist/client`           | Built UI directory                                                |
+| `TENSORFOLD_BASE_URL`   | `http://127.0.0.1:8080` | TensorFold server root; `/v1` is appended when absent             |
+| `TENSORFOLD_MODEL`      | first served model      | Model ID used for planner chat and plan synthesis                 |
+| `TENSORFOLD_API_KEY`    | none                    | Bearer token for TensorFold; required when the server enforces it |
+| `TENSORFOLD_TIMEOUT_MS` | `300000`                | Per-request inference timeout                                     |
+| `TENSORFOLD_MAX_TOKENS` | `16384`                 | Output-token headroom; reasoning models need a meaningful budget  |
 
 The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
+
+## TensorFold validation
+
+Run the capability benchmark against the configured server:
+
+```bash
+npm run benchmark:tensorfold -- --out benchmark-results/tensorfold.json
+```
+
+The benchmark checks health, model discovery, basic chat, native structured JSON, tool calling, eight concurrent sessions, and token usage. The API key is read from `.env` and is never written to the report.
 
 ## Tests and checks
 
@@ -94,7 +120,9 @@ Current coverage is focused on:
 - scheduler concurrency, dependencies, role matching, and failure propagation
 - the API lifecycle from project creation through approval
 - single-active-run enforcement
-- component behavior for roster setup, project intake, agent graph, and plan review
+- TensorFold client protocol handling, typed errors, and configuration loading
+- planner chat persistence, plan synthesis, JSON repair, and fail-closed behavior
+- component behavior for roster setup, project intake, agent graph, planner chat, and plan review
 
 ## Agent templates
 
@@ -160,13 +188,15 @@ The server accepts a plan with this shape:
 }
 ```
 
-The UI includes a temporary JSON import bridge on planning runs so the approval and traceability path can be exercised before the planner runtime exists.
+The planner chat produces this artifact through the **Draft plan** action. A JSON import bridge remains available on planning and plan-review runs as a fallback for development and recovery. It uses the same validation and approval path as synthesized plans.
 
 ## Key design choices
 
 - **Planner proposes; the deterministic core schedules.** The planner may output tasks and priorities, but queueing, concurrency, retries, and state transitions live in the platform.
+- **Chat is freeform; the plan artifact is structured.** Planner conversation is natural-language Markdown. Only the plan artifact and machine-consumed actions use JSON.
 - **The planner is not configurable through the normal UI.** Only a direct file edit can violate the template invariant, and the loader rejects an unlocked or missing planner.
 - **Plans are validated before storage.** A planner cannot bypass traceability, role availability, or dependency checks.
+- **Structured output degrades explicitly.** Native `response_format` is preferred when advertised. Otherwise the planner uses prompt-validated JSON with bounded repair attempts and records the degradation in the event log.
 - **Configuration is snapshotted.** Roster and template versions are frozen at run creation.
 - **One active run globally.** Draft runs can exist, but starting another run while one is active returns a conflict.
 - **Permissions are advisory.** All agents are expected to share one VM and shell identity in v1. Agent permissions describe expected behavior, not a security boundary.
@@ -178,8 +208,9 @@ The UI includes a temporary JSON import bridge on planning runs so the approval 
 agents/                 Editable Markdown agent templates
 src/shared/             Plan schemas, statuses, shared API types
 src/server/domain/      Plan validation, templates, roster, scheduler
+src/server/inference/   TensorFold adapter, config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
-src/server/services/    Run lifecycle and approval logic
+src/server/services/    Run lifecycle, approval, and planner services
 src/server/routes.ts    Fastify API
 src/client/             React operator UI
 src/test/               Client test setup
@@ -189,12 +220,12 @@ src/test/               Client test setup
 
 The next engineering pass should resolve and implement:
 
-1. Agent runtime and TensorFold session management
-2. Planner chat, persisted conversation, and blocking questions
-3. Scheduler-to-runtime integration, retries, and task evidence
-4. Reviewer gate, remediation limits, and escalation rules
-5. Stop/edit/resume migration for changed templates and rosters
-6. Communication topology: advisory messaging versus control-plane delegation
-7. VM lifecycle, worktree creation, and environment constraints
-8. Real-time event streaming and log redaction
-9. Tailscale-only deployment packaging
+1. Agent runtime and per-agent TensorFold session management
+2. Scheduler-to-runtime integration, retries, and task evidence
+3. Reviewer gate, remediation limits, and escalation rules
+4. Stop/edit/resume migration for changed templates and rosters
+5. Communication topology: advisory messaging versus control-plane delegation
+6. VM lifecycle, worktree creation, and environment constraints
+7. Real-time event streaming and log redaction
+8. Tailscale-only deployment packaging
+9. Durable planner context budgeting by tokens rather than character caps
