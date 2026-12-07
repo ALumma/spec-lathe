@@ -298,8 +298,15 @@ ol {
   font-weight: 600;
 }
 
+.field__hint {
+  color: var(--text-faint);
+  font-size: 0.68rem;
+  line-height: 1.4;
+}
+
 input,
-textarea {
+textarea,
+select {
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 0.6rem;
@@ -313,13 +320,15 @@ textarea {
 }
 
 input:focus,
-textarea:focus {
+textarea:focus,
+select:focus {
   border-color: rgb(242 179 93 / 65%);
   box-shadow: 0 0 0 3px rgb(242 179 93 / 12%);
 }
 
 input:disabled,
-textarea:disabled {
+textarea:disabled,
+select:disabled {
   opacity: 0.6;
 }
 
@@ -796,6 +805,14 @@ input[type='number'] {
   max-width: 58rem;
   margin-bottom: 1rem;
   color: var(--text-muted);
+}
+
+.plan-review__policy {
+  max-width: 58rem;
+  margin-bottom: 1rem;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
 }
 
 .metric-grid {

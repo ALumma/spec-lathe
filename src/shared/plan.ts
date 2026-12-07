@@ -8,6 +8,7 @@ export const idSchema = z
   .regex(/^[A-Za-z][A-Za-z0-9._-]*$/, 'Use a stable identifier beginning with a letter');
 
 export const requirementDispositionSchema = z.enum(['planned', 'existing', 'deferred']);
+export const integrationPolicySchema = z.enum(['auto-merge', 'review']).default('auto-merge');
 
 export const requirementSchema = z.object({
   id: idSchema,
@@ -36,6 +37,7 @@ export const planTaskSchema = z.object({
 export const planContentSchema = z.object({
   summary: z.string().trim().min(1),
   designMarkdown: z.string().trim().min(1),
+  integrationPolicy: integrationPolicySchema,
   requirements: z.array(requirementSchema).min(1),
   tasks: z.array(planTaskSchema).min(1),
 });
@@ -45,6 +47,7 @@ export const planSchema = planContentSchema.extend({
 });
 
 export type RequirementDisposition = z.infer<typeof requirementDispositionSchema>;
+export type IntegrationPolicy = z.infer<typeof integrationPolicySchema>;
 export type PlanRequirement = z.infer<typeof requirementSchema>;
 export type PlanTask = z.infer<typeof planTaskSchema>;
 export type PlanContent = z.infer<typeof planContentSchema>;

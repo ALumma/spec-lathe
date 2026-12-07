@@ -2,6 +2,7 @@ import type { PlanContent } from '../shared/plan';
 import type {
   AgentTemplateSummary,
   ApiErrorBody,
+  CreateProjectInput,
   CreateRunInput,
   HealthResponse,
   Project,
@@ -67,7 +68,7 @@ export const api = {
     return request('/projects');
   },
 
-  createProject(input: { name: string; prdMarkdown: string }): Promise<{ project: Project }> {
+  createProject(input: CreateProjectInput): Promise<{ project: Project }> {
     return request('/projects', {
       method: 'POST',
       body: jsonBody(input),

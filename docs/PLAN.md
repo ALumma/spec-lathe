@@ -22,6 +22,10 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Markdown agent templates with a locked, mandatory planner
 - Roster construction with an eight-agent ceiling
 - SQLite persistence for projects, runs, agents, plans, planner messages, and events
+- Forward-only schema migrations with a `schema_migrations` ledger
+- Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
+- Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
+- Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
 - Plan validation, traceability, dependency checks, and approval gate
 - Stop/resume lifecycle
 - Deterministic in-memory scheduler
@@ -44,9 +48,9 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` only changes the run status. It does not start agents.
 - The scheduler exists but is not connected to persistence or agents.
-- There is no GitHub repository remote, VM workspace, or repository credential on a project.
+- Project repository metadata exists, but there is no clone, access verification, or credential provisioning.
 - There is no Tart VM lifecycle manager or SSH command executor.
-- There are no persisted tasks, attempts, sessions, workspaces, worktrees, or usage records.
+- Execution tables exist, but no plan tasks are materialized and no runtime persists attempts, sessions, workspaces, worktrees, or usage records.
 - There is no agent runtime or tool execution loop.
 - There is no planner repository inspection loop.
 - There is no push/merge integration path.
@@ -539,20 +543,25 @@ Critical path: **VM environment + repo access → schema → worktree manager �
 
 ## Immediate next tasks
 
+Completed in the current foundation pass:
+
+- Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) and per-run snapshots.
+- Forward schema migrations, execution tables, and the integration policy in the plan artifact.
+
+Next:
+
 1. Add Tart VM configuration, programmatic start/stop, health checks, and an SSH command executor.
-2. Add `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef` to projects and run snapshots.
-3. Add the project repository credential flow and access test (`git ls-remote`).
-4. Add schema migrations, execution tables, and the integration policy to the plan artifact.
-5. Provision a run workspace and clone at planning start; record the base commit.
-6. Give the planner read-only repository inspection tools.
-7. Materialize approved plan tasks into `tasks`.
-8. Implement the worktree/branch manager with policy-gated push and merge.
-9. Implement tool execution with path and command guardrails.
-10. Implement a fake agent session that completes one task.
-11. Run one real TensorFold task against a temp repository.
-12. Build the persisted orchestrator loop.
-13. Add stop/resume, startup reconciliation, and Git side-effect recovery.
-14. Add the execution task board, integration status, and logs UI.
+2. Add the project repository credential flow and access test (`git ls-remote`).
+3. Provision a run workspace and clone at planning start; record the base commit.
+4. Give the planner read-only repository inspection tools.
+5. Materialize approved plan tasks into `tasks`.
+6. Implement the worktree/branch manager with policy-gated push and merge.
+7. Implement tool execution with path and command guardrails.
+8. Implement a fake agent session that completes one task.
+9. Run one real TensorFold task against a temp repository.
+10. Build the persisted orchestrator loop.
+11. Add stop/resume, startup reconciliation, and Git side-effect recovery.
+12. Add the execution task board, integration status, and logs UI.
 
 ---
 

@@ -1,13 +1,38 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import {
+  DEFAULT_BASE_BRANCH,
+  gitBranchNameSchema,
+  gitHubRemoteUrlSchema,
+  repoAccessSchema,
+} from '../shared/repository';
 import { badRequest } from './errors';
 import type { PlannerService } from './services/planner-service';
 import type { RunService } from './services/run-service';
 
-const createProjectSchema = z.object({
-  name: z.string().trim().min(1).max(160),
-  prdMarkdown: z.string().min(1).max(2_000_000),
-});
+const createProjectSchema = z
+  .object({
+    name: z.string().trim().min(1).max(160),
+    prdMarkdown: z.string().min(1).max(2_000_000),
+    repoUrl: gitHubRemoteUrlSchema,
+    baseBranch: gitBranchNameSchema.default(DEFAULT_BASE_BRANCH),
+    repoAccess: repoAccessSchema.default('read'),
+    credentialRef: z
+      .string()
+      .trim()
+      .max(500)
+      .optional()
+      .transform((value) => value || undefined),
+  })
+  .superRefine((value, context) => {
+    if (value.repoAccess === 'write' && !value.credentialRef) {
+      context.addIssue({
+        code: 'custom',
+        path: ['credentialRef'],
+        message: 'Write access requires a VM credential reference',
+      });
+    }
+  });
 
 const createRunSchema = z.object({
   agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),

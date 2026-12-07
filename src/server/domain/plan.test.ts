@@ -10,6 +10,7 @@ function validPlan(): PlanContent {
   return {
     summary: 'Add a small but complete project intake flow.',
     designMarkdown: '# Design\n\nStore the PRD, validate it, and expose a traceable plan.',
+    integrationPolicy: 'auto-merge',
     requirements: [
       {
         id: 'R-1',
@@ -56,6 +57,31 @@ describe('plan validation', () => {
     expect(result.valid).toBe(true);
     expect(result.issues).toEqual([]);
     expect(result.plan?.tasks).toHaveLength(2);
+  });
+
+  it('defaults the integration policy to auto-merge for older plan payloads', () => {
+    const { integrationPolicy: _ignored, ...planWithoutPolicy } = validPlan();
+
+    const result = validatePlanContent(planWithoutPolicy);
+
+    expect(result.valid).toBe(true);
+    expect(result.plan?.integrationPolicy).toBe('auto-merge');
+  });
+
+  it('accepts a review integration policy', () => {
+    const plan = { ...validPlan(), integrationPolicy: 'review' as const };
+
+    const result = validatePlanContent(plan);
+
+    expect(result.valid).toBe(true);
+    expect(result.plan?.integrationPolicy).toBe('review');
+  });
+
+  it('rejects an unknown integration policy', () => {
+    const result = validatePlanContent({ ...validPlan(), integrationPolicy: 'force-merge' });
+
+    expect(result.valid).toBe(false);
+    expect(result.issues.map((issue) => issue.code)).toContain('SCHEMA_INVALID');
   });
 
   it('rejects a planned requirement with no task', () => {

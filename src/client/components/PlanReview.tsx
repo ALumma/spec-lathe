@@ -25,6 +25,17 @@ export function PlanReview({ plan, canApprove = false, busy = false, onApprove }
 
       <p className="plan-review__summary">{plan.summary}</p>
 
+      <p className="plan-review__policy">
+        <strong>
+          Integration policy: {plan.integrationPolicy === 'review' ? 'Review branch' : 'Auto-merge'}
+          .
+        </strong>{' '}
+        {plan.integrationPolicy === 'review'
+          ? 'The orchestrator pushes the run branch and stops for your review before merging into the base branch.'
+          : 'After tests and reviewer sign-off, the orchestrator merges the run branch into the base branch and pushes.'}{' '}
+        Force-push and automatic branch deletion are prohibited.
+      </p>
+
       <div className="metric-grid">
         <div className="metric">
           <span className="metric__value">{plan.requirements.length}</span>

@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation plus the planner inference path**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, Tart VM lifecycle, repository provisioning, and Git integration are not wired yet.
+This repository currently contains the **control-plane foundation, the planner inference path, and the durable execution schema**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, Tart VM lifecycle, repository cloning and credentials, and Git integration are not wired yet.
 
 ## Current status
 
@@ -14,6 +14,13 @@ Implemented:
 - Roster configuration with a hard eight-agent ceiling
 - Per-run snapshot of effective agent templates
 - SQLite persistence for projects, runs, agents, plan versions, and events
+- Forward-only schema migrations with a `schema_migrations` ledger
+- Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
+- Project repository metadata:
+  - `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef`
+  - GitHub HTTPS/SSH remote and branch validation
+  - repository configuration snapshotted into each run
+- Integration policy (`auto-merge` or `review`) recorded in the plan artifact and shown at plan review
 - Structured plan validation:
   - unique requirement and task IDs
   - every planned requirement mapped to work
@@ -41,7 +48,7 @@ Not implemented yet:
 
 - Agent process execution and tool loops
 - Tart VM lifecycle management and SSH command execution
-- GitHub repository cloning, access verification, and repository credentials
+- GitHub repository cloning, access verification, and repository credential provisioning
 - Planner repository inspection
 - Task materialization, worktrees, and branch management
 - Policy-gated push and merge integration
@@ -171,6 +178,7 @@ The server accepts a plan with this shape:
 {
   "summary": "Short design summary",
   "designMarkdown": "# Design\n\nDetails...",
+  "integrationPolicy": "auto-merge",
   "requirements": [
     {
       "id": "R-1",
@@ -194,11 +202,13 @@ The server accepts a plan with this shape:
 }
 ```
 
+`integrationPolicy` is `auto-merge` or `review`. Older payloads that omit it default to `auto-merge`, preserving the JSON import bridge. The planner derives the policy from the PRD, and the review UI shows it before approval.
+
 The planner chat produces this artifact through the **Draft plan** action. A JSON import bridge remains available on planning and plan-review runs as a fallback for development and recovery. It uses the same validation and approval path as synthesized plans.
 
-## Target repository and VM model (planned)
+## Target repository and VM model
 
-Execution will target an existing GitHub repository rather than a host-local path:
+Execution will target an existing GitHub repository rather than a host-local path. Repository metadata and the per-run snapshot are implemented; cloning, credential provisioning, and access verification are still planned.
 
 - `repoUrl` — GitHub remote URL
 - `baseBranch` — branch to start from, default `main`
@@ -236,7 +246,7 @@ The plan artifact will record an integration policy derived from the PRD:
 
 ```text
 agents/                 Editable Markdown agent templates
-src/shared/             Plan schemas, statuses, shared API types
+src/shared/             Plan schemas, statuses, repository validation, shared API types
 src/server/domain/      Plan validation, templates, roster, scheduler
 src/server/inference/   TensorFold adapter, config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
@@ -257,8 +267,7 @@ The next engineering pass should resolve and implement:
 5. Communication topology: advisory messaging versus control-plane delegation
 6. Tart VM lifecycle details: image, SSH contract, workspace root, and idle stop policy
 7. GitHub repository provisioning, credential flow, worktree creation, and push/merge idempotency
-8. Task/attempt/usage schema migrations and plan-level integration policy
-9. Real-time event streaming and log redaction
-10. Tailscale-only deployment packaging
-11. Durable planner context budgeting by tokens rather than character caps
-12. GitHub pull-request automation, if deploy keys are replaced by a token or GitHub App
+8. Real-time event streaming and log redaction
+9. Tailscale-only deployment packaging
+10. Durable planner context budgeting by tokens rather than character caps
+11. GitHub pull-request automation, if deploy keys are replaced by a token or GitHub App

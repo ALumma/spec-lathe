@@ -99,9 +99,7 @@ describe('TensorFoldClient', () => {
     if (!chatRequest) {
       throw new Error('Missing chat request');
     }
-    expect(new Headers(chatRequest.init?.headers).get('authorization')).toBe(
-      'Bearer secret',
-    );
+    expect(new Headers(chatRequest.init?.headers).get('authorization')).toBe('Bearer secret');
     expect(requestBody(chatRequest.init)).toMatchObject({
       model: 'local-model',
       stream: false,

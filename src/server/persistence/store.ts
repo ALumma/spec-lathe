@@ -9,6 +9,7 @@ import type {
   Run,
   RunAgent,
   RunEvent,
+  RunRepositorySnapshot,
 } from '../../shared/types';
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
@@ -18,6 +19,10 @@ interface ProjectRow {
   name: string;
   prd_markdown: string;
   prd_hash: string;
+  repo_url: string | null;
+  base_branch: string;
+  repo_access: 'read' | 'write';
+  credential_ref: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -85,9 +90,18 @@ function mapProject(row: ProjectRow): Project {
     name: row.name,
     prdMarkdown: row.prd_markdown,
     prdHash: row.prd_hash,
+    repoUrl: row.repo_url,
+    baseBranch: row.base_branch,
+    repoAccess: row.repo_access,
+    credentialRef: row.credential_ref,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function repositoryFromConfig(configJson: string): RunRepositorySnapshot | null {
+  const config = JSON.parse(configJson) as { repository?: RunRepositorySnapshot };
+  return config.repository ?? null;
 }
 
 function mapRun(row: RunRow): Run {
@@ -95,6 +109,7 @@ function mapRun(row: RunRow): Run {
     id: row.id,
     projectId: row.project_id,
     status: row.status,
+    repository: repositoryFromConfig(row.config_json),
     planVersion: row.plan_version,
     approvedPlanVersion: row.approved_plan_version,
     designApprovedAt: row.design_approved_at,
@@ -150,14 +165,31 @@ export class Store {
     name: string;
     prdMarkdown: string;
     prdHash: string;
+    repoUrl: string;
+    baseBranch: string;
+    repoAccess: 'read' | 'write';
+    credentialRef: string | null;
   }): Project {
     const timestamp = now();
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, prd_markdown, prd_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (
+          id, name, prd_markdown, prd_hash, repo_url, base_branch, repo_access,
+          credential_ref, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(input.id, input.name, input.prdMarkdown, input.prdHash, timestamp, timestamp);
+      .run(
+        input.id,
+        input.name,
+        input.prdMarkdown,
+        input.prdHash,
+        input.repoUrl,
+        input.baseBranch,
+        input.repoAccess,
+        input.credentialRef,
+        timestamp,
+        timestamp,
+      );
 
     const project = this.getProject(input.id);
     if (!project) throw new Error('Project insert failed');

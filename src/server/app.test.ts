@@ -33,6 +33,7 @@ function plan(): PlanContent {
   return {
     summary: 'Build a project intake flow with an approval gate.',
     designMarkdown: '# Design\n\nUse SQLite for state and validate plans before approval.',
+    integrationPolicy: 'auto-merge',
     requirements: [
       {
         id: 'R-1',
@@ -115,14 +116,27 @@ describe('control-plane API', () => {
     await app.close();
   });
 
-  async function createProject(name = 'Test project') {
+  async function createProject(name = 'Test project', overrides: Record<string, unknown> = {}) {
     const response = await app.inject({
       method: 'POST',
       url: '/api/projects',
-      payload: { name, prdMarkdown: '# PRD\n\nBuild a thing.' },
+      payload: {
+        name,
+        prdMarkdown: '# PRD\n\nBuild a thing.',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        ...overrides,
+      },
     });
     expect(response.statusCode).toBe(201);
-    return response.json().project as { id: string; name: string; prdHash: string };
+    return response.json().project as {
+      id: string;
+      name: string;
+      prdHash: string;
+      repoUrl: string | null;
+      baseBranch: string;
+      repoAccess: string;
+      credentialRef: string | null;
+    };
   }
 
   async function createRun(projectId: string, agentCounts: Record<string, number> = {}) {
@@ -133,7 +147,16 @@ describe('control-plane API', () => {
     });
     expect(response.statusCode).toBe(201);
     return response.json() as {
-      run: { id: string; status: string };
+      run: {
+        id: string;
+        status: string;
+        repository: {
+          repoUrl: string;
+          baseBranch: string;
+          repoAccess: string;
+          credentialRef: string | null;
+        } | null;
+      };
       roster: { id: string; role: string; name: string }[];
     };
   }
@@ -154,9 +177,21 @@ describe('control-plane API', () => {
   it('runs the full project, plan review, and approval flow', async () => {
     const project = await createProject();
     expect(project.prdHash).toHaveLength(64);
+    expect(project).toMatchObject({
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
 
     const created = await createRun(project.id, { worker: 1, reviewer: 1, tester: 1 });
     expect(created.run.status).toBe('draft');
+    expect(created.run.repository).toEqual({
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
     expect(created.roster).toHaveLength(4);
     expect(created.roster.map((agent) => agent.name)).toContain('Planner');
 
@@ -204,6 +239,56 @@ describe('control-plane API', () => {
     expect(eventTypes).toEqual(
       expect.arrayContaining(['run.created', 'run.started', 'plan.submitted', 'plan.approved']),
     );
+  });
+
+  it('validates repository metadata when a project is created', async () => {
+    const invalidUrl = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        name: 'Invalid URL',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://gitlab.com/example/spec-lathe.git',
+      },
+    });
+    expect(invalidUrl.statusCode).toBe(400);
+    expect(invalidUrl.json().error.code).toBe('INVALID_REQUEST');
+
+    const invalidBranch = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        name: 'Invalid branch',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main..next',
+      },
+    });
+    expect(invalidBranch.statusCode).toBe(400);
+
+    const writeWithoutCredential = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        name: 'Write without credential',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        repoAccess: 'write',
+      },
+    });
+    expect(writeWithoutCredential.statusCode).toBe(400);
+    expect(writeWithoutCredential.json().error.code).toBe('INVALID_REQUEST');
+
+    const project = await createProject('Write project', {
+      baseBranch: 'release/v1',
+      repoAccess: 'write',
+      credentialRef: 'vm:spec-lathe/deploy-key',
+    });
+    expect(project).toMatchObject({
+      baseBranch: 'release/v1',
+      repoAccess: 'write',
+      credentialRef: 'vm:spec-lathe/deploy-key',
+    });
   });
 
   it('allows only one active run across projects', async () => {

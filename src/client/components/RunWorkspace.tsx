@@ -75,6 +75,11 @@ export function RunWorkspace({
           </div>
           <p className="run-header__meta">
             <span>run {run.id.slice(0, 8)}</span>
+            {run.repository ? (
+              <span>
+                {run.repository.repoUrl} @ {run.repository.baseBranch}
+              </span>
+            ) : null}
             <span>plan v{run.planVersion}</span>
             {run.designApprovedAt ? (
               <span>approved {new Date(run.designApprovedAt).toLocaleString()}</span>
