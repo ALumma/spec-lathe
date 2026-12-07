@@ -80,14 +80,17 @@ function plan(): PlanContent {
   };
 }
 
-function chatResponse(content: string): InferenceChatResponse {
+function chatResponse(
+  content: string,
+  finishReason: InferenceChatResponse['finishReason'] = 'stop',
+): InferenceChatResponse {
   return {
     id: 'chat-response',
     model: 'fake-model',
     content,
     reasoning: null,
     toolCalls: [],
-    finishReason: 'stop',
+    finishReason,
     usage: {
       inputTokens: 10,
       outputTokens: 5,
@@ -223,6 +226,29 @@ describe('planner chat and plan synthesis', () => {
 
     const eventTypes = body.events.map((event: { type: string }) => event.type);
     expect(eventTypes).toContain('planner.chat.completed');
+  });
+
+  it('marks a chat response that hit the output limit', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse('A partial answer', 'length'));
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/messages`,
+      payload: { message: 'Give me a long answer.' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.messages[1].content).toContain('A partial answer');
+    expect(body.messages[1].content).toContain(
+      '[Response truncated at the model output token limit.]',
+    );
+
+    const completed = body.events.find(
+      (event: { type: string }) => event.type === 'planner.chat.completed',
+    );
+    expect(completed.payload.finishReason).toBe('length');
   });
 
   it('synthesizes a plan in a separate inference call and stores it', async () => {

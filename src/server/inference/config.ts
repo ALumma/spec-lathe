@@ -15,14 +15,10 @@ export interface TensorFoldConfigOverrides {
 }
 
 export const DEFAULT_TENSORFOLD_BASE_URL = 'http://127.0.0.1:8080/v1';
-export const DEFAULT_TENSORFOLD_TIMEOUT_MS = 120_000;
-export const DEFAULT_TENSORFOLD_MAX_TOKENS = 4096;
+export const DEFAULT_TENSORFOLD_TIMEOUT_MS = 300_000;
+export const DEFAULT_TENSORFOLD_MAX_TOKENS = 16_384;
 
-function positiveInteger(
-  value: string | undefined,
-  fallback: number,
-  name: string,
-): number {
+function positiveInteger(value: string | undefined, fallback: number, name: string): number {
   if (value === undefined || value.trim() === '') {
     return fallback;
   }

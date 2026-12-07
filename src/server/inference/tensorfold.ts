@@ -11,10 +11,7 @@ import type {
   InferenceUsage,
 } from './types';
 
-export type FetchLike = (
-  input: string | URL | Request,
-  init?: RequestInit,
-) => Promise<Response>;
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export interface TensorFoldClientOptions {
   baseUrl: string;
@@ -171,15 +168,17 @@ function normalizeToolCall(
   raw: z.infer<typeof rawToolCallSchema>,
   index: number,
 ): InferenceToolCall {
-  const argumentsText = typeof raw.function.arguments === 'string'
-    ? raw.function.arguments
-    : JSON.stringify(raw.function.arguments ?? {});
+  const argumentsText =
+    typeof raw.function.arguments === 'string'
+      ? raw.function.arguments
+      : JSON.stringify(raw.function.arguments ?? {});
   let parsedArguments: unknown = null;
   let argumentsError: string | null = null;
 
-  const source = typeof raw.function.arguments === 'string'
-    ? raw.function.arguments.trim()
-    : raw.function.arguments;
+  const source =
+    typeof raw.function.arguments === 'string'
+      ? raw.function.arguments.trim()
+      : raw.function.arguments;
 
   if (typeof source === 'string') {
     if (!source) {
@@ -197,7 +196,9 @@ function normalizeToolCall(
 
   if (
     !argumentsError &&
-    (parsedArguments === null || typeof parsedArguments !== 'object' || Array.isArray(parsedArguments))
+    (parsedArguments === null ||
+      typeof parsedArguments !== 'object' ||
+      Array.isArray(parsedArguments))
   ) {
     argumentsError = 'Tool arguments must be a JSON object';
   }
@@ -279,8 +280,8 @@ export class TensorFoldClient implements InferenceClient {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.apiKey = options.apiKey?.trim() || undefined;
     this.defaultModel = options.model?.trim() || undefined;
-    this.timeoutMs = options.timeoutMs ?? 120_000;
-    this.maxTokens = options.maxTokens ?? 4096;
+    this.timeoutMs = options.timeoutMs ?? 300_000;
+    this.maxTokens = options.maxTokens ?? 16_384;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
@@ -391,8 +392,7 @@ export class TensorFoldClient implements InferenceClient {
       id: parsed.data.id ?? '',
       model: parsed.data.model ?? model,
       content: normalizeContent(choice.message.content ?? null),
-      reasoning:
-        choice.message.reasoning_content ?? choice.message.reasoning ?? null,
+      reasoning: choice.message.reasoning_content ?? choice.message.reasoning ?? null,
       toolCalls: (choice.message.tool_calls ?? []).map(normalizeToolCall),
       finishReason: choice.finish_reason ?? null,
       usage: normalizeUsage(parsed.data.usage),
@@ -429,9 +429,7 @@ export class TensorFoldClient implements InferenceClient {
 
   private healthUrl(): string {
     const url = new URL(this.baseUrl);
-    const root = url.pathname.endsWith('/v1')
-      ? url.pathname.slice(0, -'/v1'.length)
-      : url.pathname;
+    const root = url.pathname.endsWith('/v1') ? url.pathname.slice(0, -'/v1'.length) : url.pathname;
     url.pathname = `${root.replace(/\/+$/, '')}/health`;
     return url.toString();
   }
@@ -453,13 +451,10 @@ export class TensorFoldClient implements InferenceClient {
       });
     } catch (error) {
       if (controller.signal.aborted) {
-        throw new InferenceError(
-          `TensorFold request timed out after ${this.timeoutMs}ms`,
-          {
-            code: 'TENSORFOLD_TIMEOUT',
-            cause: error,
-          },
-        );
+        throw new InferenceError(`TensorFold request timed out after ${this.timeoutMs}ms`, {
+          code: 'TENSORFOLD_TIMEOUT',
+          cause: error,
+        });
       }
       throw new InferenceError('Could not reach TensorFold', {
         code: 'TENSORFOLD_UNAVAILABLE',
@@ -485,9 +480,7 @@ export class TensorFoldClient implements InferenceClient {
 
     if (!response.ok) {
       const parsedError = errorBodySchema.safeParse(body);
-      const serverMessage = parsedError.success
-        ? parsedError.data.error.message
-        : undefined;
+      const serverMessage = parsedError.success ? parsedError.data.error.message : undefined;
       throw new InferenceError(
         serverMessage ?? `TensorFold request failed with status ${response.status}`,
         {

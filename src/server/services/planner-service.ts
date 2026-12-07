@@ -192,9 +192,12 @@ export class PlannerService {
         messages: this.buildChatMessages(run, project, planner),
         temperature: 0.2,
       });
-      const answer = response.content.trim();
+      let answer = response.content.trim();
       if (!answer) {
         throw new AppError(502, 'PLANNER_EMPTY_RESPONSE', 'The planner returned an empty response');
+      }
+      if (response.finishReason === 'length') {
+        answer = `${answer}\n\n[Response truncated at the model output token limit.]`;
       }
 
       this.store.appendPlannerMessage({ runId, role: 'assistant', content: answer });
@@ -382,7 +385,9 @@ export class PlannerService {
       '',
       '## Chat mode',
       'You are speaking with the user in the planner chat. Answer in natural language or Markdown.',
+      'Keep chat replies concise and conversational. Do not produce the full design document or task breakdown in chat.',
       'Do not emit a plan JSON object in chat. A separate "Draft plan" action generates the plan artifact from this conversation.',
+      'If the user asks for a plan, briefly summarize the intended shape and tell them to use Draft plan.',
       'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
       '',
       `Project: ${project.name}`,
@@ -418,6 +423,7 @@ export class PlannerService {
       'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
       'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria.',
       'Use the conversation as design context, but produce a complete plan, not a patch or a description of a plan.',
+      'Keep the design concise (aim for under 1,500 words) and use the minimum number of tasks that satisfies the PRD. Do not repeat the PRD verbatim inside designMarkdown.',
       '',
       'Plan JSON Schema:',
       JSON.stringify(PLAN_JSON_SCHEMA, null, 2),
