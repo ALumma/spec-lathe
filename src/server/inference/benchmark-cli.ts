@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { loadLocalEnv } from '../env';
 import { formatBenchmarkReport, runTensorFoldBenchmark } from './benchmark';
 import { loadTensorFoldConfig } from './config';
 import { TensorFoldClient } from './tensorfold';
@@ -52,6 +53,8 @@ async function main(): Promise<void> {
     return;
   }
 
+  loadLocalEnv();
+
   const config = loadTensorFoldConfig(process.env, {
     baseUrl: values['base-url'],
     model: values.model,
@@ -77,9 +80,7 @@ async function main(): Promise<void> {
     await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   }
 
-  console.log(
-    values.json ? JSON.stringify(report, null, 2) : formatBenchmarkReport(report),
-  );
+  console.log(values.json ? JSON.stringify(report, null, 2) : formatBenchmarkReport(report));
   if (values.out && !values.json) {
     console.log(`\nReport written to ${resolve(values.out)}`);
   }
@@ -90,8 +91,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  const message =
-    error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   console.error(message);
   process.exitCode = 1;
 });
