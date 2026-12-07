@@ -46,7 +46,13 @@ npm run build
 - The user must approve the design before execution.
 - The user must stop execution before giving the planner further instructions.
 - State must survive crashes, inference outages, and host restarts.
-- Avoid duplicate side effects on retries.
+- Avoid duplicate side effects on retries, including Git pushes and merges.
+- Target repositories are existing GitHub remotes. Agents clone them inside the local Tart VM; the host does not hold a working copy.
+- Spec Lathe programmatically starts and stops the Tart VM. Users do not manage the VM lifecycle manually.
+- Repository access is granted per project as read-only or read-write. Credentials stay in the VM and are referenced, not stored in the application database.
+- The deterministic orchestrator may push and merge automatically under the approved integration policy. Individual task agents do not push or merge.
+- The PRD may require a review branch; the planner records the integration policy in the plan artifact, and the user approves it with the design.
+- Force-push and automatic branch deletion are prohibited. Branch protection is never bypassed.
 - Store the TensorFold API key only in `.env`. The user considers it safe and does not want it rotated.
 - Treat `.env` as gitignored and never write secrets into tracked files, logs, reports, or commits.
 
@@ -81,6 +87,7 @@ npm run build
 - Use checkpoint-based tool-use guardrails.
 - Do not impose a low fixed tool-call cap.
 - Stop and ask after repeated failures or when a step becomes irreversible.
-- Confirm before paid inference calls, pushes, merges, deletes, or other irreversible actions.
+- As the coding agent, confirm before paid inference calls, pushes, merges, deletes, or other irreversible actions.
+- Spec Lathe's product runtime may push and merge automatically only under the approved integration policy. Product-side force-push and branch deletion remain prohibited.
 - Prefer read-only investigation before modifying files.
 - Do not discard or overwrite unfamiliar user work.
