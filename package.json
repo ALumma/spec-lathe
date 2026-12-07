@@ -1,7 +1,7 @@
 {
   "name": "spec-lathe",
   "version": "0.1.0",
-  "description": "Local-first multi-agent software orchestration workbench",
+  "description": "Spec Lathe: local-first multi-agent software orchestration workbench",
   "scripts": {
     "test": "vitest run",
     "dev": "concurrently -k -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\"",
@@ -11,6 +11,7 @@
     "start": "node dist/server/main.js",
     "typecheck": "tsc --noEmit",
     "test:watch": "vitest",
+    "benchmark:tensorfold": "tsx src/server/inference/benchmark-cli.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

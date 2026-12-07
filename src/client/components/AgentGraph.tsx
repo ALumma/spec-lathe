@@ -82,7 +82,7 @@ export function AgentGraph({
         <title id={titleId}>Agent roster and communication topology</title>
         <defs>
           <marker
-            id="lathe-arrow"
+            id="spec-lathe-arrow"
             viewBox="0 0 10 10"
             refX="30"
             refY="5"
@@ -107,7 +107,7 @@ export function AgentGraph({
               y1={source.y}
               x2={target.x}
               y2={target.y}
-              markerEnd="url(#lathe-arrow)"
+              markerEnd="url(#spec-lathe-arrow)"
             />
           );
         })}

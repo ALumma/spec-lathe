@@ -77,7 +77,7 @@ describe('control-plane API', () => {
   let agentsDir: string;
 
   beforeAll(async () => {
-    agentsDir = await mkdtemp(join(tmpdir(), 'lathe-api-agents-'));
+    agentsDir = await mkdtemp(join(tmpdir(), 'spec-lathe-api-agents-'));
     await Promise.all([
       writeFile(
         join(agentsDir, 'planner.md'),
@@ -141,7 +141,7 @@ describe('control-plane API', () => {
   it('reports health and lists the locked planner template', async () => {
     const health = await app.inject({ method: 'GET', url: '/api/health' });
     expect(health.statusCode).toBe(200);
-    expect(health.json()).toMatchObject({ status: 'ok', service: 'lathe' });
+    expect(health.json()).toMatchObject({ status: 'ok', service: 'spec-lathe' });
 
     const templates = await app.inject({ method: 'GET', url: '/api/templates' });
     expect(templates.statusCode).toBe(200);
