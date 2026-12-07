@@ -20,13 +20,13 @@ describe('ProjectForm', () => {
     const user = userEvent.setup();
     render(<ProjectForm onCreate={onCreate} />);
 
-    await user.type(screen.getByLabelText('Project name'), 'Lathe foundation');
+    await user.type(screen.getByLabelText('Project name'), 'Spec Lathe foundation');
     await user.type(screen.getByLabelText('PRD Markdown'), '# Requirements\n\nBuild a thing.');
     await user.click(screen.getByRole('button', { name: 'Save project' }));
 
     await waitFor(() => {
       expect(onCreate).toHaveBeenCalledWith({
-        name: 'Lathe foundation',
+        name: 'Spec Lathe foundation',
         prdMarkdown: '# Requirements\n\nBuild a thing.',
       });
     });

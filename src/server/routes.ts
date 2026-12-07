@@ -42,7 +42,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
 export async function registerApi(app: FastifyInstance, service: RunService): Promise<void> {
   app.get('/health', async () => ({
     status: 'ok' as const,
-    service: 'lathe',
+    service: 'spec-lathe',
     time: new Date().toISOString(),
   }));
 

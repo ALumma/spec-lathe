@@ -1,6 +1,6 @@
-# Lathe
+# Spec Lathe
 
-Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
+Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
 This repository currently contains the **control-plane foundation**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, and a React operator UI. The actual agent runtime and inference integration are deliberately not wired yet.
 
@@ -72,9 +72,9 @@ Environment variables:
 | ------------------ | --------------- | ------------------------ |
 | `HOST`             | `127.0.0.1`     | API bind address         |
 | `PORT`             | `4310`          | API port                 |
-| `LATHE_DB_PATH`    | `data/lathe.db` | SQLite database path     |
-| `LATHE_AGENTS_DIR` | `agents`        | Agent template directory |
-| `LATHE_STATIC_DIR` | `dist/client`   | Built UI directory       |
+| `SPEC_LATHE_DB_PATH`    | `data/spec-lathe.db` | SQLite database path     |
+| `SPEC_LATHE_AGENTS_DIR` | `agents`             | Agent template directory |
+| `SPEC_LATHE_STATIC_DIR` | `dist/client`        | Built UI directory       |
 
 The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
 

@@ -35,9 +35,9 @@ describe('agent templates', () => {
   let unlockedPlannerDir: string;
 
   beforeAll(async () => {
-    agentsDir = await mkdtemp(join(tmpdir(), 'lathe-agents-'));
-    missingPlannerDir = await mkdtemp(join(tmpdir(), 'lathe-no-planner-'));
-    unlockedPlannerDir = await mkdtemp(join(tmpdir(), 'lathe-unlocked-planner-'));
+    agentsDir = await mkdtemp(join(tmpdir(), 'spec-lathe-agents-'));
+    missingPlannerDir = await mkdtemp(join(tmpdir(), 'spec-lathe-no-planner-'));
+    unlockedPlannerDir = await mkdtemp(join(tmpdir(), 'spec-lathe-unlocked-planner-'));
 
     await Promise.all([
       writeFile(

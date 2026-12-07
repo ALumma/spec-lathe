@@ -246,10 +246,10 @@ export default function App() {
       <header className="app-header">
         <div className="brand">
           <span className="brand__mark" aria-hidden="true">
-            L
+            SL
           </span>
           <div>
-            <h1>Lathe</h1>
+            <h1>Spec Lathe</h1>
             <p>Local-first software orchestration</p>
           </div>
         </div>
@@ -344,7 +344,7 @@ export default function App() {
               <p className="eyebrow">No active project</p>
               <h2>Save a Markdown PRD to begin.</h2>
               <p>
-                Lathe snapshots the agent roster, validates planner output against requirement
+                Spec Lathe snapshots the agent roster, validates planner output against requirement
                 traceability, and gates execution on explicit design approval.
               </p>
             </section>
