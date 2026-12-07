@@ -2,7 +2,14 @@ import type { Plan } from '../../shared/plan';
 import { planSchema } from '../../shared/plan';
 import type { AgentStatus, RunStatus } from '../../shared/status';
 import { ACTIVE_RUN_STATUSES } from '../../shared/status';
-import type { Project, Run, RunAgent, RunEvent } from '../../shared/types';
+import type {
+  PlannerMessage,
+  PlannerMessageRole,
+  Project,
+  Run,
+  RunAgent,
+  RunEvent,
+} from '../../shared/types';
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 
@@ -47,6 +54,14 @@ interface RunAgentRow {
   config_hash: string;
   source_path: string;
   status: AgentStatus;
+  created_at: string;
+}
+
+interface PlannerMessageRow {
+  id: number;
+  run_id: string;
+  role: PlannerMessageRole;
+  content: string;
   created_at: string;
 }
 
@@ -101,6 +116,16 @@ function mapAgent(row: RunAgentRow): RunAgent {
     role: row.role,
     ordinal: row.ordinal,
     status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function mapPlannerMessage(row: PlannerMessageRow): PlannerMessage {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    role: row.role,
+    content: row.content,
     createdAt: row.created_at,
   };
 }
@@ -227,6 +252,39 @@ export class Store {
       )
       .all(runId) as RunAgentRow[];
     return rows.map(mapAgent);
+  }
+
+  getRunAgentPrompt(runId: string, agentId: string): string | null {
+    const row = this.db
+      .prepare('SELECT system_prompt FROM run_agents WHERE run_id = ? AND id = ?')
+      .get(runId, agentId) as { system_prompt: string } | undefined;
+    return row?.system_prompt ?? null;
+  }
+
+  listPlannerMessages(runId: string): PlannerMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM planner_messages WHERE run_id = ? ORDER BY id ASC')
+      .all(runId) as PlannerMessageRow[];
+    return rows.map(mapPlannerMessage);
+  }
+
+  appendPlannerMessage(input: {
+    runId: string;
+    role: PlannerMessageRole;
+    content: string;
+  }): PlannerMessage {
+    const result = this.db
+      .prepare(
+        `INSERT INTO planner_messages (run_id, role, content, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(input.runId, input.role, input.content, now());
+
+    const row = this.db
+      .prepare('SELECT * FROM planner_messages WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as PlannerMessageRow | undefined;
+    if (!row) throw new Error('Planner message insert failed');
+    return mapPlannerMessage(row);
   }
 
   getPlan(runId: string): Plan | null {

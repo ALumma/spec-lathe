@@ -1,0 +1,560 @@
+import { z } from 'zod';
+import { planContentSchema, type Plan, type PlanContent, type PlanIssue } from '../../shared/plan';
+import type {
+  PlannerMessage,
+  Project,
+  Run,
+  RunAgent,
+  RunDetail,
+} from '../../shared/types';
+import { conflict, notFound, unprocessable, AppError } from '../errors';
+import { InferenceError } from '../inference/errors';
+import type {
+  InferenceChatResponse,
+  InferenceClient,
+  InferenceMessage,
+} from '../inference/types';
+import type { Store } from '../persistence/store';
+import type { RunService } from './run-service';
+
+const CHAT_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review', 'stopped']);
+const PLAN_GENERATION_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review']);
+const MAX_PLAN_ATTEMPTS = 3;
+const MAX_CHAT_MESSAGES = 40;
+const MAX_CHAT_HISTORY_CHARS = 60_000;
+const MAX_CURRENT_PLAN_CHARS = 80_000;
+const MAX_PRD_CHARS = 400_000;
+const PLAN_JSON_SCHEMA = z.toJSONSchema(planContentSchema);
+
+function truncate(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, maxChars)}\n[truncated]`;
+}
+
+function formatRoster(roster: RunAgent[]): string {
+  if (roster.length === 0) return '(empty)';
+  return roster.map((agent) => `- ${agent.name} (role: ${agent.role})`).join('\n');
+}
+
+function formatCurrentPlan(plan: Plan | null): string {
+  if (!plan) return 'Current plan: none.';
+  return [
+    `Current plan: v${plan.version}`,
+    `Summary: ${plan.summary}`,
+    'Current plan JSON:',
+    truncate(JSON.stringify(plan, null, 2), MAX_CURRENT_PLAN_CHARS),
+  ].join('\n');
+}
+
+function selectRecentMessages(messages: PlannerMessage[]): PlannerMessage[] {
+  const selected: PlannerMessage[] = [];
+  let characters = 0;
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || selected.length >= MAX_CHAT_MESSAGES) break;
+
+    if (selected.length > 0 && characters + message.content.length > MAX_CHAT_HISTORY_CHARS) {
+      break;
+    }
+
+    selected.unshift(message);
+    characters += message.content.length;
+  }
+
+  return selected;
+}
+
+function formatTranscript(messages: PlannerMessage[]): string {
+  if (messages.length === 0) return '(no messages yet)';
+  return messages
+    .map((message) => `${message.role === 'user' ? 'User' : 'Planner'}: ${message.content}`)
+    .join('\n\n');
+}
+
+function issueLines(issues: PlanIssue[]): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path ? ` at ${issue.path}` : '';
+      return `- ${issue.code}${path}: ${issue.message}`;
+    })
+    .join('\n');
+}
+
+function repairPrompt(issues: PlanIssue[]): string {
+  return [
+    'The previous response could not be accepted. Fix every issue below and return the complete plan JSON object again.',
+    issueLines(issues),
+    'Return only one JSON object matching the plan schema. Do not include Markdown fences, prose, or commentary.',
+  ].join('\n\n');
+}
+
+/**
+ * Extracts the first complete JSON object from model output.
+ *
+ * The model is asked for a bare object, but models occasionally wrap the
+ * payload in a fence or add a short sentence. This parser is deliberately
+ * strict about the JSON itself; schema and semantic checks still run after it.
+ */
+export function extractJsonObject(text: string): unknown | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  const candidates = [trimmed];
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) candidates.push(fenced[1].trim());
+
+  const firstBrace = trimmed.indexOf('{');
+  if (firstBrace >= 0) {
+    const lastBrace = findMatchingBrace(trimmed, firstBrace);
+    if (lastBrace >= 0) {
+      candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate) as unknown;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+
+  return null;
+}
+
+function findMatchingBrace(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (character === '\\') {
+        escaped = true;
+      } else if (character === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (character === '"') {
+      inString = true;
+    } else if (character === '{') {
+      depth += 1;
+    } else if (character === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+
+  return -1;
+}
+
+function isStructuredOutputUnsupported(error: unknown): boolean {
+  return (
+    error instanceof InferenceError &&
+    error.code === 'TENSORFOLD_HTTP_ERROR' &&
+    /structured output|response_format|guided_/i.test(error.message)
+  );
+}
+
+function inferenceErrorToAppError(error: unknown): unknown {
+  if (!(error instanceof InferenceError)) return error;
+
+  const unavailable =
+    error.code === 'TENSORFOLD_UNAVAILABLE' || error.code === 'TENSORFOLD_TIMEOUT';
+  return new AppError(
+    unavailable ? 503 : 502,
+    error.code,
+    error.message,
+    {
+      inferenceCode: error.code,
+      status: error.status,
+      details: error.details,
+    },
+  );
+}
+
+export class PlannerService {
+  private readonly planGenerationLocks = new Set<string>();
+
+  constructor(
+    private readonly store: Store,
+    private readonly runService: RunService,
+    private readonly inference: InferenceClient,
+  ) {}
+
+  async chat(runId: string, message: string): Promise<RunDetail> {
+    const run = this.requireRun(runId);
+    this.assertChatAllowed(run);
+    const planner = this.requirePlanner(runId);
+    const project = this.requireProject(run);
+    this.assertPrdFits(project);
+    const content = message.trim();
+    if (!content) {
+      throw unprocessable('EMPTY_MESSAGE', 'The planner message cannot be empty');
+    }
+
+    this.store.appendPlannerMessage({ runId, role: 'user', content });
+
+    try {
+      const response = await this.inference.chat({
+        messages: this.buildChatMessages(run, project, planner),
+        temperature: 0.2,
+      });
+      const answer = response.content.trim();
+      if (!answer) {
+        throw new AppError(502, 'PLANNER_EMPTY_RESPONSE', 'The planner returned an empty response');
+      }
+
+      this.store.appendPlannerMessage({ runId, role: 'assistant', content: answer });
+      this.appendUsageEvent(runId, planner.agent.id, 'planner.chat.completed', response);
+      return this.runService.getRunDetail(runId);
+    } catch (error) {
+      this.store.appendEvent({
+        runId,
+        type: 'planner.chat.failed',
+        agentId: planner.agent.id,
+        payload: {
+          code: error instanceof InferenceError ? error.code : 'PLANNER_CHAT_FAILED',
+        },
+      });
+      throw inferenceErrorToAppError(error);
+    }
+  }
+
+  async generatePlan(runId: string): Promise<RunDetail> {
+    const run = this.requireRun(runId);
+    this.assertPlanGenerationAllowed(run);
+    if (this.planGenerationLocks.has(runId)) {
+      throw conflict(
+        'PLAN_GENERATION_IN_PROGRESS',
+        'The planner is already generating a plan for this run',
+      );
+    }
+
+    this.planGenerationLocks.add(runId);
+    try {
+      return await this.generatePlanUnlocked(runId, run);
+    } finally {
+      this.planGenerationLocks.delete(runId);
+    }
+  }
+
+  private async generatePlanUnlocked(runId: string, run: Run): Promise<RunDetail> {
+    const planner = this.requirePlanner(runId);
+    const project = this.requireProject(run);
+    this.assertPrdFits(project);
+
+    const messages = this.buildPlanMessages(run, project, planner);
+    let nativeStructuredOutput = await this.detectNativeStructuredOutput();
+    let attempt = 0;
+    let lastIssues: PlanIssue[] = [];
+
+    this.store.appendEvent({
+      runId,
+      type: 'planner.plan.started',
+      agentId: planner.agent.id,
+      payload: { nativeStructuredOutput },
+    });
+
+    while (attempt < MAX_PLAN_ATTEMPTS) {
+      let response: InferenceChatResponse;
+
+      try {
+        response = await this.inference.chat({
+          messages,
+          temperature: 0,
+          ...(nativeStructuredOutput
+            ? {
+                responseFormat: {
+                  name: 'spec_lathe_plan',
+                  description: 'A Spec Lathe design and task plan',
+                  schema: PLAN_JSON_SCHEMA,
+                  strict: true,
+                },
+              }
+            : {}),
+        });
+      } catch (error) {
+        if (nativeStructuredOutput && isStructuredOutputUnsupported(error)) {
+          nativeStructuredOutput = false;
+          this.store.appendEvent({
+            runId,
+            type: 'planner.plan.native_output_unsupported',
+            agentId: planner.agent.id,
+            payload: { message: error instanceof Error ? error.message : String(error) },
+          });
+          continue;
+        }
+
+        this.store.appendEvent({
+          runId,
+          type: 'planner.plan.failed',
+          agentId: planner.agent.id,
+          payload: {
+            attempts: attempt,
+            code: error instanceof InferenceError ? error.code : 'INFERENCE_FAILED',
+          },
+        });
+        throw inferenceErrorToAppError(error);
+      }
+
+      attempt += 1;
+      const candidate = extractJsonObject(response.content);
+      let validation: { plan?: PlanContent; issues: PlanIssue[] };
+
+      if (candidate === null) {
+        validation = {
+          issues: [
+            {
+              code: 'INVALID_JSON',
+              message: 'The response did not contain a parseable JSON object',
+            },
+          ],
+        };
+      } else {
+        validation = this.runService.validatePlanForRun(runId, candidate);
+      }
+
+      const issues = [...validation.issues];
+      if (response.finishReason === 'length') {
+        issues.unshift({
+          code: 'OUTPUT_TRUNCATED',
+          message: 'The response hit the output token limit before the plan was complete',
+        });
+      }
+
+      this.store.appendEvent({
+        runId,
+        type: 'planner.plan.attempt',
+        agentId: planner.agent.id,
+        payload: {
+          attempt,
+          nativeStructuredOutput,
+          finishReason: response.finishReason,
+          usage: response.usage,
+          issues,
+        },
+      });
+
+      if (validation.plan && issues.length === 0) {
+        const detail = this.runService.submitPlan(runId, validation.plan);
+        const version = detail.run.planVersion;
+        this.store.appendPlannerMessage({
+          runId,
+          role: 'assistant',
+          content: `I drafted plan v${version} for review. ${validation.plan.summary}`,
+        });
+        this.store.appendEvent({
+          runId,
+          type: 'planner.plan.generated',
+          agentId: planner.agent.id,
+          payload: {
+            version,
+            attempt,
+            nativeStructuredOutput,
+            usage: response.usage,
+          },
+        });
+        return this.runService.getRunDetail(runId);
+      }
+
+      lastIssues = issues;
+      if (response.content.trim()) {
+        messages.push({ role: 'assistant', content: response.content });
+      }
+      messages.push({ role: 'user', content: repairPrompt(issues) });
+    }
+
+    this.store.appendEvent({
+      runId,
+      type: 'planner.plan.failed',
+      agentId: planner.agent.id,
+      payload: { attempts: attempt, issues: lastIssues },
+    });
+    throw unprocessable('PLAN_GENERATION_FAILED', 'The planner could not produce a valid plan', {
+      attempts: attempt,
+      issues: lastIssues,
+    });
+  }
+
+  private buildChatMessages(
+    run: Run,
+    project: Project,
+    planner: { agent: RunAgent; prompt: string },
+  ): InferenceMessage[] {
+    const history = this.store.listPlannerMessages(run.id);
+    const selected = selectRecentMessages(history);
+    const plan = this.store.getPlan(run.id);
+    const system = [
+      planner.prompt,
+      '',
+      '## Chat mode',
+      'You are speaking with the user in the planner chat. Answer in natural language or Markdown.',
+      'Do not emit a plan JSON object in chat. A separate "Draft plan" action generates the plan artifact from this conversation.',
+      'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
+      '',
+      `Project: ${project.name}`,
+      'PRD:',
+      '<prd>',
+      truncate(project.prdMarkdown, MAX_PRD_CHARS),
+      '</prd>',
+      '',
+      'Configured roster:',
+      formatRoster(this.store.listRunAgents(run.id)),
+      '',
+      formatCurrentPlan(plan),
+    ].join('\n');
+
+    const messages: InferenceMessage[] = [{ role: 'system', content: system }];
+    for (const message of selected) {
+      messages.push({ role: message.role, content: message.content });
+    }
+    return messages;
+  }
+
+  private buildPlanMessages(
+    run: Run,
+    project: Project,
+    planner: { agent: RunAgent; prompt: string },
+  ): InferenceMessage[] {
+    const history = selectRecentMessages(this.store.listPlannerMessages(run.id));
+    const system = [
+      planner.prompt,
+      '',
+      '## Plan artifact mode',
+      'You are producing the complete plan artifact in a separate synthesis step. Return only one JSON object that matches the schema below.',
+      'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
+      'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria.',
+      'Use the conversation as design context, but produce a complete plan, not a patch or a description of a plan.',
+      '',
+      'Plan JSON Schema:',
+      JSON.stringify(PLAN_JSON_SCHEMA, null, 2),
+    ].join('\n');
+
+    const user = [
+      `Project: ${project.name}`,
+      '',
+      'PRD:',
+      '<prd>',
+      truncate(project.prdMarkdown, MAX_PRD_CHARS),
+      '</prd>',
+      '',
+      'Configured roster:',
+      formatRoster(this.store.listRunAgents(run.id)),
+      '',
+      formatCurrentPlan(this.store.getPlan(run.id)),
+      '',
+      'Planner conversation:',
+      formatTranscript(history),
+      '',
+      'Produce the complete plan JSON now.',
+    ].join('\n');
+
+    return [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ];
+  }
+
+  private async detectNativeStructuredOutput(): Promise<boolean> {
+    try {
+      const models = await this.inference.listModels();
+      const selected = this.inference.defaultModel
+        ? models.find((model) => model.id === this.inference.defaultModel)
+        : models[0];
+      return selected?.capabilities?.structures === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private appendUsageEvent(
+    runId: string,
+    agentId: string,
+    type: string,
+    response: InferenceChatResponse,
+  ): void {
+    this.store.appendEvent({
+      runId,
+      type,
+      agentId,
+      payload: {
+        model: response.model,
+        finishReason: response.finishReason,
+        usage: response.usage,
+      },
+    });
+  }
+
+  private requireRun(runId: string): Run {
+    const run = this.store.getRun(runId);
+    if (!run) throw notFound('RUN_NOT_FOUND', `Run not found: ${runId}`);
+    return run;
+  }
+
+  private requirePlanner(runId: string): { agent: RunAgent; prompt: string } {
+    const roster = this.store.listRunAgents(runId);
+    const agent = roster.find((candidate) => candidate.role === 'planner') ?? roster[0];
+    if (!agent) {
+      throw new AppError(500, 'PLANNER_MISSING', 'The run has no planner agent');
+    }
+    const prompt = this.store.getRunAgentPrompt(runId, agent.id);
+    if (!prompt) {
+      throw new AppError(500, 'PLANNER_PROMPT_MISSING', 'The run planner has no system prompt');
+    }
+    return { agent, prompt };
+  }
+
+  private requireProject(run: Run): Project {
+    const project = this.store.getProject(run.projectId);
+    if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${run.projectId}`);
+    return project;
+  }
+
+  private assertPrdFits(project: Project): void {
+    if (project.prdMarkdown.length > MAX_PRD_CHARS) {
+      throw unprocessable(
+        'PRD_TOO_LARGE_FOR_PLANNER',
+        `The PRD is too large for the planner context (${project.prdMarkdown.length} characters; maximum ${MAX_PRD_CHARS})`,
+      );
+    }
+  }
+
+  private assertChatAllowed(run: Run): void {
+    if (run.status === 'draft') {
+      throw conflict('RUN_NOT_PLANNING', 'Start the run before chatting with the planner');
+    }
+    if (run.status === 'approved') {
+      throw conflict(
+        'PLAN_ALREADY_APPROVED',
+        'The design is approved. Start a new run to change it.',
+      );
+    }
+    if (!CHAT_STATUSES.has(run.status)) {
+      throw conflict(
+        'RUN_NOT_CHATTABLE',
+        run.status === 'executing' || run.status === 'waiting_for_user'
+          ? 'Stop the run before giving the planner new instructions'
+          : `The run cannot chat from status ${run.status}`,
+      );
+    }
+  }
+
+  private assertPlanGenerationAllowed(run: Run): void {
+    if (!PLAN_GENERATION_STATUSES.has(run.status)) {
+      throw conflict(
+        'PLAN_NOT_ACCEPTING',
+        run.status === 'stopped'
+          ? 'Resume the run before drafting a plan'
+          : `The run cannot generate a plan from status ${run.status}`,
+      );
+    }
+  }
+}

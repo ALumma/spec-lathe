@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { badRequest } from './errors';
+import type { PlannerService } from './services/planner-service';
 import type { RunService } from './services/run-service';
 
 const createProjectSchema = z.object({
@@ -24,6 +25,10 @@ const eventsQuerySchema = z.object({
   after: z.coerce.number().int().min(0).default(0),
 });
 
+const plannerMessageSchema = z.object({
+  message: z.string().trim().min(1).max(20_000),
+});
+
 function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
@@ -39,7 +44,11 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   return parsed.data;
 }
 
-export async function registerApi(app: FastifyInstance, service: RunService): Promise<void> {
+export async function registerApi(
+  app: FastifyInstance,
+  service: RunService,
+  planner: PlannerService,
+): Promise<void> {
   app.get('/health', async () => ({
     status: 'ok' as const,
     service: 'spec-lathe',
@@ -93,6 +102,17 @@ export async function registerApi(app: FastifyInstance, service: RunService): Pr
   app.post('/runs/:id/start', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return { run: service.startRun(id) };
+  });
+
+  app.post('/runs/:id/planner/messages', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const body = parse(plannerMessageSchema, request.body, 'planner message');
+    return planner.chat(id, body.message);
+  });
+
+  app.post('/runs/:id/planner/plan', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    return planner.generatePlan(id);
   });
 
   app.put('/runs/:id/plan', async (request) => {
