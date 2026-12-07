@@ -223,6 +223,45 @@ export default function App() {
     }
   };
 
+  const handleSendPlannerMessage = async (message: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('chat');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.sendPlannerMessage(runId, message);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setSelectedAgentId((current) => current ?? plannerAgentId(detail));
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleGeneratePlan = async () => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('generate-plan');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.generatePlan(runId);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setSelectedAgentId((current) => current ?? plannerAgentId(detail));
+      setNotice('Plan drafted. Review the summary, traceability, and tasks before approving.');
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleApprove = async () => {
     if (!runDetail) return;
     setBusy('approve');
@@ -389,6 +428,8 @@ export default function App() {
                     )
                   }
                   onApprove={() => void handleApprove()}
+                  onSendMessage={handleSendPlannerMessage}
+                  onGeneratePlan={handleGeneratePlan}
                   onImportPlan={handlePlan}
                 />
               ) : projectDetail ? (

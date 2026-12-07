@@ -1003,6 +1003,99 @@ td strong {
   margin-top: 0.8rem;
 }
 
+/* Planner chat */
+
+.planner-chat__hint {
+  margin-bottom: 0.85rem;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+}
+
+.planner-chat__transcript {
+  display: flex;
+  max-height: 30rem;
+  flex-direction: column;
+  gap: 0.7rem;
+  overflow-y: auto;
+  padding: 0.85rem;
+  border: 1px solid var(--border-soft);
+  border-radius: 0.75rem;
+  background: rgb(0 0 0 / 14%);
+}
+
+.planner-chat__message {
+  display: flex;
+  max-width: 88%;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+  background: var(--panel-strong);
+}
+
+.planner-chat__message--user {
+  align-self: flex-end;
+  border-color: rgb(242 179 93 / 28%);
+  background: rgb(242 179 93 / 8%);
+}
+
+.planner-chat__message--assistant {
+  align-self: flex-start;
+}
+
+.planner-chat__role {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.planner-chat__content {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.planner-chat__thinking {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-style: italic;
+}
+
+.planner-chat__disabled {
+  margin-top: 0.7rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid rgb(125 183 255 / 18%);
+  border-radius: 0.65rem;
+  background: rgb(125 183 255 / 5%);
+  color: #bfd9ff;
+  font-size: 0.82rem;
+}
+
+.planner-chat__composer {
+  margin-top: 0.9rem;
+}
+
+.planner-chat__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.planner-chat__action-note {
+  font-size: 0.76rem;
+}
+
+.planner-chat__buttons {
+  display: flex;
+  flex: none;
+  gap: 0.6rem;
+}
+
 /* Events */
 
 .event-list {
@@ -1108,6 +1201,19 @@ td strong {
 
   .run-header__actions {
     flex-wrap: wrap;
+  }
+
+  .planner-chat__actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .planner-chat__buttons {
+    justify-content: flex-end;
+  }
+
+  .planner-chat__message {
+    max-width: 100%;
   }
 
   .event-list li {

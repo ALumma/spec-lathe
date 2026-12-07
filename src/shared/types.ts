@@ -49,10 +49,21 @@ export interface Run {
   error: string | null;
 }
 
+export type PlannerMessageRole = 'user' | 'assistant';
+
+export interface PlannerMessage {
+  id: number;
+  runId: string;
+  role: PlannerMessageRole;
+  content: string;
+  createdAt: string;
+}
+
 export interface RunDetail {
   run: Run;
   roster: RunAgent[];
   plan: Plan | null;
+  messages: PlannerMessage[];
   events: RunEvent[];
 }
 

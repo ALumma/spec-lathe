@@ -97,6 +97,19 @@ export const api = {
     return request(`/runs/${runId}/start`, { method: 'POST' });
   },
 
+  sendPlannerMessage(runId: string, message: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/planner/messages`, {
+      method: 'POST',
+      body: jsonBody({ message }),
+    });
+  },
+
+  generatePlan(runId: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/planner/plan`, {
+      method: 'POST',
+    });
+  },
+
   submitPlan(runId: string, plan: PlanContent): Promise<RunDetail> {
     return request(`/runs/${runId}/plan`, {
       method: 'PUT',

@@ -115,6 +115,7 @@ export class RunService {
       run,
       roster: this.store.listRunAgents(runId),
       plan: this.store.getPlan(runId),
+      messages: this.store.listPlannerMessages(runId),
       events: this.store.listEvents(runId),
     };
   }
@@ -134,6 +135,19 @@ export class RunService {
     return updated;
   }
 
+  validatePlanForRun(runId: string, rawPlan: unknown): { plan?: PlanContent; issues: PlanIssue[] } {
+    this.requireRun(runId);
+    const validation = validatePlanContent(rawPlan);
+    const issues: PlanIssue[] = [...validation.issues];
+    if (validation.plan) {
+      issues.push(...validatePlanAgainstRoster(validation.plan, this.store.listRunAgents(runId)));
+    }
+    return {
+      plan: issues.length === 0 ? validation.plan : undefined,
+      issues,
+    };
+  }
+
   submitPlan(runId: string, rawPlan: unknown): RunDetail {
     const run = this.requireRun(runId);
     if (!['planning', 'awaiting_answers', 'plan_review'].includes(run.status)) {
@@ -143,14 +157,10 @@ export class RunService {
       );
     }
 
-    const validation = validatePlanContent(rawPlan);
-    const issues: PlanIssue[] = [...validation.issues];
-    if (validation.plan) {
-      issues.push(...validatePlanAgainstRoster(validation.plan, this.store.listRunAgents(runId)));
-    }
-    if (!validation.plan || issues.length > 0) {
+    const validation = this.validatePlanForRun(runId, rawPlan);
+    if (!validation.plan || validation.issues.length > 0) {
       throw unprocessable('PLAN_INVALID', 'The submitted plan failed validation', {
-        issues,
+        issues: validation.issues,
       });
     }
 

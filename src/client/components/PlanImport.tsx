@@ -36,8 +36,8 @@ export function PlanImport({ onImport, busy = false }: PlanImportProps) {
     <details className="panel plan-import">
       <summary>Development bridge: import a plan</summary>
       <p className="muted">
-        Planner execution is not connected yet. Paste a plan that follows the plan contract to
-        exercise approval, traceability, and persistence.
+        Fallback bridge for development. Paste a plan that follows the plan contract to exercise
+        approval, traceability, and persistence without the planner synthesis call.
       </p>
       <form onSubmit={handleSubmit}>
         <label className="field">

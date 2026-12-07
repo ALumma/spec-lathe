@@ -3,9 +3,13 @@ import { resolve } from 'node:path';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { AppError } from './errors';
+import { loadTensorFoldConfig } from './inference/config';
+import { TensorFoldClient } from './inference/tensorfold';
+import type { InferenceClient } from './inference/types';
 import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
 import { registerApi } from './routes';
+import { PlannerService } from './services/planner-service';
 import { RunService } from './services/run-service';
 
 export interface BuildAppOptions {
@@ -13,12 +17,19 @@ export interface BuildAppOptions {
   agentsDir: string;
   staticDir?: string;
   logger?: boolean;
+  inferenceClient?: InferenceClient;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
   const database = openDatabase(options.dbPath);
   const store = new Store(database);
   const service = new RunService(store, options.agentsDir);
+  const inferenceClient =
+    options.inferenceClient ??
+    new TensorFoldClient({
+      ...loadTensorFoldConfig(process.env),
+    });
+  const plannerService = new PlannerService(store, service, inferenceClient);
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: 2_000_000,
@@ -58,7 +69,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     });
   });
 
-  await app.register(async (instance) => registerApi(instance, service), { prefix: '/api' });
+  await app.register(async (instance) => registerApi(instance, service, plannerService), {
+    prefix: '/api',
+  });
 
   if (options.staticDir) {
     const staticDir = resolve(options.staticDir);
