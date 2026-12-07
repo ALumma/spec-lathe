@@ -44,7 +44,7 @@ Spec Lathe is for one user. Remote access is private and occurs through Tailscal
 - Per-agent VM isolation
 - Per-agent model selection or inference parameter overrides
 - Enforced security isolation between agents sharing one VM and shell identity
-- Automatic merging or pushing to protected branches without user control
+- Automatic merging or pushing that bypasses the approved integration policy or repository branch protection
 - Multiple concurrently executing projects
 
 ---
@@ -327,7 +327,14 @@ The planner presents:
 
 The PRD defines project-specific completion criteria.
 
-Deployment and merging are required only when specified or agreed with the user.
+The planner records an integration policy derived from the PRD:
+
+- `auto-merge` — after tests and reviewer sign-off, merge the run branch into the base branch and push.
+- `review` — push the run branch and stop for user review before merging.
+
+The user approves the integration policy with the design. Force-push and branch deletion are prohibited. Repository branch protection is never bypassed.
+
+Deployment is required only when specified or agreed with the user.
 
 Reviewer sign-off establishes readiness for acceptance, but the user retains final authority to declare the project complete.
 
@@ -337,9 +344,11 @@ Reviewer sign-off establishes readiness for acceptance, but the user retains fin
 
 ### 8.1 Initial release
 
-All agents share one macOS virtual machine hosted on the Mac Studio.
+All agents share one macOS virtual machine hosted locally on the Mac Studio. Tart is the v1 virtualization provider.
 
-Per-agent isolated VMs are a future option. Tart or another suitable provider may be evaluated later; they are not required for the initial release.
+Spec Lathe programmatically starts and stops the Tart VM. Users do not manage the VM lifecycle manually.
+
+Per-agent isolated VMs are a future option.
 
 The VM provides isolation between agent-generated workloads and the host operating system.
 
@@ -351,7 +360,7 @@ Spec Lathe is responsible for:
 - health monitoring
 - snapshots and recovery
 
-The virtualization provider and provisioning implementation will be selected during technical design.
+Repository clones, worktrees, and agent command execution live inside the VM. The Spec Lathe server remains on the host.
 
 ### 8.2 Environment configuration
 
@@ -360,7 +369,8 @@ The web interface must allow the user to configure:
 - VM connection details
 - login credentials
 - development workspace paths
-- repository access
+- repository remote URL, base branch, and read/write access
+- repository credentials, stored in the VM and referenced rather than copied into application storage
 - environment variables
 - API keys and secrets
 - available development tools
@@ -371,9 +381,13 @@ The web interface must allow the user to configure:
 
 All agents share one development environment while maintaining independent conversational and task contexts.
 
+The deterministic orchestrator clones the target GitHub repository into a run workspace inside the shared VM. It creates a run integration branch and one worktree/branch per task.
+
 Concurrent implementation work must use separate Git worktrees and branches within the shared VM.
 
-The planner coordinates integration and conflict resolution.
+The orchestrator owns task-branch integration and the final push or merge. Individual task agents do not push or merge.
+
+The planner coordinates integration and conflict resolution through the plan and structured actions.
 
 Worktrees provide workspace separation, not a security boundary.
 
@@ -595,7 +609,7 @@ Persistence remains subject to credential redaction.
 
 The initial release is accepted when:
 
-1. A user can create a project from a PRD and a target repository.
+1. A user can create a project from a PRD and an existing GitHub repository.
 2. Greenfield and existing-repository projects are both supported.
 3. The user can configure agent templates, counts, tools, advisory permissions, and communication topology.
 4. The planner can chat with the user, produce a design, and map every requirement to tasks and evidence.
@@ -613,6 +627,9 @@ The initial release is accepted when:
 16. Remote access is Tailscale-only.
 17. TensorFold capabilities are benchmarked before reliance on a new model or engine configuration.
 18. Plan artifacts remain structured and traceable even when native structured output is unavailable.
+19. The user can grant repository access as read-only or read-write, and credentials are held in the VM rather than application storage.
+20. The approved integration policy is respected: auto-merge after tests and reviewer sign-off, or a pushed review branch that waits for user action. Force-push and branch deletion never occur automatically, and branch protection is never bypassed.
+21. Spec Lathe starts and stops the Tart VM programmatically, waits for VM health before provisioning, and recovers VM state after a server restart without manual VM management.
 
 ---
 
@@ -621,7 +638,7 @@ The initial release is accepted when:
 These notes reflect the current implementation and benchmark state; they do not reduce the product requirements.
 
 - Planner chat and separate plan synthesis are implemented and have been validated end-to-end against the live TensorFold endpoint.
-- Execution runtime, VM provisioning, worktree management, agent tool loops, and the live agent graph are not yet implemented.
+- Execution runtime, Tart VM integration, repository cloning, repository credentials, worktree management, push/merge automation, agent tool loops, and the live agent graph are not yet implemented.
 - The current served model does not support native `response_format` or forced tool choice.
   - Tool calling is verified with `tool_choice: "auto"`.
   - Plan artifacts use prompt-validated JSON with bounded repair attempts.
@@ -636,13 +653,13 @@ These notes reflect the current implementation and benchmark state; they do not 
 
 ## 15. Open decisions
 
-1. Exact virtualization provider and provisioning model for the shared macOS guest.
-2. Target repository input: local path only, or clone/pull from a remote URL.
-3. Worktree granularity: per task or per agent.
-4. Integration strategy and whether run-internal branch integration requires user confirmation.
-5. Reviewer escalation and remediation limits.
-6. Whether blocking planner questions set an explicit `awaiting_answers` state.
-7. Per-run and per-task token and time budgets.
-8. Worktree retention and cleanup policy.
-9. Secret storage backend for host and guest credentials.
+1. Worktree granularity: per task or per agent. Recommended: per task, with a run integration branch.
+2. Reviewer escalation and remediation limits.
+3. Whether blocking planner questions set an explicit `awaiting_answers` state.
+4. Per-run and per-task token and time budgets.
+5. Worktree retention and cleanup policy.
+6. Credential storage: per-project SSH deploy keys versus a fine-grained token or GitHub App in the VM.
+7. GitHub pull-request automation. Deploy keys cover clone, push, and merge but not PR creation.
+8. VM snapshot and recovery policy for the local Tart guest.
+9. VM stop policy: after each run, after an idle timeout, or only on server shutdown. The lifecycle itself is decided; Spec Lathe starts and stops the VM programmatically.
 10. Real-time transport: SSE or WebSocket.

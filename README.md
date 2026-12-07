@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation plus the planner inference path**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime is not wired yet.
+This repository currently contains the **control-plane foundation plus the planner inference path**: project intake, versioned agent templates, plan validation and traceability, SQLite persistence, run lifecycle gates, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, Tart VM lifecycle, repository provisioning, and Git integration are not wired yet.
 
 ## Current status
 
@@ -39,7 +39,12 @@ The currently served DeepSeek model does not support native `response_format`, s
 
 Not implemented yet:
 
-- Agent process execution, VM lifecycle, worktrees, or tool execution
+- Agent process execution and tool loops
+- Tart VM lifecycle management and SSH command execution
+- GitHub repository cloning, access verification, and repository credentials
+- Planner repository inspection
+- Task materialization, worktrees, and branch management
+- Policy-gated push and merge integration
 - Wiring the scheduler to real agents
 - UI editing of agent templates
 - Editable communication topology
@@ -54,6 +59,7 @@ Not implemented yet:
 
 - Node.js 22 or newer
 - macOS, Linux, or another platform supported by `better-sqlite3`
+- For execution (not yet implemented): macOS with Tart installed and an SSH-reachable Tart VM
 
 ## Development
 
@@ -190,6 +196,28 @@ The server accepts a plan with this shape:
 
 The planner chat produces this artifact through the **Draft plan** action. A JSON import bridge remains available on planning and plan-review runs as a fallback for development and recovery. It uses the same validation and approval path as synthesized plans.
 
+## Target repository and VM model (planned)
+
+Execution will target an existing GitHub repository rather than a host-local path:
+
+- `repoUrl` — GitHub remote URL
+- `baseBranch` — branch to start from, default `main`
+- `repoAccess` — `read` or `write`
+- `credentialRef` — reference to a credential held in the VM, never the secret itself
+
+The working clone, run workspace, branches, and worktrees will live inside a local Tart VM. The host server will store repository metadata and a derived VM workspace path; it will not clone the repository itself.
+
+Spec Lathe will programmatically start and stop the Tart VM, wait for SSH health before provisioning, and reconcile VM state on server restart. The VM is preserved across stops; Spec Lathe will not delete the VM or workspaces automatically.
+
+Private repositories and all write access will require a repository credential stored in the VM. The initial credential model is one SSH deploy key per project, generated in the VM, with read-only or write access granted by the user on GitHub. Deploy keys do not support GitHub pull-request automation; a fine-grained token or GitHub App can replace them later.
+
+The plan artifact will record an integration policy derived from the PRD:
+
+- `auto-merge` — after tests and reviewer sign-off, merge the run branch into the base branch and push.
+- `review` — push the run branch and stop for user review before merging.
+
+`auto-merge` is the default when the PRD does not request review. The deterministic orchestrator owns task-branch merges, pushes, and the final merge; individual task agents do not push or merge. Force-push and branch deletion are prohibited, and branch protection is never bypassed.
+
 ## Key design choices
 
 - **Planner proposes; the deterministic core schedules.** The planner may output tasks and priorities, but queueing, concurrency, retries, and state transitions live in the platform.
@@ -199,6 +227,8 @@ The planner chat produces this artifact through the **Draft plan** action. A JSO
 - **Structured output degrades explicitly.** Native `response_format` is preferred when advertised. Otherwise the planner uses prompt-validated JSON with bounded repair attempts and records the degradation in the event log.
 - **Configuration is snapshotted.** Roster and template versions are frozen at run creation.
 - **One active run globally.** Draft runs can exist, but starting another run while one is active returns a conflict.
+- **Execution happens in a local Tart VM.** Target repositories are cloned inside the VM, and Spec Lathe owns the VM lifecycle. The host keeps only repository metadata and workspace references.
+- **Git writes follow the approved integration policy.** The deterministic orchestrator integrates task branches and performs pushes and merges. `auto-merge` is the default; a PRD can require a review branch. Force-push and branch deletion never happen automatically.
 - **Permissions are advisory.** All agents are expected to share one VM and shell identity in v1. Agent permissions describe expected behavior, not a security boundary.
 - **The user approves the design.** No execution should begin before explicit plan approval, and the user remains the final authority on completion.
 
@@ -225,7 +255,10 @@ The next engineering pass should resolve and implement:
 3. Reviewer gate, remediation limits, and escalation rules
 4. Stop/edit/resume migration for changed templates and rosters
 5. Communication topology: advisory messaging versus control-plane delegation
-6. VM lifecycle, worktree creation, and environment constraints
-7. Real-time event streaming and log redaction
-8. Tailscale-only deployment packaging
-9. Durable planner context budgeting by tokens rather than character caps
+6. Tart VM lifecycle details: image, SSH contract, workspace root, and idle stop policy
+7. GitHub repository provisioning, credential flow, worktree creation, and push/merge idempotency
+8. Task/attempt/usage schema migrations and plan-level integration policy
+9. Real-time event streaming and log redaction
+10. Tailscale-only deployment packaging
+11. Durable planner context budgeting by tokens rather than character caps
+12. GitHub pull-request automation, if deploy keys are replaced by a token or GitHub App
