@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { buildApp } from './app';
 import { loadLocalEnv } from './env';
+import { loadVmConfig } from './vm/config';
 
 loadLocalEnv();
 
@@ -15,11 +16,14 @@ if (dbPath !== ':memory:') {
   mkdirSync(dirname(dbPath), { recursive: true });
 }
 
+const vmConfig = loadVmConfig();
+
 const app = await buildApp({
   dbPath,
   agentsDir,
   staticDir,
   logger: true,
+  vmConfig,
 });
 
 try {

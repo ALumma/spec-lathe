@@ -4,12 +4,12 @@ This repository is Spec Lathe, a local-first, single-user multi-agent software w
 
 ## Git and user control
 
-- **Never run git commands yourself. Always give the user the exact commands to run.**
-- Only inspect git state when the user explicitly asks you to check it.
-- Do not commit, push, merge, create pull requests, delete branches, or rewrite history.
+- **At the start of any implementation or documentation task, create and switch to a new topic branch yourself** (`git switch -c <type>/<short-name>`), unless the user explicitly says to use the current branch.
+- **Do not commit, push, merge, create pull requests, delete branches, or rewrite history yourself.** Give the user the exact commands to run for those operations.
+- Only inspect git state when the user explicitly asks, except for the branch switch needed to start work.
 - Do not take irreversible actions without explicit confirmation. This includes push, merge, delete, and paid inference calls.
-- Use topic branches for future work. Do not commit directly to `main`.
-- Give concise, copy-pasteable commands and wait for the user to run them.
+- Never commit directly to `main`.
+- Give concise, copy-pasteable commands and wait for the user to run them for Git operations you do not perform yourself.
 
 ## Communication
 
@@ -49,6 +49,7 @@ npm run build
 - Avoid duplicate side effects on retries, including Git pushes and merges.
 - Target repositories are existing GitHub remotes. Agents clone them inside the local Tart VM; the host does not hold a working copy.
 - Spec Lathe programmatically starts and stops the Tart VM. Users do not manage the VM lifecycle manually.
+- Development may happen on a laptop without Tart. Live Tart and SSH verification runs on the Mac Studio execution host; move code there through Git, and keep `.env`, VM images, and worktrees host-local.
 - Repository access is granted per project as read-only or read-write. Credentials stay in the VM and are referenced, not stored in the application database.
 - The deterministic orchestrator may push and merge automatically under the approved integration policy. Individual task agents do not push or merge.
 - The PRD may require a review branch; the planner records the integration policy in the plan artifact, and the user approves it with the design.

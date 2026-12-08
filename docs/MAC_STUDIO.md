@@ -1,0 +1,144 @@
+# Mac Studio execution host
+
+The Mac Studio is the only machine that runs the Tart VM. Development laptops stay Tart-free and use fake command runners in the unit tests.
+
+## 1. Move the repository with Git
+
+Clone once:
+
+```bash
+git clone git@github.com:ALumma/spec-lathe.git
+cd spec-lathe
+npm ci
+```
+
+Later updates:
+
+```bash
+git fetch origin
+git switch main
+git pull --ff-only
+npm ci
+```
+
+Do not copy `.env`, `data/`, VM images, worktrees, or target-repository clones through Git.
+
+## 2. Install Tart and create the base VM
+
+Install Tart using the current official instructions:
+
+- <https://tart.run/quick-start/>
+
+Verify the binary:
+
+```bash
+tart --version
+```
+
+Clone a macOS base image. This is a large download and needs a stable network connection:
+
+```bash
+tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest spec-lathe-base
+tart set spec-lathe-base --cpu 8 --memory 16384 --disk-size 100
+```
+
+Start it once for guest setup:
+
+```bash
+tart run spec-lathe-base --no-graphics
+```
+
+In another terminal, resolve the guest address:
+
+```bash
+tart ip spec-lathe-base --wait 120
+```
+
+Enable Remote Login in the guest if it is not already enabled. The official Cirrus base images use the guest account `admin` with password `admin` until you change it.
+
+Generate a dedicated host key and install its public half:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/spec-lathe -C spec-lathe-mac-studio
+cat ~/.ssh/spec-lathe.pub | ssh admin@<guest-ip> \
+  'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
+```
+
+The first `ssh` command prompts for the guest password. After that the key should work without a password.
+
+Stop the VM when guest setup is done:
+
+```bash
+tart stop spec-lathe-base
+```
+
+Spec Lathe preserves the VM disk. It never deletes the VM or workspaces automatically.
+
+## 3. Configure `.env`
+
+Create the file directly on the Mac Studio:
+
+```bash
+cp .env.example .env
+```
+
+Set at least:
+
+```dotenv
+SPEC_LATHE_TART_VM_NAME=spec-lathe-base
+SPEC_LATHE_TART_BIN=/opt/homebrew/bin/tart
+SPEC_LATHE_VM_SSH_USER=admin
+SPEC_LATHE_VM_SSH_KEY_PATH=~/.ssh/spec-lathe
+SPEC_LATHE_VM_SSH_KNOWN_HOSTS_PATH=~/.ssh/spec-lathe-known_hosts
+SPEC_LATHE_VM_WORKSPACE_ROOT=/Users/admin/spec-lathe
+```
+
+Also configure the TensorFold variables. Keep `.env` gitignored.
+
+The first SSH connection trust-on-first-use writes the guest key to the dedicated known-hosts file. Later connections reject a changed host key.
+
+## 4. Verify the checkout
+
+```bash
+npm run typecheck
+npm test -- --run
+npm run build
+```
+
+## 5. Exercise the VM lifecycle
+
+With the Spec Lathe server stopped, reconcile the database against Tart and run the SSH health probe:
+
+```bash
+npm run vm:smoke
+```
+
+The safe default does not start or stop the VM. For an explicit full cycle:
+
+```bash
+npm run vm:smoke -- --cycle
+```
+
+The cycle starts the VM headlessly, waits for `tart ip`, waits for SSH health, records the running state, stops the VM, and records the stopped state.
+
+## 6. Run the server
+
+```bash
+npm start
+```
+
+On startup the server reconciles the configured VM in the background and logs the result. A stopped VM stays stopped until execution asks for it.
+
+## Troubleshooting
+
+```bash
+tart list --source local --format json
+tart ip spec-lathe-base
+ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
+```
+
+- `VM_LIST_INVALID` means Tart returned unexpected JSON. Check `tart list --source local --format json`.
+- `VM_IP_UNAVAILABLE` means the guest never received an address. Check that the VM is running and the network is healthy.
+- `VM_UNHEALTHY` means SSH or the configured health command failed. Test the SSH command manually first.
+- The VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset.

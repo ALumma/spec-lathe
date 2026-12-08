@@ -11,6 +11,8 @@ import { Store } from './persistence/store';
 import { registerApi } from './routes';
 import { PlannerService } from './services/planner-service';
 import { RunService } from './services/run-service';
+import type { VmConfig } from './vm/config';
+import { createVmService, type VmService } from './vm/service';
 
 export interface BuildAppOptions {
   dbPath: string;
@@ -18,6 +20,8 @@ export interface BuildAppOptions {
   staticDir?: string;
   logger?: boolean;
   inferenceClient?: InferenceClient;
+  vmConfig?: VmConfig | null;
+  vmService?: VmService;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
@@ -34,6 +38,24 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     logger: options.logger ?? false,
     bodyLimit: 2_000_000,
   });
+  const vmService =
+    options.vmService ?? (options.vmConfig ? createVmService(options.vmConfig, store) : null);
+
+  if (vmService) {
+    app.addHook('onReady', async () => {
+      void vmService
+        .reconcile()
+        .then((instance) => {
+          app.log.info(
+            { vm: instance.vmName, status: instance.status, ip: instance.ipAddress },
+            'VM reconciliation completed',
+          );
+        })
+        .catch((error) => {
+          app.log.error({ err: error }, 'VM reconciliation failed');
+        });
+    });
+  }
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {

@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, and the durable execution schema**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, Tart VM lifecycle, repository cloning and credentials, and Git integration are not wired yet.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, and the Tart VM lifecycle adapter**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, repository cloning and credentials, and Git integration are not wired yet. Tart lifecycle code is present but live verification happens on the Mac Studio execution host.
 
 ## Current status
 
@@ -40,6 +40,12 @@ Implemented:
   - prompt-validated JSON fallback with JSON extraction and bounded repair turns
   - schema and roster validation before a plan version is stored
 - TensorFold benchmark CLI for health, discovery, chat, structured output, tools, concurrency, and usage
+- Tart VM lifecycle adapter:
+  - typed VM configuration with dev-mode disablement when no VM is configured
+  - programmatic start, stop, IP wait, and SSH health checks
+  - a non-interactive SSH command executor
+  - `vm_instances` persistence and startup reconciliation
+  - a `vm:smoke` CLI for the Mac Studio execution host
 - React UI for project intake, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
@@ -47,7 +53,7 @@ The currently served DeepSeek model does not support native `response_format`, s
 Not implemented yet:
 
 - Agent process execution and tool loops
-- Tart VM lifecycle management and SSH command execution
+- Live Tart/SSH verification on the Mac Studio execution host
 - GitHub repository cloning, access verification, and repository credential provisioning
 - Planner repository inspection
 - Task materialization, worktrees, and branch management
@@ -66,7 +72,20 @@ Not implemented yet:
 
 - Node.js 22 or newer
 - macOS, Linux, or another platform supported by `better-sqlite3`
-- For execution (not yet implemented): macOS with Tart installed and an SSH-reachable Tart VM
+- For live VM execution: the Mac Studio with Tart installed, a base macOS VM, and SSH access to that VM
+
+## Development and execution hosts
+
+Development can happen on any machine. The laptop development loop uses fake command runners and does not require Tart:
+
+```bash
+npm install
+npm test -- --run
+npm run typecheck
+npm run build
+```
+
+Live VM work runs on the Mac Studio. Move code there with Git; do not copy `.env`, VM images, or worktrees through the repository. The Mac Studio needs its own `.env` with the `SPEC_LATHE_TART_*` and `SPEC_LATHE_VM_*` settings. See [docs/MAC_STUDIO.md](docs/MAC_STUDIO.md) for the host runbook.
 
 ## Development
 
@@ -105,6 +124,25 @@ Environment variables:
 | `TENSORFOLD_TIMEOUT_MS` | `300000`                | Per-request inference timeout                                     |
 | `TENSORFOLD_MAX_TOKENS` | `16384`                 | Output-token headroom; reasoning models need a meaningful budget  |
 
+Tart VM variables (Mac Studio execution host only; VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset):
+
+| Variable                                    | Default                        | Purpose                                    |
+| ------------------------------------------- | ------------------------------ | ------------------------------------------ |
+| `SPEC_LATHE_TART_VM_NAME`                   | none                           | Local Tart VM name                         |
+| `SPEC_LATHE_TART_BIN`                       | `tart`                         | Tart executable                            |
+| `SPEC_LATHE_VM_SSH_USER`                    | `admin`                        | Guest SSH user                             |
+| `SPEC_LATHE_VM_SSH_KEY_PATH`                | required                       | Host private key used to reach the guest   |
+| `SPEC_LATHE_VM_SSH_PORT`                    | `22`                           | Guest SSH port                             |
+| `SPEC_LATHE_VM_SSH_KNOWN_HOSTS_PATH`        | default SSH known-hosts        | Dedicated known-hosts file for the guest   |
+| `SPEC_LATHE_VM_WORKSPACE_ROOT`              | `/Users/<ssh-user>/spec-lathe` | Workspace root inside the guest            |
+| `SPEC_LATHE_VM_IP_WAIT_SECONDS`             | `180`                          | Maximum wait for `tart ip`                 |
+| `SPEC_LATHE_VM_SSH_CONNECT_TIMEOUT_SECONDS` | `10`                           | SSH connection timeout                     |
+| `SPEC_LATHE_VM_COMMAND_TIMEOUT_MS`          | `60000`                        | Default remote command timeout             |
+| `SPEC_LATHE_VM_HEALTH_COMMAND`              | `uname -s`                     | SSH health probe                           |
+| `SPEC_LATHE_VM_HEALTH_ATTEMPTS`             | `30`                           | Health probe attempts after startup        |
+| `SPEC_LATHE_VM_HEALTH_INTERVAL_MS`          | `2000`                         | Delay between health probes                |
+| `SPEC_LATHE_VM_IDLE_STOP_MS`                | `0`                            | Reserved idle-stop policy; `0` disables it |
+
 The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
 
 ## TensorFold validation
@@ -116,6 +154,22 @@ npm run benchmark:tensorfold -- --out benchmark-results/tensorfold.json
 ```
 
 The benchmark checks health, model discovery, basic chat, native structured JSON, tool calling, eight concurrent sessions, and token usage. The API key is read from `.env` and is never written to the report.
+
+## Tart VM validation
+
+On the Mac Studio, with the server stopped and the Tart VM configured in `.env`, reconcile the database against Tart and probe SSH health:
+
+```bash
+npm run vm:smoke
+```
+
+This does not start or stop the VM. To exercise the full start → health → stop cycle explicitly:
+
+```bash
+npm run vm:smoke -- --cycle
+```
+
+The server also reconciles the configured VM in the background on startup. A stopped VM is reported as stopped; Spec Lathe does not start it until execution needs it.
 
 ## Tests and checks
 
@@ -251,6 +305,7 @@ src/server/domain/      Plan validation, templates, roster, scheduler
 src/server/inference/   TensorFold adapter, config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
 src/server/services/    Run lifecycle, approval, and planner services
+src/server/vm/          Tart lifecycle, command runner, SSH executor, and smoke CLI
 src/server/routes.ts    Fastify API
 src/client/             React operator UI
 src/test/               Client test setup
