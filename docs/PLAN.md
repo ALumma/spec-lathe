@@ -26,6 +26,8 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
+- Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
+- Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
 - Plan validation, traceability, dependency checks, and approval gate
 - Stop/resume lifecycle
 - Deterministic in-memory scheduler
@@ -49,7 +51,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - `startExecution()` only changes the run status. It does not start agents.
 - The scheduler exists but is not connected to persistence or agents.
 - Project repository metadata exists, but there is no clone, access verification, or credential provisioning.
-- There is no Tart VM lifecycle manager or SSH command executor.
+- The Tart VM lifecycle adapter exists, but live Tart/SSH verification has not been run on the Mac Studio yet.
 - Execution tables exist, but no plan tasks are materialized and no runtime persists attempts, sessions, workspaces, worktrees, or usage records.
 - There is no agent runtime or tool execution loop.
 - There is no planner repository inspection loop.
@@ -547,11 +549,12 @@ Completed in the current foundation pass:
 
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) and per-run snapshots.
 - Forward schema migrations, execution tables, and the integration policy in the plan artifact.
+- Tart VM config, lifecycle adapter, SSH executor, `vm_instances` persistence, startup reconciliation, fake-runner tests, and the Mac Studio smoke CLI.
 
 Next:
 
-1. Add Tart VM configuration, programmatic start/stop, health checks, and an SSH command executor.
-2. Add the project repository credential flow and access test (`git ls-remote`).
+1. Run the live Tart/SSH smoke test on the Mac Studio and fix any host-contract issues.
+2. Add the project repository credential flow and access test (`git ls-remote`) inside the VM.
 3. Provision a run workspace and clone at planning start; record the base commit.
 4. Give the planner read-only repository inspection tools.
 5. Materialize approved plan tasks into `tasks`.

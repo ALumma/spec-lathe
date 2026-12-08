@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test:watch": "vitest",
     "benchmark:tensorfold": "tsx src/server/inference/benchmark-cli.ts",
+    "vm:smoke": "tsx src/server/vm/smoke-cli.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

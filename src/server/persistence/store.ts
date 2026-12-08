@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type { Plan } from '../../shared/plan';
 import { planSchema } from '../../shared/plan';
 import type { AgentStatus, RunStatus } from '../../shared/status';
 import { ACTIVE_RUN_STATUSES } from '../../shared/status';
+import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
   PlannerMessage,
   PlannerMessageRole,
@@ -80,6 +82,22 @@ interface EventRow {
   created_at: string;
 }
 
+interface VmInstanceRow {
+  id: string;
+  provider: string;
+  vm_name: string;
+  status: VmStatus;
+  ip_address: string | null;
+  ssh_user: string | null;
+  workspace_root: string | null;
+  health_state: VmHealthState;
+  last_started_at: string | null;
+  last_stopped_at: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 function now(): string {
   return new Date().toISOString();
 }
@@ -154,6 +172,24 @@ function mapEvent(row: EventRow): RunEvent {
     taskId: row.task_id,
     payload: JSON.parse(row.payload_json) as unknown,
     createdAt: row.created_at,
+  };
+}
+
+function mapVmInstance(row: VmInstanceRow): VmInstance {
+  return {
+    id: row.id,
+    provider: row.provider,
+    vmName: row.vm_name,
+    status: row.status,
+    ipAddress: row.ip_address,
+    sshUser: row.ssh_user,
+    workspaceRoot: row.workspace_root,
+    healthState: row.health_state,
+    lastStartedAt: row.last_started_at,
+    lastStoppedAt: row.last_stopped_at,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -408,6 +444,71 @@ export class Store {
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after execution start');
     return run;
+  }
+
+  getVmInstance(provider: string, vmName: string): VmInstance | null {
+    const row = this.db
+      .prepare('SELECT * FROM vm_instances WHERE provider = ? AND vm_name = ?')
+      .get(provider, vmName) as VmInstanceRow | undefined;
+    return row ? mapVmInstance(row) : null;
+  }
+
+  listVmInstances(): VmInstance[] {
+    const rows = this.db
+      .prepare('SELECT * FROM vm_instances ORDER BY provider ASC, vm_name ASC')
+      .all() as VmInstanceRow[];
+    return rows.map(mapVmInstance);
+  }
+
+  upsertVmInstance(input: {
+    provider: string;
+    vmName: string;
+    status: VmStatus;
+    ipAddress: string | null;
+    sshUser: string | null;
+    workspaceRoot: string | null;
+    healthState: VmHealthState;
+    lastStartedAt: string | null;
+    lastStoppedAt: string | null;
+    error: string | null;
+  }): VmInstance {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO vm_instances (
+          id, provider, vm_name, status, ip_address, ssh_user, workspace_root, health_state,
+          last_started_at, last_stopped_at, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, vm_name) DO UPDATE SET
+          status = excluded.status,
+          ip_address = excluded.ip_address,
+          ssh_user = excluded.ssh_user,
+          workspace_root = excluded.workspace_root,
+          health_state = excluded.health_state,
+          last_started_at = excluded.last_started_at,
+          last_stopped_at = excluded.last_stopped_at,
+          error = excluded.error,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        randomUUID(),
+        input.provider,
+        input.vmName,
+        input.status,
+        input.ipAddress,
+        input.sshUser,
+        input.workspaceRoot,
+        input.healthState,
+        input.lastStartedAt,
+        input.lastStoppedAt,
+        input.error,
+        timestamp,
+        timestamp,
+      );
+
+    const instance = this.getVmInstance(input.provider, input.vmName);
+    if (!instance) throw new Error('VM instance upsert failed');
+    return instance;
   }
 
   appendEvent(input: {

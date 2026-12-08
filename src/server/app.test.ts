@@ -2,9 +2,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../shared/plan';
 import { buildApp } from './app';
+import type { VmService } from './vm/service';
 
 function templateMarkdown(options: {
   key: string;
@@ -172,6 +173,25 @@ describe('control-plane API', () => {
       .json()
       .templates.find((template: { role: string }) => template.role === 'planner');
     expect(planner).toMatchObject({ key: 'planner', locked: true });
+  });
+
+  it('reconciles the configured VM on startup', async () => {
+    const reconcile = vi.fn().mockResolvedValue({
+      vmName: 'spec-lathe-base',
+      status: 'stopped',
+      ipAddress: null,
+    });
+    const configuredApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      vmService: { reconcile } as unknown as VmService,
+    });
+
+    await configuredApp.ready();
+
+    expect(reconcile).toHaveBeenCalledOnce();
+    await configuredApp.close();
   });
 
   it('runs the full project, plan review, and approval flow', async () => {
