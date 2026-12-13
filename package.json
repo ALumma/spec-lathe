@@ -4,6 +4,10 @@
   "description": "Spec Lathe: local-first multi-agent software orchestration workbench",
   "scripts": {
     "test": "vitest run",
+    "test:all": "npm run typecheck && npm test -- --run && npm run build && npm run test:e2e && npm run format:check",
+    "test:e2e": "playwright test",
+    "test:e2e:install": "playwright install chromium",
+    "test:e2e:ui": "playwright test --ui",
     "dev": "concurrently -k -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\"",
     "dev:server": "tsx watch src/server/main.ts",
     "dev:web": "vite",
@@ -39,6 +43,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.14",

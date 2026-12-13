@@ -28,6 +28,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - SSH deploy-key generation inside the VM with `repo_credentials` metadata, public-key display, and `git ls-remote` access/branch verification
 - Repository URL, base branch, and access-level editing after project creation, with credential re-verification
 - Run workspace provisioning with target-repository cloning, base-commit capture, idempotent reuse, and preserved failures
+- Read-only planner repository inspection with branch, status, log, diff stat, bounded file list, tests, manifests, and README in planner context
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
 - Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
@@ -53,7 +54,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` only changes the run status. It does not start agents.
 - The scheduler exists but is not connected to persistence or agents.
-- Repository metadata, deploy-key provisioning, access verification, and run-workspace cloning exist; planner repository inspection, task worktrees, and integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, and bounded planner repository inspection exist; tool-driven inspection, task worktrees, and integration remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; restart recovery under an interrupted run is still untested.
 - Execution tables exist, but no plan tasks are materialized and no runtime persists attempts, sessions, workspaces, worktrees, or usage records.
 - There is no agent runtime or tool execution loop.
@@ -473,6 +474,13 @@ Add endpoints for:
 
 ## 9. Testing and verification
 
+In place:
+
+- Vitest server tests through `app.inject()` with in-memory SQLite and fake inference clients
+- Vitest component tests with Testing Library and jsdom
+- Playwright browser E2E tests with a built UI, fake TensorFold server, and in-memory database
+- GitHub Actions running typecheck, unit/component tests, build, E2E, and formatting
+
 Add:
 
 - migration tests
@@ -556,12 +564,13 @@ Completed in the current foundation pass:
 - Repository deploy-key generation, `repo_credentials` metadata, public-key UI, and `git ls-remote` access/branch verification.
 - Repository URL, base branch, and access-level editing with credential re-verification.
 - Run workspace provisioning with target-repository cloning and base-commit capture.
-- Live Tart/SSH and repository credential tests on the Mac Studio.
+- Bounded read-only planner repository inspection.
+- Live Tart/SSH, repository credential, and workspace-clone tests on the Mac Studio.
 
 Next:
 
-1. Run the live workspace-clone test on the Mac Studio and fix host-contract issues.
-2. Give the planner read-only repository inspection tools.
+1. Run the live planner-inspection test on the Mac Studio and fix host-contract issues.
+2. Add tool-driven planner file inspection beyond the bounded snapshot.
 3. Materialize approved plan tasks into `tasks`.
 4. Implement the worktree/branch manager with policy-gated push and merge.
 5. Implement tool execution with path and command guardrails.

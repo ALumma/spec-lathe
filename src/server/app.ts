@@ -11,6 +11,7 @@ import { Store } from './persistence/store';
 import { registerApi } from './routes';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
+import { SshRepositoryInspector, type RepositoryInspector } from './services/repository-inspector';
 import { RunService } from './services/run-service';
 import { RunWorkspaceService } from './services/run-workspace-service';
 import { NodeCommandRunner } from './vm/command-runner';
@@ -30,6 +31,7 @@ export interface BuildAppOptions {
   vmService?: VmService;
   repoCredentialService?: RepoCredentialService;
   runWorkspaceService?: RunWorkspaceService;
+  repositoryInspector?: RepositoryInspector;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
@@ -77,7 +79,21 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         })
       : null);
   const service = new RunService(store, options.agentsDir, 8, runWorkspaceService ?? undefined);
-  const plannerService = new PlannerService(store, service, inferenceClient);
+  const repositoryInspector =
+    options.repositoryInspector ??
+    (vmCommandExecutor && options.vmConfig
+      ? new SshRepositoryInspector({
+          store,
+          vm: vmCommandExecutor,
+          workspaceRoot: options.vmConfig.workspaceRoot,
+        })
+      : null);
+  const plannerService = new PlannerService(
+    store,
+    service,
+    inferenceClient,
+    repositoryInspector ?? undefined,
+  );
 
   if (vmService) {
     app.addHook('onReady', async () => {

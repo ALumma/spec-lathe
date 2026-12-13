@@ -114,6 +114,15 @@ npm test -- --run
 npm run build
 ```
 
+For the browser E2E suite, install Chromium once and run the full check:
+
+```bash
+npm run test:e2e:install
+npm run test:all
+```
+
+E2E uses a fake inference server and an in-memory database; it does not touch the Tart VM.
+
 ## 5. Exercise the VM lifecycle
 
 With the Spec Lathe server stopped, reconcile the database against Tart and run the SSH health probe:
@@ -162,7 +171,19 @@ Spec Lathe starts the VM, clones the base branch, records the base commit in `ru
 
 If cloning fails, the run stays in draft, the workspace status becomes `error`, and a `run.workspace.failed` event records the error. Failed workspaces are preserved for inspection.
 
-## 8. Run the server
+## 8. Verify planner repository inspection
+
+Send a planner chat message or draft a plan. Before inference, Spec Lathe runs a bounded read-only inspection of the run workspace and includes it in the planner context:
+
+- current branch and base commit
+- `git status`, recent commits, and diff stat
+- up to 300 tracked files
+- up to 100 detected test files
+- README and common manifests
+
+Successful inspection emits `planner.repository.inspected`. Failures emit `planner.repository.inspection_failed`, and planner chat continues with an explicit “inspection unavailable” note.
+
+## 9. Run the server
 
 ```bash
 npm start
