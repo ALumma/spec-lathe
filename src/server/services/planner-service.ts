@@ -5,6 +5,7 @@ import { conflict, notFound, unprocessable, AppError } from '../errors';
 import { InferenceError } from '../inference/errors';
 import type { InferenceChatResponse, InferenceClient, InferenceMessage } from '../inference/types';
 import type { Store } from '../persistence/store';
+import { formatRepositorySnapshot, type RepositoryInspector } from './repository-inspector';
 import type { RunService } from './run-service';
 
 const CHAT_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review', 'stopped']);
@@ -182,6 +183,7 @@ export class PlannerService {
     private readonly store: Store,
     private readonly runService: RunService,
     private readonly inference: InferenceClient,
+    private readonly repositoryInspector?: RepositoryInspector,
   ) {}
 
   async chat(runId: string, message: string): Promise<RunDetail> {
@@ -198,8 +200,9 @@ export class PlannerService {
     this.store.appendPlannerMessage({ runId, role: 'user', content });
 
     try {
+      const repositoryContext = await this.repositoryContext(runId);
       const response = await this.inference.chat({
-        messages: this.buildChatMessages(run, project, planner),
+        messages: this.buildChatMessages(run, project, planner, repositoryContext),
         temperature: 0.2,
       });
       let answer = response.content.trim();
@@ -249,7 +252,8 @@ export class PlannerService {
     const project = this.requireProject(run);
     this.assertPrdFits(project);
 
-    const messages = this.buildPlanMessages(run, project, planner);
+    const repositoryContext = await this.repositoryContext(runId);
+    const messages = this.buildPlanMessages(run, project, planner, repositoryContext);
     let nativeStructuredOutput = await this.detectNativeStructuredOutput();
     let attempt = 0;
     let lastIssues: PlanIssue[] = [];
@@ -386,6 +390,7 @@ export class PlannerService {
     run: Run,
     project: Project,
     planner: { agent: RunAgent; prompt: string },
+    repositoryContext: string,
   ): InferenceMessage[] {
     const history = this.store.listPlannerMessages(run.id);
     const selected = selectRecentMessages(history);
@@ -399,9 +404,12 @@ export class PlannerService {
       'Do not emit a plan JSON object in chat. A separate "Draft plan" action generates the plan artifact from this conversation.',
       'If the user asks for a plan, briefly summarize the intended shape and tell them to use Draft plan.',
       'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
+      'The repository inspection below is read-only and bounded. Use it to ground answers in the current repository; do not claim to have inspected files outside it.',
       '',
       `Project: ${project.name}`,
       formatProjectRepository(project),
+      '',
+      repositoryContext,
       '',
       'PRD:',
       '<prd>',
@@ -425,6 +433,7 @@ export class PlannerService {
     run: Run,
     project: Project,
     planner: { agent: RunAgent; prompt: string },
+    repositoryContext: string,
   ): InferenceMessage[] {
     const history = selectRecentMessages(this.store.listPlannerMessages(run.id));
     const system = [
@@ -435,7 +444,9 @@ export class PlannerService {
       'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
       'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria.',
       'Set integrationPolicy to "review" when the PRD requires human review before merging; otherwise use "auto-merge". Never propose force-push or automatic branch deletion.',
-      'Use the conversation as design context, but produce a complete plan, not a patch or a description of a plan.',
+      'Use the conversation and repository inspection as design context, but produce a complete plan, not a patch or a description of a plan.',
+      'The repository inspection is read-only and bounded. Do not claim to have inspected files outside it.',
+      'For existing repositories, use the inspection to avoid re-planning functionality that already exists and to map new work to the actual structure.',
       'Keep the design concise (aim for under 1,500 words) and use the minimum number of tasks that satisfies the PRD. Do not repeat the PRD verbatim inside designMarkdown.',
       '',
       'Plan JSON Schema:',
@@ -445,6 +456,8 @@ export class PlannerService {
     const user = [
       `Project: ${project.name}`,
       formatProjectRepository(project),
+      '',
+      repositoryContext,
       '',
       'PRD:',
       '<prd>',
@@ -496,6 +509,20 @@ export class PlannerService {
         usage: response.usage,
       },
     });
+  }
+
+  private async repositoryContext(runId: string): Promise<string> {
+    if (!this.repositoryInspector) {
+      return 'Repository inspection: unavailable because no VM-backed workspace inspector is configured.';
+    }
+
+    try {
+      const result = await this.repositoryInspector.inspect(runId);
+      if (result.snapshot) return formatRepositorySnapshot(result.snapshot);
+      return `Repository inspection: unavailable (${result.error ?? 'unknown error'}).`;
+    } catch (error) {
+      return `Repository inspection: unavailable (${error instanceof Error ? error.message : String(error)}).`;
+    }
   }
 
   private requireRun(runId: string): Run {

@@ -24,15 +24,20 @@ This repository is Spec Lathe, a local-first, single-user multi-agent software w
 - Client: React + Vite.
 - Persistence: SQLite.
 - Validation: Zod.
-- Tests: Vitest. Use `app.inject()` for Fastify API tests.
+- Tests: Vitest for server and component tests. Use `app.inject()` for Fastify API tests. Use Playwright for browser end-to-end tests.
 - Formatting: Prettier.
+- Install the Playwright browser once per machine with `npm run test:e2e:install`.
 - Before declaring work complete, run:
 
 ```bash
 npm run typecheck
 npm test -- --run
 npm run build
+npm run test:e2e
+npm run format:check
 ```
+
+- `npm run test:all` runs the same suite in one command.
 
 - Keep changes consistent with the existing structure, naming, and style.
 - Do not add dependencies unless they are clearly necessary.

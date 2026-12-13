@@ -42,6 +42,21 @@ describe('loadLocalEnv', () => {
     expect(process.env[name]).toBe('loaded');
   });
 
+  it('can skip the file explicitly for tests', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'spec-lathe-env-skip-'));
+    temporaryDirectories.push(directory);
+    const path = join(directory, '.env');
+    const name = 'SPEC_LATHE_ENV_TEST_SKIP';
+    trackEnvironmentVariable(name);
+    trackEnvironmentVariable('SPEC_LATHE_SKIP_DOTENV');
+    writeFileSync(path, `${name}=loaded\n`, 'utf8');
+    process.env.SPEC_LATHE_SKIP_DOTENV = '1';
+
+    loadLocalEnv(path);
+
+    expect(process.env[name]).toBeUndefined();
+  });
+
   it('does nothing when the file is absent', () => {
     const path = join(tmpdir(), 'spec-lathe-env-does-not-exist', '.env');
 

@@ -2,10 +2,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../shared/plan';
 import { buildApp } from './app';
 import { InferenceError } from './inference/errors';
+import type { RepositoryInspector } from './services/repository-inspector';
 import type {
   InferenceChatRequest,
   InferenceChatResponse,
@@ -232,6 +233,70 @@ describe('planner chat and plan synthesis', () => {
 
     const eventTypes = body.events.map((event: { type: string }) => event.type);
     expect(eventTypes).toContain('planner.chat.completed');
+  });
+
+  it('includes bounded repository inspection in planner context', async () => {
+    const inspect = vi.fn().mockResolvedValue({
+      snapshot: {
+        runId: 'run-1',
+        workspacePath: '/Users/admin/spec-lathe/runs/run-1/repo',
+        baseCommit: 'a'.repeat(40),
+        branch: 'main',
+        fileCount: 1,
+        files: ['src/app.ts'],
+        testFiles: [],
+        status: '## main...origin/main',
+        log: 'abc123 Initial commit',
+        diffStat: '',
+        readme: '# Test repo',
+        manifests: '--- package.json\n{"name":"test"}',
+      },
+      error: null,
+    });
+    const inspector = { inspect } as RepositoryInspector;
+    const inspectedApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      inferenceClient: inference,
+      repositoryInspector: inspector,
+    });
+    await inspectedApp.ready();
+
+    try {
+      const projectResponse = await inspectedApp.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload: {
+          name: 'Inspection test',
+          prdMarkdown: '# PRD\n\nBuild a thing.',
+          repoUrl: 'git@github.com:example/planner-test.git',
+        },
+      });
+      const project = projectResponse.json().project as { id: string };
+      const runResponse = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/projects/${project.id}/runs`,
+        payload: { agentCounts: { worker: 1, reviewer: 1 } },
+      });
+      const run = runResponse.json().run as { id: string };
+      await inspectedApp.inject({ method: 'POST', url: `/api/runs/${run.id}/start` });
+      inference.responses.push(chatResponse('I inspected the repository.'));
+
+      const response = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/runs/${run.id}/planner/messages`,
+        payload: { message: 'What is in the repository?' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const request = inference.requests.at(-1);
+      expect(request?.messages[0]?.content).toContain('## Repository inspection');
+      expect(request?.messages[0]?.content).toContain('src/app.ts');
+      expect(inspect).toHaveBeenCalledWith(run.id);
+    } finally {
+      await inspectedApp.close();
+    }
   });
 
   it('marks a chat response that hit the output limit', async () => {

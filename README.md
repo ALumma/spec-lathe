@@ -60,6 +60,11 @@ Implemented:
   - records the base commit in `run_workspaces`
   - is idempotent for ready workspaces and preserves failed workspaces for inspection
   - emits workspace lifecycle events
+- Planner repository inspection:
+  - read-only, bounded snapshot of the run workspace
+  - branch, status, recent commits, diff stat, file list, test files, manifests, and README
+  - injected into planner chat and plan synthesis
+  - inspection success and failure recorded in the event log
 - React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, workspace status, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
@@ -68,7 +73,7 @@ Not implemented yet:
 
 - Agent process execution and tool loops
 - Write-permission verification beyond `git ls-remote` read access
-- Planner repository inspection
+- Planner tool-driven file inspection beyond the bounded snapshot
 - Task materialization, worktrees, and branch management
 - Workspace cleanup and retention policy
 - Policy-gated push and merge integration
@@ -187,12 +192,41 @@ The server also reconciles the configured VM in the background on startup. A sto
 
 ## Tests and checks
 
+Unit and component tests:
+
 ```bash
-npm test
+npm test -- --run
 npm run typecheck
 npm run build
 npm run format:check
 ```
+
+Browser end-to-end tests use Playwright, a built UI, an in-memory SQLite database, and a local fake TensorFold server. Install Chromium once:
+
+```bash
+npm run test:e2e:install
+```
+
+Run the browser suite:
+
+```bash
+npm run test:e2e
+```
+
+Run everything, including E2E:
+
+```bash
+npm run test:all
+```
+
+The E2E suite starts two local servers:
+
+- the fake OpenAI-compatible inference endpoint on port 4311
+- Spec Lathe on port 4312 with a temporary in-memory database
+
+The suite runs serially so projects and active-run state do not interfere. It covers project intake validation, repository access editing, the write-access credential gate, read-only verification errors without a VM, manual plan import, approval, stop, planner chat, plan drafting, and approval.
+
+GitHub Actions runs typecheck, unit/component tests, the production build, Playwright E2E, and the formatting check. Live Tart/VM verification stays on the Mac Studio and is not part of CI.
 
 Current coverage is focused on:
 
@@ -205,7 +239,9 @@ Current coverage is focused on:
 - planner chat persistence, plan synthesis, JSON repair, and fail-closed behavior
 - repository credential generation, access verification, and repository settings editing
 - run-workspace provisioning, base-commit capture, idempotent reuse, and clone failure handling
+- bounded repository inspection and planner context injection
 - component behavior for roster setup, project intake, agent graph, planner chat, plan review, and repository credentials
+- browser end-to-end behavior for project intake, repository settings, credential gating, plan import, planner chat, plan drafting, approval, and stop
 
 ## Agent templates
 
@@ -289,6 +325,8 @@ The working clone, run workspace, branches, and worktrees live inside the local 
 
 Starting a run provisions `<VM workspace root>/runs/<runId>/repo` inside the guest. The clone is made into a temporary path and renamed into place only after success, so an interrupted clone does not look like a ready workspace. The base commit and clone status are recorded in `run_workspaces`. Failed workspaces are preserved and reported through the run event log.
 
+Planner chat and plan synthesis include a read-only repository snapshot built from the run workspace: branch, status, recent commits, diff stat, bounded file list, test files, manifests, and README. The planner is told the inspection is bounded and must not claim to have read files outside it.
+
 Spec Lathe will programmatically start and stop the Tart VM, wait for SSH health before provisioning, and reconcile VM state on server restart. The VM is preserved across stops; Spec Lathe will not delete the VM or workspaces automatically.
 
 Private repositories and all write access require a repository credential stored in the VM. The initial credential model is one SSH deploy key per project, generated in the VM, with read-only or write access granted by the user on GitHub. Spec Lathe stores only the credential metadata and public key; the private key stays in the guest.
@@ -336,7 +374,8 @@ src/server/services/    Run lifecycle, approval, planner, repository credential,
 src/server/vm/          Tart lifecycle, command runner, SSH executor, and smoke CLI
 src/server/routes.ts    Fastify API
 src/client/             React operator UI
-src/test/               Client test setup
+src/test/               Client test setup and Playwright E2E tests
+playwright.config.ts    Browser E2E server and test configuration
 ```
 
 ## Open design work
