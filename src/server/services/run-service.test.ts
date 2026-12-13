@@ -2,9 +2,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { RunWorkspace } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
 import { RunService } from './run-service';
+import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function templateMarkdown(options: {
   key: string;
@@ -27,6 +29,28 @@ maxTurns: 30
 
 You are the ${options.name} in a test run.
 `;
+}
+
+class FakeProvisioner implements RunWorkspaceProvisioner {
+  readonly provisioned: string[] = [];
+  failure: Error | null = null;
+
+  async provision(runId: string): Promise<RunWorkspace> {
+    if (this.failure) throw this.failure;
+    this.provisioned.push(runId);
+    return {
+      id: 'workspace-1',
+      runId,
+      vmInstanceId: null,
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      baseCommit: 'a'.repeat(40),
+      vmWorkspacePath: `/Users/admin/spec-lathe/runs/${runId}/repo`,
+      cloneStatus: 'ready',
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: '2026-12-13T00:00:00.000Z',
+    };
+  }
 }
 
 describe('RunService repository credential gate', () => {
@@ -76,6 +100,50 @@ describe('RunService repository credential gate', () => {
       repoAccess: 'write',
     });
   }
+
+  it('provisions a workspace before starting a run', async () => {
+    const provisioner = new FakeProvisioner();
+    const withWorkspace = new RunService(store, agentsDir, 8, provisioner);
+    const project = withWorkspace.createProject({
+      name: 'Read project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await withWorkspace.createRun(project.id, { worker: 1, reviewer: 1 });
+
+    const run = await withWorkspace.startRun(created.run.id);
+
+    expect(provisioner.provisioned).toEqual([created.run.id]);
+    expect(run.status).toBe('planning');
+    const started = store.listEvents(created.run.id).find((event) => event.type === 'run.started');
+    expect(started?.payload).toMatchObject({
+      workspacePath: `/Users/admin/spec-lathe/runs/${created.run.id}/repo`,
+      baseCommit: 'a'.repeat(40),
+    });
+  });
+
+  it('leaves the run in draft when workspace provisioning fails', async () => {
+    const provisioner = new FakeProvisioner();
+    provisioner.failure = new Error('clone failed');
+    const withWorkspace = new RunService(store, agentsDir, 8, provisioner);
+    const project = withWorkspace.createProject({
+      name: 'Read project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await withWorkspace.createRun(project.id, { worker: 1, reviewer: 1 });
+
+    await expect(withWorkspace.startRun(created.run.id)).rejects.toThrow('clone failed');
+
+    expect(store.getRun(created.run.id)?.status).toBe('draft');
+    expect(store.listEvents(created.run.id).some((event) => event.type === 'run.started')).toBe(
+      false,
+    );
+  });
 
   it('blocks a write-access run until the credential is verified', async () => {
     const project = createWriteProject();
@@ -155,7 +223,7 @@ describe('RunService repository credential gate', () => {
       repoAccess: 'read',
     });
     const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
-    service.startRun(created.run.id);
+    await service.startRun(created.run.id);
 
     try {
       service.updateRepository(project.id, { baseBranch: 'release/v1' });

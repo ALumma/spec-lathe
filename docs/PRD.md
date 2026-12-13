@@ -638,8 +638,8 @@ The initial release is accepted when:
 These notes reflect the current implementation and benchmark state; they do not reduce the product requirements.
 
 - Planner chat and separate plan synthesis are implemented and have been validated end-to-end against the live TensorFold endpoint.
-- Execution runtime, repository cloning, run-workspace provisioning, worktree management, push/merge automation, agent tool loops, and the live agent graph are not yet implemented.
-- Tart VM lifecycle and SSH access are implemented and smoke-tested. Repository deploy-key generation and `git ls-remote` access verification are implemented; cloning and write-path verification remain.
+- Execution runtime, worktree management, push/merge automation, agent tool loops, and the live agent graph are not yet implemented.
+- Tart VM lifecycle and SSH access are implemented and smoke-tested. Repository deploy-key generation, `git ls-remote` access verification, and run-workspace cloning are implemented; planner repository inspection and write-path verification remain.
 - The current served model does not support native `response_format` or forced tool choice.
   - Tool calling is verified with `tool_choice: "auto"`.
   - Plan artifacts use prompt-validated JSON with bounded repair attempts.

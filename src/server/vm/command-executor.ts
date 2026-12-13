@@ -1,6 +1,6 @@
 import type { VmInstance } from '../../shared/vm';
 import type { CommandResult } from './command-runner';
-import { VmError } from './errors';
+import { VmError, errorMessage } from './errors';
 import type { RemoteExecutor } from './ssh';
 
 export interface RunningVmAccess {
@@ -26,6 +26,12 @@ export class SshVmCommandExecutor implements VmCommandExecutor {
     if (!instance.ipAddress) {
       throw new VmError('VM_IP_UNAVAILABLE', 'The VM is running but has no SSH address');
     }
-    return this.ssh.run(instance.ipAddress, command, options);
+    try {
+      return await this.ssh.run(instance.ipAddress, command, options);
+    } catch (error) {
+      throw new VmError('VM_COMMAND_FAILED', `VM command failed: ${errorMessage(error)}`, {
+        cause: error,
+      });
+    }
   }
 }

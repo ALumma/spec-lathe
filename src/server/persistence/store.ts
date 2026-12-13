@@ -13,6 +13,8 @@ import type {
   RunAgent,
   RunEvent,
   RunRepositorySnapshot,
+  RunWorkspace,
+  RunWorkspaceCloneStatus,
 } from '../../shared/types';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../../shared/repository';
 import type { DatabaseConnection } from './database';
@@ -108,6 +110,19 @@ interface RepoCredentialRow {
   vm_key_path: string | null;
   public_key: string | null;
   status: RepoCredentialStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RunWorkspaceRow {
+  id: string;
+  run_id: string;
+  vm_instance_id: string | null;
+  repo_url: string;
+  base_branch: string;
+  base_commit: string | null;
+  vm_workspace_path: string;
+  clone_status: RunWorkspaceCloneStatus;
   created_at: string;
   updated_at: string;
 }
@@ -216,6 +231,21 @@ function mapRepoCredential(row: RepoCredentialRow): RepoCredential {
     vmKeyPath: row.vm_key_path ?? '',
     publicKey: row.public_key ?? '',
     status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRunWorkspace(row: RunWorkspaceRow): RunWorkspace {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    vmInstanceId: row.vm_instance_id,
+    repoUrl: row.repo_url,
+    baseBranch: row.base_branch,
+    baseCommit: row.base_commit,
+    vmWorkspacePath: row.vm_workspace_path,
+    cloneStatus: row.clone_status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -570,6 +600,55 @@ export class Store {
     const project = this.getProject(projectId);
     if (!project) throw new Error('Project not found after credential update');
     return project;
+  }
+
+  getRunWorkspace(runId: string): RunWorkspace | null {
+    const row = this.db.prepare('SELECT * FROM run_workspaces WHERE run_id = ?').get(runId) as
+      RunWorkspaceRow | undefined;
+    return row ? mapRunWorkspace(row) : null;
+  }
+
+  upsertRunWorkspace(input: {
+    runId: string;
+    vmInstanceId: string | null;
+    repoUrl: string;
+    baseBranch: string;
+    baseCommit: string | null;
+    vmWorkspacePath: string;
+    cloneStatus: RunWorkspaceCloneStatus;
+  }): RunWorkspace {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO run_workspaces (
+          id, run_id, vm_instance_id, repo_url, base_branch, base_commit, vm_workspace_path,
+          clone_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          vm_instance_id = excluded.vm_instance_id,
+          repo_url = excluded.repo_url,
+          base_branch = excluded.base_branch,
+          base_commit = excluded.base_commit,
+          vm_workspace_path = excluded.vm_workspace_path,
+          clone_status = excluded.clone_status,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        randomUUID(),
+        input.runId,
+        input.vmInstanceId,
+        input.repoUrl,
+        input.baseBranch,
+        input.baseCommit,
+        input.vmWorkspacePath,
+        input.cloneStatus,
+        timestamp,
+        timestamp,
+      );
+
+    const workspace = this.getRunWorkspace(input.runId);
+    if (!workspace) throw new Error('Run workspace upsert failed');
+    return workspace;
   }
 
   getVmInstance(provider: string, vmName: string): VmInstance | null {

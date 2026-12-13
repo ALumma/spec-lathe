@@ -18,6 +18,7 @@ import { conflict, notFound, unprocessable } from '../errors';
 import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
+import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -33,6 +34,7 @@ export class RunService {
     private readonly store: Store,
     private readonly agentsDir: string,
     private readonly maxAgents = 8,
+    private readonly workspaces?: RunWorkspaceProvisioner,
   ) {}
 
   listTemplates(): Promise<AgentTemplateSummary[]> {
@@ -190,22 +192,29 @@ export class RunService {
       run,
       roster: this.store.listRunAgents(runId),
       plan: this.store.getPlan(runId),
+      workspace: this.store.getRunWorkspace(runId),
       messages: this.store.listPlannerMessages(runId),
       events: this.store.listEvents(runId),
     };
   }
 
-  startRun(runId: string): Run {
+  async startRun(runId: string): Promise<Run> {
     const run = this.requireRun(runId);
     if (run.status !== 'draft') {
       throw conflict('RUN_NOT_DRAFT', `Run ${runId} cannot start from status ${run.status}`);
     }
     this.assertNoOtherActiveRun(runId);
+
+    const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
     const updated = this.store.startRun(runId);
     this.store.appendEvent({
       runId,
       type: 'run.started',
-      payload: { status: updated.status },
+      payload: {
+        status: updated.status,
+        workspacePath: workspace?.vmWorkspacePath ?? null,
+        baseCommit: workspace?.baseCommit ?? null,
+      },
     });
     return updated;
   }

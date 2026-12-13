@@ -68,6 +68,21 @@ export interface RunAgent {
   createdAt: string;
 }
 
+export type RunWorkspaceCloneStatus = 'pending' | 'cloning' | 'ready' | 'error';
+
+export interface RunWorkspace {
+  id: string;
+  runId: string;
+  vmInstanceId: string | null;
+  repoUrl: string;
+  baseBranch: string;
+  baseCommit: string | null;
+  vmWorkspacePath: string;
+  cloneStatus: RunWorkspaceCloneStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Run {
   id: string;
   projectId: string;
@@ -98,6 +113,7 @@ export interface RunDetail {
   run: Run;
   roster: RunAgent[];
   plan: Plan | null;
+  workspace: RunWorkspace | null;
   messages: PlannerMessage[];
   events: RunEvent[];
 }

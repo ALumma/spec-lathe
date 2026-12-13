@@ -150,7 +150,19 @@ For a public read-only repository, you can verify without generating a key.
 
 Use **Edit repository** in the same panel to change the remote, base branch, or access level. Changing any of those marks an existing deploy key as pending and requires verification again. Repository edits are blocked while a run is active.
 
-## 7. Run the server
+## 7. Verify workspace cloning
+
+Starting a draft run provisions the target repository inside the VM:
+
+```text
+<SPEC_LATHE_VM_WORKSPACE_ROOT>/runs/<run-id>/repo
+```
+
+Spec Lathe starts the VM, clones the base branch, records the base commit in `run_workspaces`, and emits `run.workspace.started` and `run.workspace.ready` events. Public read-only projects clone over HTTPS. Private or read-write projects clone over SSH with the verified deploy key.
+
+If cloning fails, the run stays in draft, the workspace status becomes `error`, and a `run.workspace.failed` event records the error. Failed workspaces are preserved for inspection.
+
+## 8. Run the server
 
 ```bash
 npm start
@@ -172,4 +184,6 @@ ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
 - `REPOSITORY_ACCESS_DENIED` means the deploy key is not installed on the GitHub repository, or write access was not enabled when it was added.
 - `REPOSITORY_BRANCH_NOT_FOUND` means the remote is reachable but the configured base branch does not exist.
 - `REPOSITORY_KEY_GENERATION_FAILED` usually means `ssh-keygen` or the workspace path is unavailable in the guest.
+- `RUN_WORKSPACE_CLONE_FAILED` means `git clone` or `rev-parse` failed in the guest. Check the `run.workspace.failed` event and test the clone manually over SSH.
+- `RUN_WORKSPACE_EXISTS` means a previous workspace path is present but not marked ready. Inspect or remove that path manually before retrying.
 - The VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset.

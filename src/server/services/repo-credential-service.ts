@@ -6,6 +6,7 @@ import type { Store } from '../persistence/store';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
+import { buildDefaultGitSshCommand, buildGitSshCommand, githubKnownHostsPath } from './git-remote';
 
 const CREDENTIAL_KIND = 'ssh_deploy_key' as const;
 const GIT_LS_REMOTE_TIMEOUT_MS = 60_000;
@@ -130,24 +131,8 @@ export class RepoCredentialService {
     }
 
     const sshCommand = credential
-      ? [
-          'ssh',
-          '-i',
-          credential.vmKeyPath,
-          '-o',
-          'IdentitiesOnly=yes',
-          '-o',
-          'BatchMode=yes',
-          '-o',
-          'StrictHostKeyChecking=accept-new',
-          '-o',
-          `UserKnownHostsFile=${paths.knownHostsPath}`,
-        ]
-          .map(shellQuote)
-          .join(' ')
-      : ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new']
-          .map(shellQuote)
-          .join(' ');
+      ? buildGitSshCommand(credential.vmKeyPath, paths.knownHostsPath)
+      : buildDefaultGitSshCommand();
 
     const script = [
       'export GIT_TERMINAL_PROMPT=0',
@@ -221,12 +206,7 @@ export class RepoCredentialService {
       directory,
       privateKeyPath: posix.join(directory, 'id_ed25519'),
       publicKeyPath: posix.join(directory, 'id_ed25519.pub'),
-      knownHostsPath: posix.join(
-        this.options.workspaceRoot,
-        '.spec-lathe',
-        'known_hosts',
-        'github',
-      ),
+      knownHostsPath: githubKnownHostsPath(this.options.workspaceRoot),
     };
   }
 

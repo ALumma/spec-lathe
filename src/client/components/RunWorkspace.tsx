@@ -43,7 +43,7 @@ export function RunWorkspace({
   onGeneratePlan,
   onImportPlan,
 }: RunWorkspaceProps) {
-  const { run, roster, plan, messages, events } = detail;
+  const { run, roster, plan, workspace, messages, events } = detail;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
   const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
@@ -78,6 +78,12 @@ export function RunWorkspace({
             {run.repository ? (
               <span>
                 {run.repository.repoUrl} @ {run.repository.baseBranch}
+              </span>
+            ) : null}
+            {workspace ? (
+              <span>
+                workspace {workspace.cloneStatus}
+                {workspace.baseCommit ? ` @ ${workspace.baseCommit.slice(0, 8)}` : ''}
               </span>
             ) : null}
             <span>plan v{run.planVersion}</span>
@@ -120,6 +126,13 @@ export function RunWorkspace({
           ) : null}
         </div>
       </section>
+
+      {workspace?.cloneStatus === 'error' ? (
+        <p className="notice notice--error">
+          Repository workspace provisioning failed. Inspect the `run.workspace.failed` event before
+          retrying.
+        </p>
+      ) : null}
 
       {run.status === 'approved' ? (
         <p className="notice notice--info">
