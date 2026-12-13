@@ -12,6 +12,7 @@ import { registerApi } from './routes';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
 import { RunService } from './services/run-service';
+import { RunWorkspaceService } from './services/run-workspace-service';
 import { NodeCommandRunner } from './vm/command-runner';
 import { SshVmCommandExecutor } from './vm/command-executor';
 import type { VmConfig } from './vm/config';
@@ -28,43 +29,55 @@ export interface BuildAppOptions {
   vmConfig?: VmConfig | null;
   vmService?: VmService;
   repoCredentialService?: RepoCredentialService;
+  runWorkspaceService?: RunWorkspaceService;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
   const database = openDatabase(options.dbPath);
   const store = new Store(database);
-  const service = new RunService(store, options.agentsDir);
   const inferenceClient =
     options.inferenceClient ??
     new TensorFoldClient({
       ...loadTensorFoldConfig(process.env),
     });
-  const plannerService = new PlannerService(store, service, inferenceClient);
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: 2_000_000,
   });
   const vmService =
     options.vmService ?? (options.vmConfig ? createVmService(options.vmConfig, store) : null);
+  const sshExecutor = options.vmConfig
+    ? new SshExecutor(new NodeCommandRunner(), {
+        user: options.vmConfig.sshUser,
+        port: options.vmConfig.sshPort,
+        keyPath: options.vmConfig.sshKeyPath,
+        knownHostsPath: options.vmConfig.sshKnownHostsPath,
+        connectTimeoutSeconds: options.vmConfig.sshConnectTimeoutSeconds,
+        commandTimeoutMs: options.vmConfig.commandTimeoutMs,
+      })
+    : null;
+  const vmCommandExecutor =
+    vmService && sshExecutor ? new SshVmCommandExecutor(vmService, sshExecutor) : null;
   const repoCredentialService =
     options.repoCredentialService ??
-    (vmService && options.vmConfig
+    (vmCommandExecutor && options.vmConfig
       ? new RepoCredentialService({
           store,
-          vm: new SshVmCommandExecutor(
-            vmService,
-            new SshExecutor(new NodeCommandRunner(), {
-              user: options.vmConfig.sshUser,
-              port: options.vmConfig.sshPort,
-              keyPath: options.vmConfig.sshKeyPath,
-              knownHostsPath: options.vmConfig.sshKnownHostsPath,
-              connectTimeoutSeconds: options.vmConfig.sshConnectTimeoutSeconds,
-              commandTimeoutMs: options.vmConfig.commandTimeoutMs,
-            }),
-          ),
+          vm: vmCommandExecutor,
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
+  const runWorkspaceService =
+    options.runWorkspaceService ??
+    (vmCommandExecutor && options.vmConfig
+      ? new RunWorkspaceService({
+          store,
+          vm: vmCommandExecutor,
+          workspaceRoot: options.vmConfig.workspaceRoot,
+        })
+      : null);
+  const service = new RunService(store, options.agentsDir, 8, runWorkspaceService ?? undefined);
+  const plannerService = new PlannerService(store, service, inferenceClient);
 
   if (vmService) {
     app.addHook('onReady', async () => {

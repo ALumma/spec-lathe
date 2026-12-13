@@ -277,6 +277,9 @@ export default function App() {
       await refreshRun(run.id);
     } catch (caught) {
       setError(formatError(caught));
+      if (runDetail) {
+        await refreshRun(runDetail.run.id).catch(() => undefined);
+      }
     } finally {
       setBusy(null);
     }

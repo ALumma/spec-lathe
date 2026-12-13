@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, and repository credential verification**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, target repository cloning and workspace provisioning, and Git integration are not wired yet. The Tart lifecycle and SSH path have been smoke-tested on the Mac Studio.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, and run-workspace provisioning**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime and Git integration are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -54,17 +54,23 @@ Implemented:
   - persisted credential status and a write-access gate before run creation
   - repository URL, base branch, and access level editable after project creation
   - changed repository settings invalidate prior credential verification
-- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
+- Run workspace provisioning:
+  - starts the VM and clones the target repository into `<workspaceRoot>/runs/<runId>/repo`
+  - uses the verified deploy key for private/read-write projects and HTTPS for public read-only projects
+  - records the base commit in `run_workspaces`
+  - is idempotent for ready workspaces and preserves failed workspaces for inspection
+  - emits workspace lifecycle events
+- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, workspace status, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
 - Agent process execution and tool loops
-- Target repository cloning and run-workspace provisioning
 - Write-permission verification beyond `git ls-remote` read access
 - Planner repository inspection
 - Task materialization, worktrees, and branch management
+- Workspace cleanup and retention policy
 - Policy-gated push and merge integration
 - Wiring the scheduler to real agents
 - UI editing of agent templates
@@ -197,7 +203,9 @@ Current coverage is focused on:
 - single-active-run enforcement
 - TensorFold client protocol handling, typed errors, and configuration loading
 - planner chat persistence, plan synthesis, JSON repair, and fail-closed behavior
-- component behavior for roster setup, project intake, agent graph, planner chat, and plan review
+- repository credential generation, access verification, and repository settings editing
+- run-workspace provisioning, base-commit capture, idempotent reuse, and clone failure handling
+- component behavior for roster setup, project intake, agent graph, planner chat, plan review, and repository credentials
 
 ## Agent templates
 
@@ -270,14 +278,16 @@ The planner chat produces this artifact through the **Draft plan** action. A JSO
 
 ## Target repository and VM model
 
-Execution will target an existing GitHub repository rather than a host-local path. Repository metadata, the per-run snapshot, deploy-key provisioning, and `git ls-remote` access verification are implemented. Cloning and workspace provisioning are still planned.
+Execution targets an existing GitHub repository rather than a host-local path. Repository metadata, the per-run snapshot, deploy-key provisioning, `git ls-remote` access verification, and run-workspace cloning are implemented. Planner repository inspection, worktrees, and integration are still planned.
 
 - `repoUrl` — GitHub remote URL
 - `baseBranch` — branch to start from, default `main`
 - `repoAccess` — `read` or `write`
 - `credentialRef` — reference to a credential held in the VM, never the secret itself
 
-The working clone, run workspace, branches, and worktrees will live inside a local Tart VM. The host server will store repository metadata and a derived VM workspace path; it will not clone the repository itself.
+The working clone, run workspace, branches, and worktrees live inside the local Tart VM. The host server stores repository metadata and the derived VM workspace path; it does not clone the repository itself.
+
+Starting a run provisions `<VM workspace root>/runs/<runId>/repo` inside the guest. The clone is made into a temporary path and renamed into place only after success, so an interrupted clone does not look like a ready workspace. The base commit and clone status are recorded in `run_workspaces`. Failed workspaces are preserved and reported through the run event log.
 
 Spec Lathe will programmatically start and stop the Tart VM, wait for SSH health before provisioning, and reconcile VM state on server restart. The VM is preserved across stops; Spec Lathe will not delete the VM or workspaces automatically.
 
@@ -322,7 +332,7 @@ src/shared/             Plan schemas, statuses, repository validation, shared AP
 src/server/domain/      Plan validation, templates, roster, scheduler
 src/server/inference/   TensorFold adapter, config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
-src/server/services/    Run lifecycle, approval, planner, and repository credential services
+src/server/services/    Run lifecycle, approval, planner, repository credential, and workspace services
 src/server/vm/          Tart lifecycle, command runner, SSH executor, and smoke CLI
 src/server/routes.ts    Fastify API
 src/client/             React operator UI
