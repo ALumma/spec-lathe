@@ -163,6 +163,34 @@ describe('control-plane API', () => {
     };
   }
 
+  async function createApprovedRun(target: FastifyInstance, name: string): Promise<string> {
+    const projectResponse = await target.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        name,
+        prdMarkdown: '# PRD\n\nBuild a thing.',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+      },
+    });
+    expect(projectResponse.statusCode).toBe(201);
+    const projectId = projectResponse.json().project.id as string;
+
+    const runResponse = await target.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/runs`,
+      payload: { agentCounts: { worker: 1, reviewer: 1 } },
+    });
+    expect(runResponse.statusCode).toBe(201);
+    const runId = runResponse.json().run.id as string;
+
+    await target.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    await target.inject({ method: 'PUT', url: `/api/runs/${runId}/plan`, payload: plan() });
+    const approved = await target.inject({ method: 'POST', url: `/api/runs/${runId}/approve` });
+    expect(approved.statusCode).toBe(200);
+    return runId;
+  }
+
   it('reports health and lists the locked planner template', async () => {
     const health = await app.inject({ method: 'GET', url: '/api/health' });
     expect(health.statusCode).toBe(200);
@@ -260,6 +288,108 @@ describe('control-plane API', () => {
     expect(eventTypes).toEqual(
       expect.arrayContaining(['run.created', 'run.started', 'plan.submitted', 'plan.approved']),
     );
+  });
+
+  it('materializes approved plan tasks when execution starts', async () => {
+    const runId = await createApprovedRun(app, 'Execution project');
+
+    const started = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/execution/start`,
+    });
+    expect(started.statusCode).toBe(200);
+    expect(started.json().run.status).toBe('executing');
+
+    const detail = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect(detail.statusCode).toBe(200);
+    const tasks = detail.json().tasks as Array<Record<string, unknown>>;
+    expect(tasks.map((task) => task.planTaskId)).toEqual(['T-1', 'T-2']);
+    expect(tasks[0]).toMatchObject({
+      runId,
+      planVersion: 1,
+      title: 'Implement intake',
+      role: 'worker',
+      status: 'queued',
+      assignedAgentId: null,
+      dependsOn: [],
+      requirementIds: ['R-1'],
+      acceptanceCriteria: ['The project and run can be fetched'],
+      fileScopes: ['src/server'],
+      attemptCount: 0,
+      maxAttempts: 3,
+    });
+    expect(tasks[1]).toMatchObject({
+      planTaskId: 'T-2',
+      role: 'reviewer',
+      status: 'queued',
+      dependsOn: ['T-1'],
+      requirementIds: ['R-2'],
+    });
+
+    const events = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/events?after=0`,
+    });
+    const eventTypes = events.json().events.map((event: { type: string }) => event.type);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining(['tasks.materialized', 'run.execution_started']),
+    );
+  });
+
+  it('keeps materialized tasks across stop, resume, and a second execution start', async () => {
+    const runId = await createApprovedRun(app, 'Resumed execution project');
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/execution/start` });
+
+    const before = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    const beforeTaskIds = (before.json().tasks as Array<{ id: string }>).map((task) => task.id);
+
+    const stopped = await app.inject({ method: 'POST', url: `/api/runs/${runId}/stop` });
+    expect(stopped.json().run.status).toBe('stopped');
+    const resumed = await app.inject({ method: 'POST', url: `/api/runs/${runId}/resume` });
+    expect(resumed.json().run.status).toBe('approved');
+
+    const restarted = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/execution/start`,
+    });
+    expect(restarted.statusCode).toBe(200);
+    expect(restarted.json().run.status).toBe('executing');
+
+    const after = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect((after.json().tasks as Array<{ id: string }>).map((task) => task.id)).toEqual(
+      beforeTaskIds,
+    );
+  });
+
+  it('reconstructs materialized tasks after a server restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spec-lathe-restart-'));
+    const dbPath = join(dir, 'spec-lathe.db');
+    let first: FastifyInstance | null = null;
+    let second: FastifyInstance | null = null;
+
+    try {
+      first = await buildApp({ dbPath, agentsDir, logger: false });
+      await first.ready();
+      const runId = await createApprovedRun(first, 'Restart project');
+      const started = await first.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/execution/start`,
+      });
+      expect(started.statusCode).toBe(200);
+      await first.close();
+      first = null;
+
+      second = await buildApp({ dbPath, agentsDir, logger: false });
+      await second.ready();
+      const detail = await second.inject({ method: 'GET', url: `/api/runs/${runId}` });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json().run.status).toBe('executing');
+      expect(detail.json().tasks).toHaveLength(2);
+    } finally {
+      if (first) await first.close();
+      if (second) await second.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('validates repository metadata when a project is created', async () => {

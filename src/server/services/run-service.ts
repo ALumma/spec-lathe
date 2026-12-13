@@ -193,6 +193,7 @@ export class RunService {
       roster: this.store.listRunAgents(runId),
       plan: this.store.getPlan(runId),
       workspace: this.store.getRunWorkspace(runId),
+      tasks: this.store.listRunTasks(runId),
       messages: this.store.listPlannerMessages(runId),
       events: this.store.listEvents(runId),
     };
@@ -333,11 +334,40 @@ export class RunService {
     if (run.status !== 'approved') {
       throw conflict('PLAN_NOT_APPROVED', `Run ${runId} must be approved before execution`);
     }
-    const updated = this.store.startExecution(runId);
+    const plan = this.store.getPlan(runId);
+    if (!plan) {
+      throw conflict('PLAN_MISSING', `Run ${runId} has no plan to execute`);
+    }
+    if (run.approvedPlanVersion !== plan.version) {
+      throw conflict(
+        'PLAN_NOT_APPROVED',
+        `Run ${runId} has not approved plan version ${plan.version}`,
+      );
+    }
+
+    const existing = this.store.listRunTasks(runId);
+    const stale = existing.find((task) => task.planVersion !== plan.version);
+    if (stale) {
+      throw conflict(
+        'TASK_PLAN_VERSION_MISMATCH',
+        `Run ${runId} already has tasks for plan version ${stale.planVersion}`,
+        { approvedPlanVersion: plan.version },
+      );
+    }
+
+    const updated = this.store.startExecution(runId, plan);
+    const tasks = this.store.listRunTasks(runId);
+    if (tasks.length > existing.length) {
+      this.store.appendEvent({
+        runId,
+        type: 'tasks.materialized',
+        payload: { planVersion: plan.version, taskCount: tasks.length },
+      });
+    }
     this.store.appendEvent({
       runId,
       type: 'run.execution_started',
-      payload: { planVersion: run.planVersion },
+      payload: { planVersion: plan.version, taskCount: tasks.length },
     });
     return updated;
   }

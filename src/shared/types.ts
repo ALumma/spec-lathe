@@ -109,11 +109,37 @@ export interface PlannerMessage {
   createdAt: string;
 }
 
+export interface RunTask {
+  id: string;
+  runId: string;
+  planVersion: number;
+  planTaskId: string;
+  title: string;
+  description: string;
+  role: string;
+  status: TaskStatus;
+  assignedAgentId: string | null;
+  /** Plan task IDs this task depends on. */
+  dependsOn: string[];
+  requirementIds: string[];
+  acceptanceCriteria: string[];
+  fileScopes: string[];
+  attemptCount: number;
+  maxAttempts: number;
+  branch: string | null;
+  worktreePath: string | null;
+  baseCommit: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RunDetail {
   run: Run;
   roster: RunAgent[];
   plan: Plan | null;
   workspace: RunWorkspace | null;
+  tasks: RunTask[];
   messages: PlannerMessage[];
   events: RunEvent[];
 }
