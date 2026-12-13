@@ -126,6 +126,12 @@ export interface CreateProjectInput {
   repoAccess?: RepoAccess;
 }
 
+export interface UpdateProjectRepositoryInput {
+  repoUrl?: string;
+  baseBranch?: string;
+  repoAccess?: RepoAccess;
+}
+
 export interface CreateRunInput {
   agentCounts: Record<string, number>;
 }

@@ -12,6 +12,7 @@ import type {
   Run,
   RunAgent,
   RunDetail,
+  UpdateProjectRepositoryInput,
 } from '../shared/types';
 
 const API_BASE = '/api';
@@ -79,6 +80,16 @@ export const api = {
 
   getProject(projectId: string): Promise<ProjectDetail> {
     return request(`/projects/${projectId}`);
+  },
+
+  updateProjectRepository(
+    projectId: string,
+    input: UpdateProjectRepositoryInput,
+  ): Promise<{ project: Project; credential: RepoCredential | null }> {
+    return request(`/projects/${projectId}/repository`, {
+      method: 'PATCH',
+      body: jsonBody(input),
+    });
   },
 
   generateRepoCredential(projectId: string): Promise<{ credential: RepoCredential }> {

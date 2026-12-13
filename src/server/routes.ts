@@ -19,6 +19,16 @@ const createProjectSchema = z.object({
   repoAccess: repoAccessSchema.default('read'),
 });
 
+const updateRepositorySchema = z
+  .object({
+    repoUrl: gitHubRemoteUrlSchema.optional(),
+    baseBranch: gitBranchNameSchema.optional(),
+    repoAccess: repoAccessSchema.optional(),
+  })
+  .refine((value) => Object.values(value).some((field) => field !== undefined), {
+    message: 'At least one repository field is required',
+  });
+
 const createRunSchema = z.object({
   agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
 });
@@ -94,6 +104,12 @@ export async function registerApi(
   app.get('/projects/:id', async (request) => {
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     return service.getProjectDetail(id);
+  });
+
+  app.patch('/projects/:id/repository', async (request) => {
+    const { id } = parse(projectIdParamsSchema, request.params, 'project id');
+    const body = parse(updateRepositorySchema, request.body, 'repository settings');
+    return service.updateRepository(id, body);
   });
 
   app.post('/projects/:id/repository/credential', async (request) => {

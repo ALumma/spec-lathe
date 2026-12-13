@@ -306,6 +306,41 @@ describe('control-plane API', () => {
     expect(blockedRun.json().error.code).toBe('REPOSITORY_CREDENTIAL_REQUIRED');
   });
 
+  it('updates repository settings after project creation', async () => {
+    const project = await createProject();
+
+    const updated = await app.inject({
+      method: 'PATCH',
+      url: `/api/projects/${project.id}/repository`,
+      payload: {
+        repoUrl: 'https://github.com/example/other-repo.git',
+        baseBranch: 'release/v1',
+        repoAccess: 'read',
+      },
+    });
+
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().project).toMatchObject({
+      repoUrl: 'https://github.com/example/other-repo.git',
+      baseBranch: 'release/v1',
+      repoAccess: 'read',
+    });
+
+    const detail = await app.inject({ method: 'GET', url: `/api/projects/${project.id}` });
+    expect(detail.json().project.baseBranch).toBe('release/v1');
+  });
+
+  it('rejects an empty repository update', async () => {
+    const project = await createProject();
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/projects/${project.id}/repository`,
+      payload: {},
+    });
+
+    expect(response.statusCode).toBe(400);
+  });
+
   it('returns 503 for repository credentials when the VM is not configured', async () => {
     const project = await createProject();
     const response = await app.inject({

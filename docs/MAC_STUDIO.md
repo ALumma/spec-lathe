@@ -148,6 +148,8 @@ Only the public key and metadata are stored in SQLite. The verification runs `gi
 
 For a public read-only repository, you can verify without generating a key.
 
+Use **Edit repository** in the same panel to change the remote, base branch, or access level. Changing any of those marks an existing deploy key as pending and requires verification again. Repository edits are blocked while a run is active.
+
 ## 7. Run the server
 
 ```bash

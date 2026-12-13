@@ -1,15 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
 import { materializePlan, validatePlanContent } from '../../shared/plan';
-import type { RunStatus } from '../../shared/status';
+import { isActiveRunStatus, type RunStatus } from '../../shared/status';
 import type {
   AgentTemplateSummary,
   CreateProjectInput,
   Project,
   ProjectDetail,
+  RepoCredential,
   Run,
   RunAgent,
   RunDetail,
+  UpdateProjectRepositoryInput,
 } from '../../shared/types';
 import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
 import { conflict, notFound, unprocessable } from '../errors';
@@ -66,6 +68,49 @@ export class RunService {
 
   listProjects(): Project[] {
     return this.store.listProjects();
+  }
+
+  updateRepository(
+    projectId: string,
+    input: UpdateProjectRepositoryInput,
+  ): { project: Project; credential: RepoCredential | null } {
+    const current = this.store.getProject(projectId);
+    if (!current) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
+
+    const activeRun = this.store
+      .listRunsForProject(projectId)
+      .find((run) => isActiveRunStatus(run.status));
+    if (activeRun) {
+      throw conflict(
+        'PROJECT_RUN_ACTIVE',
+        `Stop the active run before changing repository settings`,
+        { runId: activeRun.id, status: activeRun.status },
+      );
+    }
+
+    const next = {
+      repoUrl: input.repoUrl?.trim() ?? current.repoUrl,
+      baseBranch: input.baseBranch?.trim() ?? current.baseBranch,
+      repoAccess: input.repoAccess ?? current.repoAccess,
+    };
+    const changed =
+      next.repoUrl !== current.repoUrl ||
+      next.baseBranch !== current.baseBranch ||
+      next.repoAccess !== current.repoAccess;
+
+    if (!changed) {
+      return {
+        project: current,
+        credential: this.store.getRepoCredential(projectId, 'ssh_deploy_key'),
+      };
+    }
+
+    const project = this.store.updateProjectRepository(projectId, next);
+    let credential = this.store.getRepoCredential(projectId, 'ssh_deploy_key');
+    if (credential) {
+      credential = this.store.updateRepoCredentialStatus(credential.id, 'pending');
+    }
+    return { project, credential };
   }
 
   getProjectDetail(projectId: string): ProjectDetail {

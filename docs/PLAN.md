@@ -26,6 +26,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
 - SSH deploy-key generation inside the VM with `repo_credentials` metadata, public-key display, and `git ls-remote` access/branch verification
+- Repository URL, base branch, and access-level editing after project creation, with credential re-verification
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
 - Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
