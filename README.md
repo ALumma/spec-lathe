@@ -16,6 +16,10 @@ Implemented:
 - SQLite persistence for projects, runs, agents, plan versions, and events
 - Forward-only schema migrations with a `schema_migrations` ledger
 - Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
+- Plan task materialization into `tasks` when execution starts:
+  - one row per approved plan task with dependencies, requirement links, acceptance criteria, and file scopes
+  - plan-version guard and idempotent inserts across stop/resume
+  - tasks exposed in the run detail API and reconstructed after a server restart
 - Project repository metadata:
   - `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef`
   - GitHub HTTPS/SSH remote and branch validation
@@ -74,7 +78,7 @@ Not implemented yet:
 - Agent process execution and tool loops
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
-- Task materialization, worktrees, and branch management
+- Worktree and branch management for materialized tasks
 - Workspace cleanup and retention policy
 - Policy-gated push and merge integration
 - Wiring the scheduler to real agents

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Plan } from '../../shared/plan';
 import { planSchema } from '../../shared/plan';
-import type { AgentStatus, RunStatus } from '../../shared/status';
+import type { AgentStatus, RunStatus, TaskStatus } from '../../shared/status';
 import { ACTIVE_RUN_STATUSES } from '../../shared/status';
 import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
@@ -13,6 +13,7 @@ import type {
   RunAgent,
   RunEvent,
   RunRepositorySnapshot,
+  RunTask,
   RunWorkspace,
   RunWorkspaceCloneStatus,
 } from '../../shared/types';
@@ -126,6 +127,32 @@ interface RunWorkspaceRow {
   created_at: string;
   updated_at: string;
 }
+
+interface TaskRow {
+  id: string;
+  run_id: string;
+  plan_version: number;
+  plan_task_id: string;
+  title: string;
+  description: string;
+  role: string;
+  status: TaskStatus;
+  assigned_agent_id: string | null;
+  depends_on_json: string;
+  requirement_ids_json: string;
+  acceptance_criteria_json: string;
+  file_scopes_json: string;
+  attempt_count: number;
+  max_attempts: number;
+  branch: string | null;
+  worktree_path: string | null;
+  base_commit: string | null;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+}
+
+const DEFAULT_TASK_MAX_ATTEMPTS = 3;
 
 function now(): string {
   return new Date().toISOString();
@@ -246,6 +273,32 @@ function mapRunWorkspace(row: RunWorkspaceRow): RunWorkspace {
     baseCommit: row.base_commit,
     vmWorkspacePath: row.vm_workspace_path,
     cloneStatus: row.clone_status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRunTask(row: TaskRow): RunTask {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    planVersion: row.plan_version,
+    planTaskId: row.plan_task_id,
+    title: row.title,
+    description: row.description,
+    role: row.role,
+    status: row.status,
+    assignedAgentId: row.assigned_agent_id,
+    dependsOn: JSON.parse(row.depends_on_json) as string[],
+    requirementIds: JSON.parse(row.requirement_ids_json) as string[],
+    acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
+    fileScopes: JSON.parse(row.file_scopes_json) as string[],
+    attemptCount: row.attempt_count,
+    maxAttempts: row.max_attempts,
+    branch: row.branch,
+    worktreePath: row.worktree_path,
+    baseCommit: row.base_commit,
+    error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -522,14 +575,57 @@ export class Store {
     return run;
   }
 
-  startExecution(runId: string): Run {
+  /**
+   * Materializes the approved plan into durable task rows and moves the run
+   * into execution. The insert is idempotent so a stopped and resumed run
+   * does not duplicate tasks or forget per-task progress.
+   */
+  startExecution(runId: string, plan: Plan): Run {
     const timestamp = now();
-    this.db
-      .prepare(`UPDATE runs SET status = 'executing', updated_at = ? WHERE id = ?`)
-      .run(timestamp, runId);
+    const insertTask = this.db.prepare(
+      `INSERT INTO tasks (
+        id, run_id, plan_version, plan_task_id, title, description, role, status,
+        depends_on_json, requirement_ids_json, acceptance_criteria_json, file_scopes_json,
+        attempt_count, max_attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)
+      ON CONFLICT(run_id, plan_task_id) DO NOTHING`,
+    );
+    const updateRun = this.db.prepare(
+      `UPDATE runs SET status = 'executing', updated_at = ? WHERE id = ?`,
+    );
+
+    this.db.transaction(() => {
+      for (const task of plan.tasks) {
+        insertTask.run(
+          randomUUID(),
+          runId,
+          plan.version,
+          task.id,
+          task.title,
+          task.description,
+          task.role,
+          JSON.stringify(task.dependsOn),
+          JSON.stringify(task.requirementIds),
+          JSON.stringify(task.acceptanceCriteria),
+          JSON.stringify(task.fileScopes),
+          DEFAULT_TASK_MAX_ATTEMPTS,
+          timestamp,
+          timestamp,
+        );
+      }
+      updateRun.run(timestamp, runId);
+    })();
+
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after execution start');
     return run;
+  }
+
+  listRunTasks(runId: string): RunTask[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tasks WHERE run_id = ? ORDER BY rowid ASC')
+      .all(runId) as TaskRow[];
+    return rows.map(mapRunTask);
   }
 
   getRepoCredential(projectId: string, kind: RepoCredentialKind): RepoCredential | null {
