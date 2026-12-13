@@ -31,7 +31,7 @@ describe('ProjectForm', () => {
     expect(onCreate).not.toHaveBeenCalled();
   });
 
-  it('requires a credential reference for write access', async () => {
+  it('submits write access without a credential reference', async () => {
     const onCreate = vi.fn();
     const user = userEvent.setup();
     render(<ProjectForm onCreate={onCreate} />);
@@ -42,13 +42,16 @@ describe('ProjectForm', () => {
       'https://github.com/example/spec-lathe.git',
     );
     await user.type(screen.getByLabelText('PRD Markdown'), '# Requirements\n\nBuild a thing.');
-    await user.selectOptions(screen.getByLabelText('Repository access'), 'write');
+    await user.selectOptions(screen.getByLabelText(/Repository access/), 'write');
     await user.click(screen.getByRole('button', { name: 'Save project' }));
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'Write access requires a reference to a credential held in the VM.',
-    );
-    expect(onCreate).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          repoAccess: 'write',
+        }),
+      );
+    });
   });
 
   it('submits the project, repository, and PRD fields', async () => {

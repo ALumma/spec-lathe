@@ -8,11 +8,13 @@ import type {
   PlannerMessage,
   PlannerMessageRole,
   Project,
+  RepoCredential,
   Run,
   RunAgent,
   RunEvent,
   RunRepositorySnapshot,
 } from '../../shared/types';
+import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../../shared/repository';
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 
@@ -94,6 +96,18 @@ interface VmInstanceRow {
   last_started_at: string | null;
   last_stopped_at: string | null;
   error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RepoCredentialRow {
+  id: string;
+  project_id: string;
+  credential_kind: RepoCredentialKind;
+  access_level: RepoAccess;
+  vm_key_path: string | null;
+  public_key: string | null;
+  status: RepoCredentialStatus;
   created_at: string;
   updated_at: string;
 }
@@ -188,6 +202,20 @@ function mapVmInstance(row: VmInstanceRow): VmInstance {
     lastStartedAt: row.last_started_at,
     lastStoppedAt: row.last_stopped_at,
     error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRepoCredential(row: RepoCredentialRow): RepoCredential {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    kind: row.credential_kind,
+    accessLevel: row.access_level,
+    vmKeyPath: row.vm_key_path ?? '',
+    publicKey: row.public_key ?? '',
+    status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -444,6 +472,76 @@ export class Store {
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after execution start');
     return run;
+  }
+
+  getRepoCredential(projectId: string, kind: RepoCredentialKind): RepoCredential | null {
+    const row = this.db
+      .prepare('SELECT * FROM repo_credentials WHERE project_id = ? AND credential_kind = ?')
+      .get(projectId, kind) as RepoCredentialRow | undefined;
+    return row ? mapRepoCredential(row) : null;
+  }
+
+  getRepoCredentialById(id: string): RepoCredential | null {
+    const row = this.db.prepare('SELECT * FROM repo_credentials WHERE id = ?').get(id) as
+      RepoCredentialRow | undefined;
+    return row ? mapRepoCredential(row) : null;
+  }
+
+  upsertRepoCredential(input: {
+    projectId: string;
+    kind: RepoCredentialKind;
+    accessLevel: RepoAccess;
+    vmKeyPath: string;
+    publicKey: string;
+    status: RepoCredentialStatus;
+  }): RepoCredential {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO repo_credentials (
+          id, project_id, credential_kind, access_level, vm_key_path, public_key, status,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, credential_kind) DO UPDATE SET
+          access_level = excluded.access_level,
+          vm_key_path = excluded.vm_key_path,
+          public_key = excluded.public_key,
+          status = excluded.status,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        randomUUID(),
+        input.projectId,
+        input.kind,
+        input.accessLevel,
+        input.vmKeyPath,
+        input.publicKey,
+        input.status,
+        timestamp,
+        timestamp,
+      );
+
+    const credential = this.getRepoCredential(input.projectId, input.kind);
+    if (!credential) throw new Error('Repository credential upsert failed');
+    return credential;
+  }
+
+  updateRepoCredentialStatus(id: string, status: RepoCredentialStatus): RepoCredential {
+    this.db
+      .prepare('UPDATE repo_credentials SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, now(), id);
+    const credential = this.getRepoCredentialById(id);
+    if (!credential) throw new Error('Repository credential not found');
+    return credential;
+  }
+
+  setProjectCredentialRef(projectId: string, credentialRef: string | null): Project {
+    this.db
+      .prepare('UPDATE projects SET credential_ref = ?, updated_at = ? WHERE id = ?')
+      .run(credentialRef, now(), projectId);
+    const project = this.getProject(projectId);
+    if (!project) throw new Error('Project not found after credential update');
+    return project;
   }
 
   getVmInstance(provider: string, vmName: string): VmInstance | null {

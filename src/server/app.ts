@@ -10,9 +10,14 @@ import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
 import { registerApi } from './routes';
 import { PlannerService } from './services/planner-service';
+import { RepoCredentialService } from './services/repo-credential-service';
 import { RunService } from './services/run-service';
+import { NodeCommandRunner } from './vm/command-runner';
+import { SshVmCommandExecutor } from './vm/command-executor';
 import type { VmConfig } from './vm/config';
+import { VmError } from './vm/errors';
 import { createVmService, type VmService } from './vm/service';
+import { SshExecutor } from './vm/ssh';
 
 export interface BuildAppOptions {
   dbPath: string;
@@ -22,6 +27,7 @@ export interface BuildAppOptions {
   inferenceClient?: InferenceClient;
   vmConfig?: VmConfig | null;
   vmService?: VmService;
+  repoCredentialService?: RepoCredentialService;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
@@ -40,6 +46,25 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   const vmService =
     options.vmService ?? (options.vmConfig ? createVmService(options.vmConfig, store) : null);
+  const repoCredentialService =
+    options.repoCredentialService ??
+    (vmService && options.vmConfig
+      ? new RepoCredentialService({
+          store,
+          vm: new SshVmCommandExecutor(
+            vmService,
+            new SshExecutor(new NodeCommandRunner(), {
+              user: options.vmConfig.sshUser,
+              port: options.vmConfig.sshPort,
+              keyPath: options.vmConfig.sshKeyPath,
+              knownHostsPath: options.vmConfig.sshKnownHostsPath,
+              connectTimeoutSeconds: options.vmConfig.sshConnectTimeoutSeconds,
+              commandTimeoutMs: options.vmConfig.commandTimeoutMs,
+            }),
+          ),
+          workspaceRoot: options.vmConfig.workspaceRoot,
+        })
+      : null);
 
   if (vmService) {
     app.addHook('onReady', async () => {
@@ -60,6 +85,16 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {
       return reply.code(error.statusCode).send({
+        error: {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+        },
+      });
+    }
+
+    if (error instanceof VmError) {
+      return reply.code(503).send({
         error: {
           code: error.code,
           message: error.message,
@@ -91,9 +126,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     });
   });
 
-  await app.register(async (instance) => registerApi(instance, service, plannerService), {
-    prefix: '/api',
-  });
+  await app.register(
+    async (instance) => registerApi(instance, service, plannerService, repoCredentialService),
+    {
+      prefix: '/api',
+    },
+  );
 
   if (options.staticDir) {
     const staticDir = resolve(options.staticDir);

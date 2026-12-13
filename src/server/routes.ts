@@ -6,33 +6,18 @@ import {
   gitHubRemoteUrlSchema,
   repoAccessSchema,
 } from '../shared/repository';
-import { badRequest } from './errors';
+import { AppError, badRequest } from './errors';
 import type { PlannerService } from './services/planner-service';
+import type { RepoCredentialService } from './services/repo-credential-service';
 import type { RunService } from './services/run-service';
 
-const createProjectSchema = z
-  .object({
-    name: z.string().trim().min(1).max(160),
-    prdMarkdown: z.string().min(1).max(2_000_000),
-    repoUrl: gitHubRemoteUrlSchema,
-    baseBranch: gitBranchNameSchema.default(DEFAULT_BASE_BRANCH),
-    repoAccess: repoAccessSchema.default('read'),
-    credentialRef: z
-      .string()
-      .trim()
-      .max(500)
-      .optional()
-      .transform((value) => value || undefined),
-  })
-  .superRefine((value, context) => {
-    if (value.repoAccess === 'write' && !value.credentialRef) {
-      context.addIssue({
-        code: 'custom',
-        path: ['credentialRef'],
-        message: 'Write access requires a VM credential reference',
-      });
-    }
-  });
+const createProjectSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  prdMarkdown: z.string().min(1).max(2_000_000),
+  repoUrl: gitHubRemoteUrlSchema,
+  baseBranch: gitBranchNameSchema.default(DEFAULT_BASE_BRANCH),
+  repoAccess: repoAccessSchema.default('read'),
+});
 
 const createRunSchema = z.object({
   agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
@@ -69,10 +54,22 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   return parsed.data;
 }
 
+function requireRepoCredentials(credentials: RepoCredentialService | null): RepoCredentialService {
+  if (!credentials) {
+    throw new AppError(
+      503,
+      'VM_NOT_CONFIGURED',
+      'Tart VM access is not configured; repository credentials are unavailable',
+    );
+  }
+  return credentials;
+}
+
 export async function registerApi(
   app: FastifyInstance,
   service: RunService,
   planner: PlannerService,
+  credentials: RepoCredentialService | null,
 ): Promise<void> {
   app.get('/health', async () => ({
     status: 'ok' as const,
@@ -97,6 +94,18 @@ export async function registerApi(
   app.get('/projects/:id', async (request) => {
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     return service.getProjectDetail(id);
+  });
+
+  app.post('/projects/:id/repository/credential', async (request) => {
+    const { id } = parse(projectIdParamsSchema, request.params, 'project id');
+    const repoCredentials = requireRepoCredentials(credentials);
+    return { credential: await repoCredentials.generate(id) };
+  });
+
+  app.post('/projects/:id/repository/verify', async (request) => {
+    const { id } = parse(projectIdParamsSchema, request.params, 'project id');
+    const repoCredentials = requireRepoCredentials(credentials);
+    return repoCredentials.verify(id);
   });
 
   app.post('/projects/:id/runs', async (request, reply) => {

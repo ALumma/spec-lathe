@@ -5,6 +5,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../shared/plan';
 import { buildApp } from './app';
+import type { RepoCredentialService } from './services/repo-credential-service';
 import type { VmService } from './vm/service';
 
 function templateMarkdown(options: {
@@ -286,29 +287,84 @@ describe('control-plane API', () => {
     });
     expect(invalidBranch.statusCode).toBe(400);
 
-    const writeWithoutCredential = await app.inject({
+    const writeProject = await createProject('Write project', {
+      baseBranch: 'release/v1',
+      repoAccess: 'write',
+    });
+    expect(writeProject).toMatchObject({
+      baseBranch: 'release/v1',
+      repoAccess: 'write',
+      credentialRef: null,
+    });
+
+    const blockedRun = await app.inject({
       method: 'POST',
-      url: '/api/projects',
-      payload: {
-        name: 'Write without credential',
-        prdMarkdown: '# PRD',
-        repoUrl: 'https://github.com/example/spec-lathe.git',
-        repoAccess: 'write',
+      url: `/api/projects/${writeProject.id}/runs`,
+      payload: { agentCounts: { worker: 1, reviewer: 1 } },
+    });
+    expect(blockedRun.statusCode).toBe(422);
+    expect(blockedRun.json().error.code).toBe('REPOSITORY_CREDENTIAL_REQUIRED');
+  });
+
+  it('returns 503 for repository credentials when the VM is not configured', async () => {
+    const project = await createProject();
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${project.id}/repository/credential`,
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json().error.code).toBe('VM_NOT_CONFIGURED');
+  });
+
+  it('delegates repository credential operations to the configured service', async () => {
+    const projectId = '00000000-0000-4000-8000-000000000123';
+    const generate = vi.fn().mockResolvedValue({
+      id: 'credential-1',
+      projectId,
+      kind: 'ssh_deploy_key',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/key/id_ed25519',
+      publicKey: 'ssh-ed25519 AAAATest',
+      status: 'pending',
+      createdAt: '2026-12-12T00:00:00.000Z',
+      updatedAt: '2026-12-12T00:00:00.000Z',
+    });
+    const verify = vi.fn().mockResolvedValue({
+      credential: null,
+      verification: {
+        ok: true,
+        code: 'REPOSITORY_ACCESS_OK',
+        message: 'Repository access verified for branch main.',
+        branch: 'main',
+        remote: 'https://github.com/example/spec-lathe.git',
       },
     });
-    expect(writeWithoutCredential.statusCode).toBe(400);
-    expect(writeWithoutCredential.json().error.code).toBe('INVALID_REQUEST');
+    const credentialApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      repoCredentialService: { generate, verify } as unknown as RepoCredentialService,
+    });
+    await credentialApp.ready();
 
-    const project = await createProject('Write project', {
-      baseBranch: 'release/v1',
-      repoAccess: 'write',
-      credentialRef: 'vm:spec-lathe/deploy-key',
+    const generated = await credentialApp.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/repository/credential`,
     });
-    expect(project).toMatchObject({
-      baseBranch: 'release/v1',
-      repoAccess: 'write',
-      credentialRef: 'vm:spec-lathe/deploy-key',
+    expect(generated.statusCode).toBe(200);
+    expect(generated.json().credential.publicKey).toBe('ssh-ed25519 AAAATest');
+    expect(generate).toHaveBeenCalledWith(projectId);
+
+    const verified = await credentialApp.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/repository/verify`,
     });
+    expect(verified.statusCode).toBe(200);
+    expect(verified.json().verification.ok).toBe(true);
+    expect(verify).toHaveBeenCalledWith(projectId);
+
+    await credentialApp.close();
   });
 
   it('allows only one active run across projects', async () => {

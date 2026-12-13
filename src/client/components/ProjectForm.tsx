@@ -17,7 +17,6 @@ export function ProjectForm({ onCreate, busy = false }: ProjectFormProps) {
   const [repoUrl, setRepoUrl] = useState('');
   const [baseBranch, setBaseBranch] = useState(DEFAULT_BASE_BRANCH);
   const [repoAccess, setRepoAccess] = useState<RepoAccess>('read');
-  const [credentialRef, setCredentialRef] = useState('');
   const [prdMarkdown, setPrdMarkdown] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [readingFile, setReadingFile] = useState(false);
@@ -66,12 +65,6 @@ export function ProjectForm({ onCreate, busy = false }: ProjectFormProps) {
       return;
     }
 
-    const trimmedCredentialRef = credentialRef.trim();
-    if (repoAccess === 'write' && !trimmedCredentialRef) {
-      setFormError('Write access requires a reference to a credential held in the VM.');
-      return;
-    }
-
     setFormError(null);
     await onCreate({
       name: name.trim(),
@@ -79,7 +72,6 @@ export function ProjectForm({ onCreate, busy = false }: ProjectFormProps) {
       repoUrl: trimmedRepoUrl,
       baseBranch: trimmedBranch,
       repoAccess,
-      ...(trimmedCredentialRef ? { credentialRef: trimmedCredentialRef } : {}),
     });
   };
 
@@ -140,20 +132,8 @@ export function ProjectForm({ onCreate, busy = false }: ProjectFormProps) {
           <option value="read">Read-only</option>
           <option value="write">Read-write</option>
         </select>
-      </label>
-
-      <label className="field">
-        <span className="field__label">Credential reference</span>
-        <input
-          name="credentialRef"
-          value={credentialRef}
-          onChange={(event) => setCredentialRef(event.target.value)}
-          placeholder="vm:spec-lathe/project-deploy-key"
-          autoComplete="off"
-          spellCheck={false}
-        />
         <span className="field__hint">
-          Reference only, never a private key or token. Required for read-write access.
+          Read-write requires a verified deploy key before a run can be created.
         </span>
       </label>
 
