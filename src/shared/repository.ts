@@ -3,6 +3,12 @@ import { z } from 'zod';
 export const REPO_ACCESS_LEVELS = ['read', 'write'] as const;
 export type RepoAccess = (typeof REPO_ACCESS_LEVELS)[number];
 
+export const REPO_CREDENTIAL_KINDS = ['ssh_deploy_key'] as const;
+export type RepoCredentialKind = (typeof REPO_CREDENTIAL_KINDS)[number];
+
+export const REPO_CREDENTIAL_STATUSES = ['pending', 'verified', 'error', 'revoked'] as const;
+export type RepoCredentialStatus = (typeof REPO_CREDENTIAL_STATUSES)[number];
+
 export const repoAccessSchema = z.enum(REPO_ACCESS_LEVELS);
 export const DEFAULT_BASE_BRANCH = 'main';
 
@@ -34,6 +40,19 @@ export function isAllowedGitHubRemoteUrl(value: string): boolean {
   const match =
     HTTPS_PATTERN.exec(remote) ?? SSH_URL_PATTERN.exec(remote) ?? SCP_PATTERN.exec(remote);
   return match ? isGitHubPath(match[1]!, match[2]!) : false;
+}
+
+/**
+ * Converts a validated GitHub HTTPS remote to the equivalent SSH remote so a
+ * deploy key can be used. Already-SSH remotes are returned unchanged.
+ */
+export function toGitHubSshUrl(value: string): string | null {
+  const remote = value.trim();
+  if (!isAllowedGitHubRemoteUrl(remote)) return null;
+
+  const https = HTTPS_PATTERN.exec(remote);
+  if (https) return `git@github.com:${https[1]}/${https[2]}.git`;
+  return remote;
 }
 
 /**

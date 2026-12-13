@@ -1,6 +1,6 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { Plan } from './plan';
-import type { RepoAccess } from './repository';
+import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
 
 export interface Project {
   id: string;
@@ -13,6 +13,28 @@ export interface Project {
   credentialRef: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RepoCredential {
+  id: string;
+  projectId: string;
+  kind: RepoCredentialKind;
+  accessLevel: RepoAccess;
+  vmKeyPath: string;
+  publicKey: string;
+  status: RepoCredentialStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RepositoryAccessVerification {
+  ok: boolean;
+  code: string;
+  message: string;
+  branch: string;
+  remote: string;
+  stdout?: string;
+  stderr?: string;
 }
 
 export interface RunRepositorySnapshot {
@@ -93,6 +115,7 @@ export interface RunEvent {
 export interface ProjectDetail {
   project: Project;
   runs: Run[];
+  credential: RepoCredential | null;
 }
 
 export interface CreateProjectInput {
@@ -101,7 +124,6 @@ export interface CreateProjectInput {
   repoUrl: string;
   baseBranch?: string;
   repoAccess?: RepoAccess;
-  credentialRef?: string;
 }
 
 export interface CreateRunInput {

@@ -70,6 +70,17 @@ describe('VM configuration', () => {
     });
   });
 
+  it('expands a guest home path using the configured SSH user', () => {
+    const config = loadVmConfig({
+      SPEC_LATHE_TART_VM_NAME: 'spec-lathe-base',
+      SPEC_LATHE_VM_SSH_USER: 'builder',
+      SPEC_LATHE_VM_SSH_KEY_PATH: '/keys/spec-lathe',
+      SPEC_LATHE_VM_WORKSPACE_ROOT: '~/work',
+    });
+
+    expect(config?.workspaceRoot).toBe('/Users/builder/work');
+  });
+
   it('requires an SSH key when a VM name is set', () => {
     expect(() => loadVmConfig({ SPEC_LATHE_TART_VM_NAME: 'spec-lathe-base' })).toThrow(
       'SPEC_LATHE_VM_SSH_KEY_PATH is required',

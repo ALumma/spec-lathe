@@ -37,6 +37,13 @@ function expandHome(value: string): string {
   return value;
 }
 
+function expandGuestHome(value: string, sshUser: string): string {
+  const guestHome = `/Users/${sshUser}`;
+  if (value === '~') return guestHome;
+  if (value.startsWith('~/')) return `${guestHome}/${value.slice(2)}`;
+  return value;
+}
+
 function positiveInteger(value: string | undefined, fallback: number, name: string): number {
   if (value === undefined || value.trim() === '') return fallback;
   const parsed = Number(value);
@@ -83,8 +90,10 @@ export function loadVmConfig(env: NodeJS.ProcessEnv = process.env): VmConfig | n
     sshKeyPath: expandHome(sshKeyPath),
     sshPort: positiveInteger(env.SPEC_LATHE_VM_SSH_PORT, 22, 'SPEC_LATHE_VM_SSH_PORT'),
     sshKnownHostsPath: knownHostsPath ? expandHome(knownHostsPath) : null,
-    workspaceRoot:
-      optionalValue(env.SPEC_LATHE_VM_WORKSPACE_ROOT) ?? `/Users/${sshUser}/spec-lathe`,
+    workspaceRoot: expandGuestHome(
+      optionalValue(env.SPEC_LATHE_VM_WORKSPACE_ROOT) ?? '~/spec-lathe',
+      sshUser,
+    ),
     ipWaitSeconds: positiveInteger(
       env.SPEC_LATHE_VM_IP_WAIT_SECONDS,
       DEFAULT_VM_IP_WAIT_SECONDS,

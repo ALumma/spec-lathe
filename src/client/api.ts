@@ -7,6 +7,8 @@ import type {
   HealthResponse,
   Project,
   ProjectDetail,
+  RepoCredential,
+  RepositoryAccessVerification,
   Run,
   RunAgent,
   RunDetail,
@@ -77,6 +79,16 @@ export const api = {
 
   getProject(projectId: string): Promise<ProjectDetail> {
     return request(`/projects/${projectId}`);
+  },
+
+  generateRepoCredential(projectId: string): Promise<{ credential: RepoCredential }> {
+    return request(`/projects/${projectId}/repository/credential`, { method: 'POST' });
+  },
+
+  verifyRepoAccess(
+    projectId: string,
+  ): Promise<{ credential: RepoCredential | null; verification: RepositoryAccessVerification }> {
+    return request(`/projects/${projectId}/repository/verify`, { method: 'POST' });
   },
 
   createRun(projectId: string, input: CreateRunInput): Promise<{ run: Run; roster: RunAgent[] }> {

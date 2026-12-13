@@ -60,7 +60,7 @@ export class RunService {
       repoUrl: input.repoUrl.trim(),
       baseBranch: input.baseBranch?.trim() || DEFAULT_BASE_BRANCH,
       repoAccess: input.repoAccess ?? 'read',
-      credentialRef: input.credentialRef?.trim() || null,
+      credentialRef: null,
     });
   }
 
@@ -74,6 +74,7 @@ export class RunService {
     return {
       project,
       runs: this.store.listRunsForProject(projectId),
+      credential: this.store.getRepoCredential(projectId, 'ssh_deploy_key'),
     };
   }
 
@@ -88,6 +89,17 @@ export class RunService {
         'PROJECT_REPOSITORY_MISSING',
         `Project ${projectId} has no repository configured`,
       );
+    }
+    if (project.repoAccess === 'write' || project.credentialRef) {
+      const credential = project.credentialRef
+        ? this.store.getRepoCredentialById(project.credentialRef)
+        : null;
+      if (!credential || credential.status !== 'verified') {
+        throw unprocessable(
+          'REPOSITORY_CREDENTIAL_REQUIRED',
+          `Project ${projectId} needs a verified repository deploy key before a run can be created`,
+        );
+      }
     }
 
     const templates = await loadAgentTemplates(this.agentsDir);

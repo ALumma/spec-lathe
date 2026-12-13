@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, and the Tart VM lifecycle adapter**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, repository cloning and credentials, and Git integration are not wired yet. Tart lifecycle code is present but live verification happens on the Mac Studio execution host.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, and repository credential verification**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime, target repository cloning and workspace provisioning, and Git integration are not wired yet. The Tart lifecycle and SSH path have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -46,15 +46,21 @@ Implemented:
   - a non-interactive SSH command executor
   - `vm_instances` persistence and startup reconciliation
   - a `vm:smoke` CLI for the Mac Studio execution host
-- React UI for project intake, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
+- Repository credential flow:
+  - SSH deploy keys generated inside the VM
+  - only credential metadata and public keys stored in SQLite
+  - HTTPS remotes converted to SSH remotes for deploy-key access
+  - `git ls-remote --exit-code --heads` verification of repository access and the base branch
+  - persisted credential status and a write-access gate before run creation
+- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
 - Agent process execution and tool loops
-- Live Tart/SSH verification on the Mac Studio execution host
-- GitHub repository cloning, access verification, and repository credential provisioning
+- Target repository cloning and run-workspace provisioning
+- Write-permission verification beyond `git ls-remote` read access
 - Planner repository inspection
 - Task materialization, worktrees, and branch management
 - Policy-gated push and merge integration
@@ -262,7 +268,7 @@ The planner chat produces this artifact through the **Draft plan** action. A JSO
 
 ## Target repository and VM model
 
-Execution will target an existing GitHub repository rather than a host-local path. Repository metadata and the per-run snapshot are implemented; cloning, credential provisioning, and access verification are still planned.
+Execution will target an existing GitHub repository rather than a host-local path. Repository metadata, the per-run snapshot, deploy-key provisioning, and `git ls-remote` access verification are implemented. Cloning and workspace provisioning are still planned.
 
 - `repoUrl` — GitHub remote URL
 - `baseBranch` — branch to start from, default `main`
@@ -273,7 +279,15 @@ The working clone, run workspace, branches, and worktrees will live inside a loc
 
 Spec Lathe will programmatically start and stop the Tart VM, wait for SSH health before provisioning, and reconcile VM state on server restart. The VM is preserved across stops; Spec Lathe will not delete the VM or workspaces automatically.
 
-Private repositories and all write access will require a repository credential stored in the VM. The initial credential model is one SSH deploy key per project, generated in the VM, with read-only or write access granted by the user on GitHub. Deploy keys do not support GitHub pull-request automation; a fine-grained token or GitHub App can replace them later.
+Private repositories and all write access require a repository credential stored in the VM. The initial credential model is one SSH deploy key per project, generated in the VM, with read-only or write access granted by the user on GitHub. Spec Lathe stores only the credential metadata and public key; the private key stays in the guest.
+
+The credential flow is:
+
+1. Generate the deploy key from the project’s **Repository access** panel.
+2. Add the displayed public key to GitHub under **Settings → Deploy keys**. Enable write access only when the project has read-write access.
+3. Click **Verify access**. Spec Lathe runs `git ls-remote --exit-code --heads` inside the VM and records the credential status.
+
+HTTPS GitHub remotes are converted to the equivalent SSH remote for deploy-key verification. Write-access runs require a verified credential before a run can be created. `git ls-remote` proves repository and branch access; write capability itself is enforced at the first push. Deploy keys do not support GitHub pull-request automation; a fine-grained token or GitHub App can replace them later.
 
 The plan artifact will record an integration policy derived from the PRD:
 
@@ -304,7 +318,7 @@ src/shared/             Plan schemas, statuses, repository validation, shared AP
 src/server/domain/      Plan validation, templates, roster, scheduler
 src/server/inference/   TensorFold adapter, config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
-src/server/services/    Run lifecycle, approval, and planner services
+src/server/services/    Run lifecycle, approval, planner, and repository credential services
 src/server/vm/          Tart lifecycle, command runner, SSH executor, and smoke CLI
 src/server/routes.ts    Fastify API
 src/client/             React operator UI

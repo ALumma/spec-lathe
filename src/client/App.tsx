@@ -6,11 +6,13 @@ import type {
   CreateProjectInput,
   Project,
   ProjectDetail,
+  RepositoryAccessVerification,
   Run,
   RunDetail,
 } from '../shared/types';
 import { api, ApiRequestError } from './api';
 import { ProjectForm } from './components/ProjectForm';
+import { RepositoryCredentialPanel } from './components/RepositoryCredentialPanel';
 import { RosterBuilder } from './components/RosterBuilder';
 import { RunWorkspace } from './components/RunWorkspace';
 
@@ -53,6 +55,9 @@ export default function App() {
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [repoVerification, setRepoVerification] = useState<RepositoryAccessVerification | null>(
+    null,
+  );
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,6 +106,7 @@ export default function App() {
     setProjectDetail(null);
     setRunDetail(null);
     setSelectedAgentId(null);
+    setRepoVerification(null);
 
     const loadProject = async () => {
       try {
@@ -129,6 +135,10 @@ export default function App() {
 
   const selectedProject =
     projectDetail?.project ?? projects.find((p) => p.id === selectedProjectId);
+
+  const credentialReady = projectDetail?.credential
+    ? projectDetail.credential.status === 'verified'
+    : selectedProject?.repoAccess !== 'write';
 
   const totalAgents = useMemo(
     () => 1 + Object.values(counts).reduce((sum, count) => sum + count, 0),
@@ -168,6 +178,50 @@ export default function App() {
       setProjects((current) => [project, ...current]);
       setSelectedProjectId(project.id);
       setNotice('Project saved. Configure the roster, then create a run.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleGenerateRepoCredential = async () => {
+    if (!selectedProjectId) return;
+    setBusy('credential');
+    setError(null);
+    setNotice(null);
+    try {
+      const { credential } = await api.generateRepoCredential(selectedProjectId);
+      setProjectDetail((current) =>
+        current
+          ? {
+              ...current,
+              project: { ...current.project, credentialRef: credential.id },
+              credential,
+            }
+          : current,
+      );
+      setRepoVerification(null);
+      setNotice('Deploy key generated. Add the public key to GitHub, then verify access.');
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleVerifyRepoAccess = async () => {
+    if (!selectedProjectId) return;
+    setBusy('verify-repo');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.verifyRepoAccess(selectedProjectId);
+      setProjectDetail((current) =>
+        current ? { ...current, credential: result.credential } : current,
+      );
+      setRepoVerification(result.verification);
+      setNotice(result.verification.message);
     } catch (caught) {
       setError(formatError(caught));
     } finally {
@@ -414,6 +468,17 @@ export default function App() {
                 </details>
               </section>
 
+              {projectDetail ? (
+                <RepositoryCredentialPanel
+                  project={selectedProject}
+                  credential={projectDetail.credential}
+                  verification={repoVerification}
+                  busy={busy}
+                  onGenerate={() => void handleGenerateRepoCredential()}
+                  onVerify={() => void handleVerifyRepoAccess()}
+                />
+              ) : null}
+
               {runDetail ? (
                 <RunWorkspace
                   detail={runDetail}
@@ -453,12 +518,20 @@ export default function App() {
                     <p className="muted">
                       Creating a run freezes this roster and the effective template versions.
                       Configuration changes during execution require stopping the run.
+                      {!credentialReady
+                        ? ' Generate and verify a deploy key before creating this run.'
+                        : ''}
                     </p>
                     <button
                       className="button button--primary"
                       type="button"
                       onClick={() => void handleCreateRun()}
-                      disabled={busy !== null || totalAgents > 8 || templates.length === 0}
+                      disabled={
+                        busy !== null ||
+                        totalAgents > 8 ||
+                        templates.length === 0 ||
+                        !credentialReady
+                      }
                     >
                       {busy === 'run' ? 'Creating…' : 'Create run'}
                     </button>

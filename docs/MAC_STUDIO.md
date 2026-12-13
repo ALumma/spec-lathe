@@ -67,6 +67,14 @@ ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
 
 The first `ssh` command prompts for the guest password. After that the key should work without a password.
 
+Verify the guest has the tools needed for deploy-key generation and repository access:
+
+```bash
+ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'command -v git ssh-keygen && git --version'
+```
+
+If `git` is missing, install the Xcode Command Line Tools in the guest or install Git with Homebrew.
+
 Stop the VM when guest setup is done:
 
 ```bash
@@ -122,7 +130,25 @@ npm run vm:smoke -- --cycle
 
 The cycle starts the VM headlessly, waits for `tart ip`, waits for SSH health, records the running state, stops the VM, and records the stopped state.
 
-## 6. Run the server
+## 6. Verify repository credentials
+
+Start the server and create a project with the target repository URL. In the project’s **Repository access** panel:
+
+1. Click **Generate deploy key**.
+2. Copy the displayed public key into the GitHub repository under **Settings → Deploy keys**. Enable “Allow write access” only for read-write projects.
+3. Click **Verify access**.
+
+Spec Lathe stores the key at:
+
+```text
+<SPEC_LATHE_VM_WORKSPACE_ROOT>/.spec-lathe/credentials/<project-id>/id_ed25519
+```
+
+Only the public key and metadata are stored in SQLite. The verification runs `git ls-remote --exit-code --heads` inside the guest. A read-write project cannot create a run until its credential is verified.
+
+For a public read-only repository, you can verify without generating a key.
+
+## 7. Run the server
 
 ```bash
 npm start
@@ -141,4 +167,7 @@ ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
 - `VM_LIST_INVALID` means Tart returned unexpected JSON. Check `tart list --source local --format json`.
 - `VM_IP_UNAVAILABLE` means the guest never received an address. Check that the VM is running and the network is healthy.
 - `VM_UNHEALTHY` means SSH or the configured health command failed. Test the SSH command manually first.
+- `REPOSITORY_ACCESS_DENIED` means the deploy key is not installed on the GitHub repository, or write access was not enabled when it was added.
+- `REPOSITORY_BRANCH_NOT_FOUND` means the remote is reachable but the configured base branch does not exist.
+- `REPOSITORY_KEY_GENERATION_FAILED` usually means `ssh-keygen` or the workspace path is unavailable in the guest.
 - The VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset.
