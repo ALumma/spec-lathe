@@ -52,6 +52,8 @@ Implemented:
   - HTTPS remotes converted to SSH remotes for deploy-key access
   - `git ls-remote --exit-code --heads` verification of repository access and the base branch
   - persisted credential status and a write-access gate before run creation
+  - repository URL, base branch, and access level editable after project creation
+  - changed repository settings invalidate prior credential verification
 - React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
@@ -287,7 +289,9 @@ The credential flow is:
 2. Add the displayed public key to GitHub under **Settings → Deploy keys**. Enable write access only when the project has read-write access.
 3. Click **Verify access**. Spec Lathe runs `git ls-remote --exit-code --heads` inside the VM and records the credential status.
 
-HTTPS GitHub remotes are converted to the equivalent SSH remote for deploy-key verification. Write-access runs require a verified credential before a run can be created. `git ls-remote` proves repository and branch access; write capability itself is enforced at the first push. Deploy keys do not support GitHub pull-request automation; a fine-grained token or GitHub App can replace them later.
+HTTPS GitHub remotes are converted to the equivalent SSH remote for deploy-key verification. Write-access runs require a verified credential before a run can be created. The repository URL, base branch, and access level can be edited after project creation; changing any of them marks an existing credential as pending and requires re-verification. Editing is blocked while a run is active.
+
+`git ls-remote` proves repository and branch access; write capability itself is enforced at the first push. Deploy keys do not support GitHub pull-request automation; a fine-grained token or GitHub App can replace them later.
 
 The plan artifact will record an integration policy derived from the PRD:
 

@@ -436,6 +436,13 @@ input[type='number'] {
   margin-bottom: 1rem;
 }
 
+.credential-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
 .credential-meta {
   margin: 0.8rem 0 1rem;
 }

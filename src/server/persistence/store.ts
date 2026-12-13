@@ -260,6 +260,34 @@ export class Store {
     return project;
   }
 
+  updateProjectRepository(
+    projectId: string,
+    input: {
+      repoUrl?: string | null;
+      baseBranch?: string;
+      repoAccess?: RepoAccess;
+    },
+  ): Project {
+    const current = this.getProject(projectId);
+    if (!current) throw new Error('Project not found for repository update');
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET repo_url = ?, base_branch = ?, repo_access = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        input.repoUrl === undefined ? current.repoUrl : input.repoUrl,
+        input.baseBranch ?? current.baseBranch,
+        input.repoAccess ?? current.repoAccess,
+        now(),
+        projectId,
+      );
+    const project = this.getProject(projectId);
+    if (!project) throw new Error('Project not found after repository update');
+    return project;
+  }
+
   getProject(id: string): Project | null {
     const row = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as
       ProjectRow | undefined;

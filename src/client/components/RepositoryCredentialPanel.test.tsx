@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { Project, RepoCredential } from '../../shared/types';
@@ -40,6 +40,7 @@ describe('RepositoryCredentialPanel', () => {
         verification={null}
         onGenerate={onGenerate}
         onVerify={vi.fn()}
+        onUpdateRepository={vi.fn().mockResolvedValue(true)}
       />,
     );
 
@@ -58,6 +59,7 @@ describe('RepositoryCredentialPanel', () => {
         verification={null}
         onGenerate={vi.fn()}
         onVerify={onVerify}
+        onUpdateRepository={vi.fn().mockResolvedValue(true)}
       />,
     );
 
@@ -75,6 +77,7 @@ describe('RepositoryCredentialPanel', () => {
         verification={null}
         onGenerate={vi.fn()}
         onVerify={onVerify}
+        onUpdateRepository={vi.fn().mockResolvedValue(true)}
       />,
     );
 
@@ -82,6 +85,38 @@ describe('RepositoryCredentialPanel', () => {
     expect(screen.getByText(/Allow write access/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Verify access' }));
     expect(onVerify).toHaveBeenCalledOnce();
+  });
+
+  it('edits repository settings', async () => {
+    const onUpdateRepository = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(
+      <RepositoryCredentialPanel
+        project={project}
+        credential={credential}
+        verification={null}
+        onGenerate={vi.fn()}
+        onVerify={vi.fn()}
+        onUpdateRepository={onUpdateRepository}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Edit repository' }));
+    await user.clear(screen.getByLabelText(/Repository URL/));
+    await user.type(
+      screen.getByLabelText(/Repository URL/),
+      'https://github.com/example/other-repo.git',
+    );
+    await user.selectOptions(screen.getByRole('combobox', { name: /Repository access/ }), 'read');
+    await user.click(screen.getByRole('button', { name: 'Save repository settings' }));
+
+    await waitFor(() => {
+      expect(onUpdateRepository).toHaveBeenCalledWith({
+        repoUrl: 'https://github.com/example/other-repo.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+    });
   });
 
   it('shows verification errors', () => {
@@ -98,6 +133,7 @@ describe('RepositoryCredentialPanel', () => {
         }}
         onGenerate={vi.fn()}
         onVerify={vi.fn()}
+        onUpdateRepository={vi.fn().mockResolvedValue(true)}
       />,
     );
 

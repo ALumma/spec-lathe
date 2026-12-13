@@ -99,6 +99,72 @@ describe('RunService repository credential gate', () => {
     });
   });
 
+  it('updates repository settings and invalidates an existing credential', async () => {
+    const project = createWriteProject();
+    const credential = store.upsertRepoCredential({
+      projectId: project.id,
+      kind: 'ssh_deploy_key',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/project/id_ed25519',
+      publicKey: 'ssh-ed25519 AAAATest',
+      status: 'verified',
+    });
+    store.setProjectCredentialRef(project.id, credential.id);
+
+    const result = service.updateRepository(project.id, {
+      repoUrl: 'https://github.com/example/other-repo.git',
+      baseBranch: 'release/v1',
+      repoAccess: 'read',
+    });
+
+    expect(result.project).toMatchObject({
+      repoUrl: 'https://github.com/example/other-repo.git',
+      baseBranch: 'release/v1',
+      repoAccess: 'read',
+    });
+    expect(result.credential?.status).toBe('pending');
+  });
+
+  it('does not invalidate a credential when repository settings are unchanged', async () => {
+    const project = createWriteProject();
+    const credential = store.upsertRepoCredential({
+      projectId: project.id,
+      kind: 'ssh_deploy_key',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/project/id_ed25519',
+      publicKey: 'ssh-ed25519 AAAATest',
+      status: 'verified',
+    });
+    store.setProjectCredentialRef(project.id, credential.id);
+
+    const result = service.updateRepository(project.id, {
+      repoUrl: project.repoUrl ?? undefined,
+      baseBranch: project.baseBranch,
+      repoAccess: project.repoAccess,
+    });
+
+    expect(result.credential?.status).toBe('verified');
+  });
+
+  it('blocks repository edits while a run is active', async () => {
+    const project = service.createProject({
+      name: 'Read project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+    service.startRun(created.run.id);
+
+    try {
+      service.updateRepository(project.id, { baseBranch: 'release/v1' });
+      expect.fail('Expected repository update to be rejected');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'PROJECT_RUN_ACTIVE' });
+    }
+  });
+
   it('snapshots a verified write credential into the run', async () => {
     const project = createWriteProject();
     const credential = store.upsertRepoCredential({

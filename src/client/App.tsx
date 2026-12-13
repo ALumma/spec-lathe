@@ -9,6 +9,7 @@ import type {
   RepositoryAccessVerification,
   Run,
   RunDetail,
+  UpdateProjectRepositoryInput,
 } from '../shared/types';
 import { api, ApiRequestError } from './api';
 import { ProjectForm } from './components/ProjectForm';
@@ -205,6 +206,27 @@ export default function App() {
       setNotice('Deploy key generated. Add the public key to GitHub, then verify access.');
     } catch (caught) {
       setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleUpdateRepository = async (input: UpdateProjectRepositoryInput): Promise<boolean> => {
+    if (!selectedProjectId) return false;
+    setBusy('repository-settings');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.updateProjectRepository(selectedProjectId, input);
+      setProjectDetail((current) =>
+        current ? { ...current, project: result.project, credential: result.credential } : current,
+      );
+      setRepoVerification(null);
+      setNotice('Repository settings updated. Re-verify the deploy key if credentials changed.');
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
     } finally {
       setBusy(null);
     }
@@ -476,6 +498,7 @@ export default function App() {
                   busy={busy}
                   onGenerate={() => void handleGenerateRepoCredential()}
                   onVerify={() => void handleVerifyRepoAccess()}
+                  onUpdateRepository={handleUpdateRepository}
                 />
               ) : null}
 
