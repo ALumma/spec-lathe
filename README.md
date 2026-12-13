@@ -226,7 +226,7 @@ The E2E suite starts two local servers:
 
 The suite runs serially so projects and active-run state do not interfere. It covers project intake validation, repository access editing, the write-access credential gate, read-only verification errors without a VM, manual plan import, approval, stop, planner chat, plan drafting, and approval.
 
-GitHub Actions runs typecheck, unit/component tests, the production build, Playwright E2E, and the formatting check. Live Tart/VM verification stays on the Mac Studio and is not part of CI.
+Tests are run locally. Live Tart/VM verification and browser E2E stay separate: E2E uses the fake inference server and in-memory database, while VM checks run on the Mac Studio.
 
 Current coverage is focused on:
 
