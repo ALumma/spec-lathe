@@ -479,7 +479,7 @@ In place:
 - Vitest server tests through `app.inject()` with in-memory SQLite and fake inference clients
 - Vitest component tests with Testing Library and jsdom
 - Playwright browser E2E tests with a built UI, fake TensorFold server, and in-memory database
-- GitHub Actions running typecheck, unit/component tests, build, E2E, and formatting
+- `npm run test:all` runs typecheck, unit/component tests, build, E2E, and formatting locally
 
 Add:
 
