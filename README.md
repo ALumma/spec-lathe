@@ -20,6 +20,14 @@ Implemented:
   - one row per approved plan task with dependencies, requirement links, acceptance criteria, and file scopes
   - plan-version guard and idempotent inserts across stop/resume
   - tasks exposed in the run detail API and reconstructed after a server restart
+- Worktree and branch manager:
+  - one run integration branch and worktree from the workspace base commit
+  - one isolated branch and worktree per task, based on the integration head at creation (not rebased on reuse)
+  - branch/path/base-commit persisted in `run_worktrees` and stamped onto tasks
+  - idempotent reuse of ready worktrees, including adoption after an interrupted create
+  - ready worktrees are never downgraded by a late or concurrent failure
+  - preserved failures for inspection
+  - no force-push, rebase, reset-hard, or branch-deletion operations
 - Project repository metadata:
   - `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef`
   - GitHub HTTPS/SSH remote and branch validation
@@ -78,8 +86,8 @@ Not implemented yet:
 - Agent process execution and tool loops
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
-- Worktree and branch management for materialized tasks
-- Workspace cleanup and retention policy
+- Wiring worktree creation into execution dispatch and orchestration
+- Workspace and worktree cleanup and retention policy
 - Policy-gated push and merge integration
 - Wiring the scheduler to real agents
 - UI editing of agent templates

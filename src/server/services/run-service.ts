@@ -194,6 +194,7 @@ export class RunService {
       plan: this.store.getPlan(runId),
       workspace: this.store.getRunWorkspace(runId),
       tasks: this.store.listRunTasks(runId),
+      worktrees: this.store.listRunWorktrees(runId),
       messages: this.store.listPlannerMessages(runId),
       events: this.store.listEvents(runId),
     };

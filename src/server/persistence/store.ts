@@ -14,6 +14,8 @@ import type {
   RunEvent,
   RunRepositorySnapshot,
   RunTask,
+  RunWorktree,
+  RunWorktreeStatus,
   RunWorkspace,
   RunWorkspaceCloneStatus,
 } from '../../shared/types';
@@ -124,6 +126,19 @@ interface RunWorkspaceRow {
   base_commit: string | null;
   vm_workspace_path: string;
   clone_status: RunWorkspaceCloneStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RunWorktreeRow {
+  id: string;
+  run_id: string;
+  run_workspace_id: string;
+  task_id: string | null;
+  branch: string;
+  path: string;
+  base_commit: string | null;
+  status: RunWorktreeStatus;
   created_at: string;
   updated_at: string;
 }
@@ -299,6 +314,21 @@ function mapRunTask(row: TaskRow): RunTask {
     worktreePath: row.worktree_path,
     baseCommit: row.base_commit,
     error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRunWorktree(row: RunWorktreeRow): RunWorktree {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    runWorkspaceId: row.run_workspace_id,
+    taskId: row.task_id,
+    branch: row.branch,
+    path: row.path,
+    baseCommit: row.base_commit,
+    status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -626,6 +656,101 @@ export class Store {
       .prepare('SELECT * FROM tasks WHERE run_id = ? ORDER BY rowid ASC')
       .all(runId) as TaskRow[];
     return rows.map(mapRunTask);
+  }
+
+  getTask(id: string): RunTask | null {
+    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
+    return row ? mapRunTask(row) : null;
+  }
+
+  listRunWorktrees(runId: string): RunWorktree[] {
+    const rows = this.db
+      .prepare('SELECT * FROM run_worktrees WHERE run_id = ? ORDER BY rowid ASC')
+      .all(runId) as RunWorktreeRow[];
+    return rows.map(mapRunWorktree);
+  }
+
+  getRunWorktree(runId: string, branch: string): RunWorktree | null {
+    const row = this.db
+      .prepare('SELECT * FROM run_worktrees WHERE run_id = ? AND branch = ?')
+      .get(runId, branch) as RunWorktreeRow | undefined;
+    return row ? mapRunWorktree(row) : null;
+  }
+
+  /**
+   * Records a run or task worktree. A ready task worktree also stamps its
+   * branch, path, and base commit onto the task in the same transaction.
+   */
+  upsertRunWorktree(input: {
+    runId: string;
+    runWorkspaceId: string;
+    taskId: string | null;
+    branch: string;
+    path: string;
+    baseCommit: string | null;
+    status: RunWorktreeStatus;
+  }): RunWorktree {
+    const timestamp = now();
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO run_worktrees (
+            id, run_id, run_workspace_id, task_id, branch, path, base_commit, status,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(run_id, branch) DO UPDATE SET
+            run_workspace_id = excluded.run_workspace_id,
+            task_id = excluded.task_id,
+            path = excluded.path,
+            base_commit = excluded.base_commit,
+            status = excluded.status,
+            updated_at = excluded.updated_at
+          WHERE run_worktrees.status <> 'ready' OR excluded.status = 'ready'`,
+        )
+        .run(
+          randomUUID(),
+          input.runId,
+          input.runWorkspaceId,
+          input.taskId,
+          input.branch,
+          input.path,
+          input.baseCommit,
+          input.status,
+          timestamp,
+          timestamp,
+        );
+
+      if (input.taskId && input.status === 'ready') {
+        const result = this.db
+          .prepare(
+            `UPDATE tasks
+             SET branch = ?, worktree_path = ?, base_commit = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(input.branch, input.path, input.baseCommit, timestamp, input.taskId);
+        if (result.changes === 0) {
+          throw new Error(`Task not found while recording worktree: ${input.taskId}`);
+        }
+      }
+    })();
+
+    const worktree = this.getRunWorktree(input.runId, input.branch);
+    if (!worktree) throw new Error('Run worktree upsert failed');
+    return worktree;
+  }
+
+  /**
+   * Explicitly invalidates a ready worktree so a later attempt can recreate
+   * it. Normal upserts never downgrade a ready row.
+   */
+  markRunWorktreeError(runId: string, branch: string): RunWorktree | null {
+    this.db
+      .prepare(
+        `UPDATE run_worktrees SET status = 'error', updated_at = ?
+         WHERE run_id = ? AND branch = ?`,
+      )
+      .run(now(), runId, branch);
+    return this.getRunWorktree(runId, branch);
   }
 
   getRepoCredential(projectId: string, kind: RepoCredentialKind): RepoCredential | null {

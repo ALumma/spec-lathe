@@ -1,0 +1,305 @@
+import { posix } from 'node:path';
+import type { RunTask, RunWorktree, RunWorkspace } from '../../shared/types';
+import { AppError, notFound, unprocessable } from '../errors';
+import type { Store } from '../persistence/store';
+import type { VmCommandExecutor } from '../vm/command-executor';
+import { errorMessage } from '../vm/errors';
+import { shellQuote } from '../vm/shell';
+
+export interface WorktreeServiceOptions {
+  store: Store;
+  vm: VmCommandExecutor;
+  workspaceRoot: string;
+}
+
+const WORKTREE_CREATE_TIMEOUT_MS = 2 * 60_000;
+const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
+
+function runKey(runId: string): string {
+  return runId.replaceAll('-', '').slice(0, 12);
+}
+
+function taskSlug(planTaskId: string): string {
+  const slug = planTaskId
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  return slug || 'task';
+}
+
+function taskKey(task: Pick<RunTask, 'id' | 'planTaskId'>): string {
+  return `${taskSlug(task.planTaskId)}-${task.id.slice(0, 8)}`;
+}
+
+export function integrationBranchName(runId: string): string {
+  return `spec-lathe/run-${runKey(runId)}/integration`;
+}
+
+export function taskBranchName(runId: string, task: Pick<RunTask, 'id' | 'planTaskId'>): string {
+  return `spec-lathe/run-${runKey(runId)}/task-${taskKey(task)}`;
+}
+
+export function integrationWorktreePath(workspaceRoot: string, runId: string): string {
+  return posix.join(workspaceRoot, 'runs', runId, 'integration');
+}
+
+export function taskWorktreePath(
+  workspaceRoot: string,
+  runId: string,
+  task: Pick<RunTask, 'id' | 'planTaskId'>,
+): string {
+  return posix.join(workspaceRoot, 'runs', runId, 'tasks', taskKey(task));
+}
+
+type ReadyRunWorkspace = RunWorkspace & { baseCommit: string };
+
+interface MaterializeInput {
+  runId: string;
+  runWorkspaceId: string;
+  taskId: string | null;
+  planTaskId: string | null;
+  kind: 'integration' | 'task';
+  branch: string;
+  path: string;
+  baseCommit: string;
+}
+
+/**
+ * Creates isolated Git worktrees for a run and its tasks. The deterministic
+ * orchestrator owns these worktrees; this service deliberately exposes no
+ * force-push, rebase, reset, or branch-deletion operations.
+ */
+export class WorktreeService {
+  constructor(private readonly options: WorktreeServiceOptions) {}
+
+  async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
+    const workspace = this.requireWorkspace(runId);
+    const branch = integrationBranchName(runId);
+    const path = integrationWorktreePath(this.options.workspaceRoot, runId);
+    const existing = this.options.store.getRunWorktree(runId, branch);
+    if (existing?.status === 'ready') return existing;
+
+    return this.materialize({
+      runId,
+      runWorkspaceId: workspace.id,
+      taskId: null,
+      planTaskId: null,
+      kind: 'integration',
+      branch,
+      path,
+      baseCommit: workspace.baseCommit,
+    });
+  }
+
+  async createTaskWorktree(runId: string, taskId: string): Promise<RunWorktree> {
+    const task = this.options.store.getTask(taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${taskId} was not found in run ${runId}`);
+    }
+
+    const branch = taskBranchName(runId, task);
+    const path = taskWorktreePath(this.options.workspaceRoot, runId, task);
+    const existing = this.options.store.getRunWorktree(runId, branch);
+    // A ready task worktree is reused as-is. Its base commit is the
+    // integration head at first creation, not a moving target; tasks are not
+    // rebased when the integration branch advances.
+    if (existing?.status === 'ready') return existing;
+
+    const integration = await this.ensureIntegrationWorktree(runId);
+    let baseCommit = task.baseCommit;
+    if (!baseCommit) {
+      try {
+        baseCommit = await this.resolveHead(integration.path);
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'WORKTREE_BASE_UNAVAILABLE') {
+          // The integration row can be ready while its directory was removed
+          // out of band. Invalidate it so the next attempt can recreate it.
+          this.options.store.markRunWorktreeError(runId, integration.branch);
+        }
+        throw error;
+      }
+    }
+
+    return this.materialize({
+      runId,
+      runWorkspaceId: integration.runWorkspaceId,
+      taskId: task.id,
+      planTaskId: task.planTaskId,
+      kind: 'task',
+      branch,
+      path,
+      baseCommit,
+    });
+  }
+
+  private requireWorkspace(runId: string): ReadyRunWorkspace {
+    const workspace = this.options.store.getRunWorkspace(runId);
+    if (!workspace || workspace.cloneStatus !== 'ready' || !workspace.baseCommit) {
+      throw unprocessable(
+        'RUN_WORKSPACE_NOT_READY',
+        `Run ${runId} needs a ready repository workspace before a worktree can be created`,
+      );
+    }
+    return workspace as ReadyRunWorkspace;
+  }
+
+  private async resolveHead(path: string): Promise<string> {
+    const result = await this.options.vm.run(`git -C ${shellQuote(path)} rev-parse HEAD`, {
+      timeoutMs: WORKTREE_CREATE_TIMEOUT_MS,
+    });
+    const head = result.stdout.trim();
+    if (result.exitCode !== 0 || !COMMIT_PATTERN.test(head)) {
+      throw new AppError(
+        502,
+        'WORKTREE_BASE_UNAVAILABLE',
+        `Could not resolve the integration HEAD for task worktree creation`,
+        {
+          path,
+          exitCode: result.exitCode,
+          stderr: result.stderr,
+        },
+      );
+    }
+    return head;
+  }
+
+  private async materialize(input: MaterializeInput): Promise<RunWorktree> {
+    const workspace = this.requireWorkspace(input.runId);
+    this.options.store.upsertRunWorktree({
+      runId: input.runId,
+      runWorkspaceId: input.runWorkspaceId,
+      taskId: input.taskId,
+      branch: input.branch,
+      path: input.path,
+      baseCommit: input.baseCommit,
+      status: 'creating',
+    });
+    this.appendEvent(input, 'run.worktree.started', { baseCommit: input.baseCommit });
+
+    const script = [
+      'set -e',
+      `mkdir -p ${shellQuote(posix.dirname(input.path))}`,
+      `if [ -d ${shellQuote(input.path)} ]; then`,
+      `  if [ "$(git -C ${shellQuote(
+        input.path,
+      )} rev-parse --abbrev-ref HEAD 2>/dev/null)" = ${shellQuote(input.branch)} ] &&`,
+      `     [ "$(cd ${shellQuote(input.path)} && pwd -P)" = "$(git -C ${shellQuote(
+        input.path,
+      )} rev-parse --show-toplevel 2>/dev/null)" ] &&`,
+      `     [ "$(git -C ${shellQuote(
+        input.path,
+      )} rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$(git -C ${shellQuote(
+        workspace.vmWorkspacePath,
+      )} rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then`,
+      '    echo WORKTREE_ADOPTED',
+      `    echo WORKTREE_HEAD=$(git -C ${shellQuote(input.path)} rev-parse HEAD)`,
+      '    exit 0',
+      '  fi',
+      '  echo WORKTREE_EXISTS',
+      '  exit 3',
+      'fi',
+      `if [ -e ${shellQuote(input.path)} ]; then echo WORKTREE_EXISTS; exit 3; fi`,
+      `if git -C ${shellQuote(workspace.vmWorkspacePath)} show-ref --verify --quiet ${shellQuote(
+        `refs/heads/${input.branch}`,
+      )}; then`,
+      `  git -C ${shellQuote(workspace.vmWorkspacePath)} worktree add ${shellQuote(
+        input.path,
+      )} ${shellQuote(input.branch)}`,
+      'else',
+      `  git -C ${shellQuote(workspace.vmWorkspacePath)} worktree add -b ${shellQuote(
+        input.branch,
+      )} ${shellQuote(input.path)} ${shellQuote(input.baseCommit)}`,
+      'fi',
+      `echo WORKTREE_HEAD=$(git -C ${shellQuote(input.path)} rev-parse HEAD)`,
+    ].join('\n');
+
+    let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
+    try {
+      result = await this.options.vm.run(script, { timeoutMs: WORKTREE_CREATE_TIMEOUT_MS });
+    } catch (error) {
+      const message = errorMessage(error);
+      this.recordFailure(input, message);
+      throw error;
+    }
+
+    if (result.exitCode === 3 || result.stdout.includes('WORKTREE_EXISTS')) {
+      const message = `Worktree path already exists at ${input.path}; inspect or remove it manually before retrying`;
+      this.recordFailure(input, message, result);
+      throw new AppError(409, 'WORKTREE_EXISTS', message, { path: input.path });
+    }
+
+    const head = result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('WORKTREE_HEAD='))
+      .map((line) => line.slice('WORKTREE_HEAD='.length))
+      .at(-1);
+
+    if (result.exitCode !== 0 || !head || !COMMIT_PATTERN.test(head)) {
+      const message =
+        result.stderr.trim() ||
+        `git worktree add failed with exit code ${result.exitCode} or returned no commit`;
+      this.recordFailure(input, message, result);
+      throw new AppError(502, 'WORKTREE_CREATE_FAILED', message, {
+        branch: input.branch,
+        path: input.path,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      });
+    }
+
+    const adopted = result.stdout.includes('WORKTREE_ADOPTED');
+    const worktree = this.options.store.upsertRunWorktree({
+      runId: input.runId,
+      runWorkspaceId: input.runWorkspaceId,
+      taskId: input.taskId,
+      branch: input.branch,
+      path: input.path,
+      baseCommit: input.baseCommit,
+      status: 'ready',
+    });
+    this.appendEvent(input, 'run.worktree.ready', {
+      baseCommit: input.baseCommit,
+      head,
+      adopted,
+    });
+    return worktree;
+  }
+
+  private recordFailure(
+    input: MaterializeInput,
+    message: string,
+    result?: { stdout: string; stderr: string; exitCode: number },
+  ): void {
+    this.options.store.upsertRunWorktree({
+      runId: input.runId,
+      runWorkspaceId: input.runWorkspaceId,
+      taskId: input.taskId,
+      branch: input.branch,
+      path: input.path,
+      baseCommit: input.baseCommit,
+      status: 'error',
+    });
+    this.appendEvent(input, 'run.worktree.failed', {
+      error: message,
+      exitCode: result?.exitCode ?? null,
+      stderr: result?.stderr ?? null,
+    });
+  }
+
+  private appendEvent(input: MaterializeInput, type: string, payload: Record<string, unknown>) {
+    this.options.store.appendEvent({
+      runId: input.runId,
+      type,
+      taskId: input.taskId,
+      payload: {
+        kind: input.kind,
+        planTaskId: input.planTaskId,
+        branch: input.branch,
+        path: input.path,
+        ...payload,
+      },
+    });
+  }
+}

@@ -25,6 +25,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Forward-only schema migrations with a `schema_migrations` ledger
 - Durable execution tables for tasks, attempts, sessions, usage, evidence, VM instances, workspaces, worktrees, credentials, Git operations, and confirmations
 - Approved plan tasks materialized into `tasks` at execution start with plan-version guards and idempotent stop/resume
+- Worktree/branch manager with a run integration worktree and isolated per-task worktrees from the integration head at creation, including adoption after interrupted creates and monotonic ready status
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
 - SSH deploy-key generation inside the VM with `repo_credentials` metadata, public-key display, and `git ls-remote` access/branch verification
 - Repository URL, base branch, and access-level editing after project creation, with credential re-verification
@@ -55,9 +56,9 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` only changes the run status. It does not start agents.
 - The scheduler exists but is not connected to persistence or agents.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, and bounded planner repository inspection exist; tool-driven inspection, task worktrees, and integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, and the worktree manager exist; tool-driven inspection and merge/push integration remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; restart recovery under an interrupted run is still untested.
-- Approved plan tasks are materialized at execution start, but no runtime persists attempts, sessions, workspaces, worktrees, or usage records, and the scheduler is not connected to task rows.
+- Approved plan tasks are materialized at execution start and the worktree manager can persist run/task worktrees, but execution dispatch does not create them yet and no runtime persists attempts, sessions, or usage records.
 - There is no agent runtime or tool execution loop.
 - There is no planner repository inspection loop.
 - There is no push/merge integration path.
@@ -568,18 +569,21 @@ Completed in the current foundation pass:
 - Bounded read-only planner repository inspection.
 - Live Tart/SSH, repository credential, and workspace-clone tests on the Mac Studio.
 - Approved plan task materialization, exposed in the run detail API with restart and stop/resume coverage.
+- Worktree/branch manager with integration and per-task worktrees, real-git coverage, idempotent reuse, and failure preservation.
 
 Next:
 
 1. Run the live planner-inspection test on the Mac Studio and fix host-contract issues.
 2. Add tool-driven planner file inspection beyond the bounded snapshot.
-3. Implement the worktree/branch manager with policy-gated push and merge.
+3. Wire worktree creation into execution start and task dispatch.
 4. Implement tool execution with path and command guardrails.
 5. Implement a fake agent session that completes one task.
-6. Run one real TensorFold task against a temp repository.
-7. Build the persisted orchestrator loop.
-8. Add stop/resume, startup reconciliation, and Git side-effect recovery.
-9. Add the execution task board, integration status, and logs UI.
+6. Add deterministic task-branch integration into the run worktree.
+7. Run one real TensorFold task against a temp repository.
+8. Build the persisted orchestrator loop.
+9. Add stop/resume, startup reconciliation, and Git side-effect recovery.
+10. Add policy-gated push and merge integration.
+11. Add the execution task board, integration status, and logs UI.
 
 ---
 
