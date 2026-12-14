@@ -98,6 +98,76 @@ export interface RunWorktree {
   updatedAt: string;
 }
 
+export interface RunAgentConfig extends RunAgent {
+  systemPrompt: string;
+  tools: string[];
+  permissions: string[];
+  maxTurns: number;
+}
+
+export interface TaskUsage {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+}
+
+export type TaskAttemptStatus = 'running' | 'succeeded' | 'failed';
+
+export interface TaskAttempt {
+  id: number;
+  taskId: string;
+  attemptNumber: number;
+  agentId: string | null;
+  status: TaskAttemptStatus;
+  startedAt: string | null;
+  endedAt: string | null;
+  inferenceUsage: TaskUsage;
+  resultSummary: string | null;
+  evidence: unknown[];
+  error: string | null;
+}
+
+export type AgentSessionStatus = 'running' | 'completed' | 'failed' | 'stopped';
+
+export interface AgentSession {
+  id: string;
+  agentId: string;
+  taskId: string | null;
+  status: AgentSessionStatus;
+  startedAt: string;
+  stoppedAt: string | null;
+  lastActivityAt: string | null;
+}
+
+export type TaskEvidenceKind = 'tool' | 'test' | 'commit' | 'summary' | 'error' | string;
+
+export interface TaskEvidence {
+  id: number;
+  taskId: string;
+  taskAttemptId: number | null;
+  kind: TaskEvidenceKind;
+  summary: string | null;
+  payload: unknown;
+  createdAt: string;
+}
+
+export interface UsageLedgerEntry {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  model: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  requestDurationMs: number | null;
+  createdAt: string;
+}
+
 export interface Run {
   id: string;
   projectId: string;

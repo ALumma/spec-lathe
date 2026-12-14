@@ -28,6 +28,15 @@ Implemented:
   - ready worktrees are never downgraded by a late or concurrent failure
   - preserved failures for inspection
   - no force-push, rebase, reset-hard, or branch-deletion operations
+- Execution start creates the run integration worktree when the VM is configured, before flipping the run to `executing`; failures leave the run `approved`
+- One-task agent runtime:
+  - builds task context from the snapshotted prompt, PRD, plan, task, scopes, and dependency status
+  - drives a tool loop through the inference client with `repo.read`, `repo.write`, `git.status`, `git.diff`, `git.commit`, `tests.run`, `shell`, and `task.complete`
+  - confines file tools to the task worktree and blocks destructive/integration commands
+  - requires evidence for every acceptance criterion, with bounded corrective nudges for text-only replies
+  - persists attempts, agent sessions, token usage, and task evidence
+  - atomically claims a queued/failed task and an idle agent
+  - verified with a fake inference client against real Git worktrees
 - Project repository metadata:
   - `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef`
   - GitHub HTTPS/SSH remote and branch validation
@@ -83,13 +92,12 @@ The currently served DeepSeek model does not support native `response_format`, s
 
 Not implemented yet:
 
-- Agent process execution and tool loops
+- Scheduler-driven task dispatch, retries, and real agent sessions
+- Live TensorFold execution of a real task
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
-- Wiring worktree creation into execution dispatch and orchestration
 - Workspace and worktree cleanup and retention policy
 - Policy-gated push and merge integration
-- Wiring the scheduler to real agents
 - UI editing of agent templates
 - Editable communication topology
 - SSE/WebSocket event streaming

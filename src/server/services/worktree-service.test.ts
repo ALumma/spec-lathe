@@ -131,6 +131,8 @@ describe('WorktreeService', () => {
       vmWorkspacePath: `${WORKSPACE_ROOT}/runs/${run.id}/repo`,
       cloneStatus: 'ready',
     });
+    store.savePlan(run.id, plan());
+    store.approvePlan(run.id, 1);
     store.startExecution(run.id, plan());
     return { project, run, tasks: store.listRunTasks(run.id) };
   }

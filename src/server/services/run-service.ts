@@ -11,6 +11,7 @@ import type {
   Run,
   RunAgent,
   RunDetail,
+  RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
 import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
@@ -29,12 +30,17 @@ export interface CreateRunResult {
   roster: RunAgent[];
 }
 
+export interface RunWorktreeProvisioner {
+  ensureIntegrationWorktree(runId: string): Promise<RunWorktree>;
+}
+
 export class RunService {
   constructor(
     private readonly store: Store,
     private readonly agentsDir: string,
     private readonly maxAgents = 8,
     private readonly workspaces?: RunWorkspaceProvisioner,
+    private readonly worktrees?: RunWorktreeProvisioner,
   ) {}
 
   listTemplates(): Promise<AgentTemplateSummary[]> {
@@ -330,7 +336,7 @@ export class RunService {
     return updated;
   }
 
-  startExecution(runId: string): Run {
+  async startExecution(runId: string): Promise<Run> {
     const run = this.requireRun(runId);
     if (run.status !== 'approved') {
       throw conflict('PLAN_NOT_APPROVED', `Run ${runId} must be approved before execution`);
@@ -356,7 +362,19 @@ export class RunService {
       );
     }
 
+    // Create the integration worktree before flipping the run to executing.
+    // A failure here leaves the run approved and safe to retry.
+    if (this.worktrees) {
+      await this.worktrees.ensureIntegrationWorktree(runId);
+    }
+
     const updated = this.store.startExecution(runId, plan);
+    if (!updated) {
+      throw conflict(
+        'RUN_STATE_CHANGED',
+        `Run ${runId} is no longer approved; another execution start won the race`,
+      );
+    }
     const tasks = this.store.listRunTasks(runId);
     if (tasks.length > existing.length) {
       this.store.appendEvent({

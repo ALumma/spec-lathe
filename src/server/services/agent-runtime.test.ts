@@ -1,0 +1,406 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { materializePlan, type Plan } from '../../shared/plan';
+import type { RunAgentSnapshot } from '../domain/templates';
+import type {
+  InferenceChatRequest,
+  InferenceChatResponse,
+  InferenceClient,
+  InferenceHealth,
+  InferenceModel,
+} from '../inference/types';
+import { openDatabase, type DatabaseConnection } from '../persistence/database';
+import { Store } from '../persistence/store';
+import type { VmCommandExecutor } from '../vm/command-executor';
+import type { CommandResult } from '../vm/command-runner';
+import { AgentRuntime } from './agent-runtime';
+import { WorktreeService } from './worktree-service';
+
+class LocalVmExecutor implements VmCommandExecutor {
+  async run(command: string, options: { timeoutMs?: number } = {}): Promise<CommandResult> {
+    return new Promise((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        ['-lc', command],
+        {
+          timeout: options.timeoutMs,
+          maxBuffer: 10 * 1024 * 1024,
+          encoding: 'utf8',
+        },
+        (error, stdout, stderr) => {
+          if (!error) {
+            resolve({ stdout, stderr, exitCode: 0 });
+            return;
+          }
+          if (typeof error.code === 'number') {
+            resolve({ stdout, stderr, exitCode: error.code });
+            return;
+          }
+          reject(error);
+        },
+      );
+    });
+  }
+}
+
+class FakeInferenceClient implements InferenceClient {
+  readonly baseUrl = 'http://fake-inference';
+  readonly defaultModel = 'fake-model';
+  readonly requests: InferenceChatRequest[] = [];
+  readonly responses: InferenceChatResponse[] = [];
+
+  async health(): Promise<InferenceHealth> {
+    return { status: 'ok', model: this.defaultModel };
+  }
+
+  async listModels(): Promise<InferenceModel[]> {
+    return [{ id: 'fake-model' }];
+  }
+
+  async chat(request: InferenceChatRequest): Promise<InferenceChatResponse> {
+    this.requests.push(request);
+    const response = this.responses.shift();
+    if (!response) throw new Error('No fake inference response queued');
+    return response;
+  }
+}
+
+function response(
+  calls: { name: string; args: Record<string, unknown> }[],
+  content = '',
+): InferenceChatResponse {
+  return {
+    id: randomUUID(),
+    model: 'fake-model',
+    content,
+    reasoning: null,
+    toolCalls: calls.map((call, index) => ({
+      id: `call-${index + 1}`,
+      name: call.name,
+      argumentsText: JSON.stringify(call.args),
+      arguments: call.args,
+      argumentsError: null,
+    })),
+    finishReason: calls.length > 0 ? 'tool_calls' : 'stop',
+    usage: {
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+    },
+  };
+}
+
+function plan(): Plan {
+  return materializePlan(
+    {
+      summary: 'Implement and verify a small change.',
+      designMarkdown: '# Design',
+      integrationPolicy: 'auto-merge',
+      requirements: [
+        { id: 'R-1', title: 'Implement the change', source: 'PRD §1', disposition: 'planned' },
+        { id: 'R-2', title: 'Verify the change', source: 'PRD §2', disposition: 'planned' },
+      ],
+      tasks: [
+        {
+          id: 'T-1',
+          title: 'Implement the change',
+          description: 'Update the README with the implemented marker.',
+          role: 'worker',
+          requirementIds: ['R-1'],
+          dependsOn: [],
+          acceptanceCriteria: ['The project can be fetched'],
+          fileScopes: ['README.md'],
+        },
+        {
+          id: 'T-2',
+          title: 'Verify the change',
+          description: 'Review the change and evidence.',
+          role: 'reviewer',
+          requirementIds: ['R-2'],
+          dependsOn: ['T-1'],
+          acceptanceCriteria: ['The change is verified'],
+          fileScopes: [],
+        },
+      ],
+    },
+    1,
+  );
+}
+
+function workerAgent(): RunAgentSnapshot {
+  return {
+    id: randomUUID(),
+    templateKey: 'worker',
+    templateName: 'Worker',
+    displayName: 'Worker 1',
+    role: 'worker',
+    ordinal: 1,
+    systemPrompt: 'You are an implementation worker.',
+    tools: ['repo.read', 'repo.write', 'shell', 'tests.run', 'git.commit'],
+    permissions: ['workspace.read', 'workspace.write'],
+    maxTurns: 10,
+    configHash: 'hash',
+    sourcePath: 'agents/worker.md',
+    status: 'idle',
+  };
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+describe('AgentRuntime', () => {
+  let root: string;
+  let workspaceRoot: string;
+  let db: DatabaseConnection;
+  let store: Store;
+  let vm: LocalVmExecutor;
+  let inference: FakeInferenceClient;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'spec-lathe-runtime-'));
+    workspaceRoot = join(root, 'vm');
+    db = openDatabase(':memory:');
+    store = new Store(db);
+    vm = new LocalVmExecutor();
+    inference = new FakeInferenceClient();
+  });
+
+  afterEach(async () => {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function createRun() {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'Runtime project',
+      prdMarkdown: '# PRD\n\nCreate a small implementation.',
+      prdHash: 'hash',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
+    const agent = workerAgent();
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: {
+        repository: {
+          repoUrl: project.repoUrl,
+          baseBranch: project.baseBranch,
+          repoAccess: project.repoAccess,
+          credentialRef: null,
+        },
+      },
+      roster: [agent],
+    });
+
+    const repoPath = join(workspaceRoot, 'runs', run.id, 'repo');
+    await mkdir(dirname(repoPath), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repoPath]);
+    git(repoPath, ['config', 'user.name', 'Spec Lathe']);
+    git(repoPath, ['config', 'user.email', 'spec-lathe@localhost']);
+    await writeFile(join(repoPath, 'README.md'), 'base\n');
+    git(repoPath, ['add', 'README.md']);
+    git(repoPath, ['commit', '-q', '-m', 'base']);
+    const baseCommit = git(repoPath, ['rev-parse', 'HEAD']);
+
+    store.upsertRunWorkspace({
+      runId: run.id,
+      vmInstanceId: null,
+      repoUrl: project.repoUrl!,
+      baseBranch: project.baseBranch,
+      baseCommit,
+      vmWorkspacePath: repoPath,
+      cloneStatus: 'ready',
+    });
+    store.savePlan(run.id, plan());
+    store.approvePlan(run.id, 1);
+    store.startExecution(run.id, plan());
+    const task = store.listRunTasks(run.id)[0]!;
+
+    const worktrees = new WorktreeService({ store, vm, workspaceRoot });
+    const runtime = new AgentRuntime({ store, inference, vm, worktrees });
+    return { project, run, agent, task, repoPath, baseCommit, runtime };
+  }
+
+  it('completes one task through a fake tool loop and persists evidence', async () => {
+    const { run, agent, task, repoPath, baseCommit, runtime } = await createRun();
+    inference.responses.push(
+      response([
+        {
+          name: 'repo.write',
+          args: { path: 'README.md', content: 'implemented\n' },
+        },
+      ]),
+      response([
+        {
+          name: 'tests.run',
+          args: { command: 'grep -q implemented README.md' },
+        },
+      ]),
+      response([{ name: 'git.commit', args: { message: 'Implement task T-1' } }]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            summary: 'Implemented the README marker.',
+            acceptanceCriteria: [
+              {
+                criterion: '  the   project can be fetched ',
+                evidence: 'README.md contains the implemented marker and was committed.',
+              },
+            ],
+            tests: [
+              {
+                command: 'grep -q implemented README.md',
+                exitCode: 0,
+                summary: 'README marker found',
+              },
+            ],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    expect(result.attempt).toMatchObject({
+      attemptNumber: 1,
+      agentId: agent.id,
+      status: 'succeeded',
+      resultSummary: 'Implemented the README marker.',
+    });
+    expect(result.attempt.inferenceUsage.totalTokens).toBe(60);
+    expect(result.session.status).toBe('completed');
+    expect(result.commit).toBeTruthy();
+
+    const evidence = store.listTaskEvidence(task.id);
+    expect(evidence.map((entry) => entry.kind)).toEqual(
+      expect.arrayContaining(['tool', 'test', 'commit', 'summary']),
+    );
+    expect(store.listUsageLedger(run.id)).toHaveLength(4);
+    expect(store.getRunAgentConfig(run.id, agent.id)?.status).toBe('idle');
+
+    expect(await readFile(join(result.task.worktreePath!, 'README.md'), 'utf8')).toBe(
+      'implemented\n',
+    );
+    expect(await readFile(join(repoPath, 'README.md'), 'utf8')).toBe('base\n');
+    expect(git(result.task.worktreePath!, ['rev-parse', 'HEAD'])).not.toBe(baseCommit);
+    expect(inference.requests).toHaveLength(4);
+    expect(inference.requests[0]?.messages[1]?.content).toContain('Task T-1');
+  });
+
+  it('blocks destructive shell commands and continues with evidence', async () => {
+    const { run, task, runtime } = await createRun();
+    inference.responses.push(
+      response([{ name: 'shell', args: { command: 'git push origin main' } }]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            summary: 'No changes were needed.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified without changing the repository.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    const blocked = store
+      .listTaskEvidence(task.id)
+      .find((entry) => entry.kind === 'tool' && entry.summary === 'shell failed');
+    expect(blocked?.payload).toMatchObject({
+      error: expect.stringContaining('COMMAND_BLOCKED'),
+    });
+  });
+
+  it('nudges a text-only reply and continues the tool loop', async () => {
+    const { run, task, runtime } = await createRun();
+    inference.responses.push(
+      response([], 'I have finished the work.'),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            summary: 'No repository changes were required.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified the existing behavior.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    expect(inference.requests).toHaveLength(2);
+    expect(inference.requests[1]?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('You must call one of the provided tools'),
+        }),
+      ]),
+    );
+  });
+
+  it('fails the task when the agent never calls a tool after bounded nudges', async () => {
+    const { run, task, agent, runtime } = await createRun();
+    inference.responses.push(
+      response([], 'I am done.'),
+      response([], 'I am still done.'),
+      response([], 'I remain done.'),
+    );
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'AGENT_NO_TOOL_CALL',
+    });
+
+    expect(inference.requests).toHaveLength(3);
+    expect(store.getTask(task.id)?.status).toBe('failed');
+    expect(store.listTaskAttempts(task.id)[0]?.status).toBe('failed');
+    expect(store.getRunAgentConfig(run.id, agent.id)?.status).toBe('idle');
+    expect(store.listTaskEvidence(task.id).some((entry) => entry.kind === 'error')).toBe(true);
+  });
+
+  it('atomically claims tasks and idle agents', async () => {
+    const { run, task, agent } = await createRun();
+    const secondTask = store.listRunTasks(run.id)[1]!;
+
+    const attempt = store.createTaskAttempt({ taskId: task.id, agentId: agent.id });
+    expect(attempt.taskId).toBe(task.id);
+
+    expect(() => store.createTaskAttempt({ taskId: task.id, agentId: agent.id })).toThrow(
+      expect.objectContaining({ code: 'TASK_NOT_RUNNABLE' }),
+    );
+    expect(() => store.createTaskAttempt({ taskId: secondTask.id, agentId: agent.id })).toThrow(
+      expect.objectContaining({ code: 'AGENT_BUSY' }),
+    );
+    expect(store.getTask(secondTask.id)?.status).toBe('queued');
+    expect(store.getTask(secondTask.id)?.attemptCount).toBe(0);
+  });
+});
