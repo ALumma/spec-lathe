@@ -157,6 +157,8 @@ describe('WorktreeService with real git', () => {
       vmWorkspacePath: repoPath,
       cloneStatus: 'ready',
     });
+    store.savePlan(run.id, plan());
+    store.approvePlan(run.id, 1);
     store.startExecution(run.id, plan());
 
     return { run, repoPath, baseCommit, tasks: store.listRunTasks(run.id) };

@@ -1,0 +1,914 @@
+import { posix } from 'node:path';
+import { z } from 'zod';
+import type { Plan } from '../../shared/plan';
+import type {
+  AgentSession,
+  RunAgentConfig,
+  RunTask,
+  RunWorktree,
+  TaskAttempt,
+  TaskUsage,
+} from '../../shared/types';
+import { AppError, conflict, notFound } from '../errors';
+import type {
+  InferenceClient,
+  InferenceFunctionTool,
+  InferenceMessage,
+  InferenceToolCall,
+  InferenceUsage,
+} from '../inference/types';
+import type { Store } from '../persistence/store';
+import type { VmCommandExecutor } from '../vm/command-executor';
+import { errorMessage } from '../vm/errors';
+import { shellQuote } from '../vm/shell';
+
+export interface TaskWorktreeProvisioner {
+  createTaskWorktree(runId: string, taskId: string): Promise<RunWorktree>;
+}
+
+export interface AgentRuntimeOptions {
+  store: Store;
+  inference: InferenceClient;
+  vm: VmCommandExecutor;
+  worktrees: TaskWorktreeProvisioner;
+}
+
+export interface RunTaskOptions {
+  agentId?: string;
+}
+
+export interface TaskRuntimeResult {
+  task: RunTask;
+  attempt: TaskAttempt;
+  session: AgentSession;
+  summary: string;
+  commit: string | null;
+}
+
+const TOOL_TIMEOUT_MS = 10 * 60_000;
+const MAX_TOOL_OUTPUT = 20_000;
+const MAX_NO_TOOL_NUDGES = 2;
+const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
+
+const completionSchema = z.object({
+  summary: z.string().trim().min(1).max(20_000),
+  acceptanceCriteria: z
+    .array(
+      z.object({
+        criterion: z.string().trim().min(1),
+        evidence: z.string().trim().min(1),
+      }),
+    )
+    .min(1),
+  tests: z
+    .array(
+      z.object({
+        command: z.string().trim().min(1),
+        exitCode: z.number().int(),
+        summary: z.string().trim().default(''),
+      }),
+    )
+    .default([]),
+  unresolvedIssues: z.array(z.string().trim().min(1)).default([]),
+});
+
+export type TaskCompletion = z.infer<typeof completionSchema>;
+
+const pathArgument = z.string().trim().min(1).max(1_000);
+const repoReadArguments = z.object({ path: pathArgument });
+const repoWriteArguments = z.object({ path: pathArgument, content: z.string().max(200_000) });
+const gitCommitArguments = z.object({ message: z.string().trim().min(1).max(500) });
+const commandArguments = z.object({ command: z.string().trim().min(1).max(2_000) });
+
+const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
+  'repo.read': {
+    type: 'function',
+    function: {
+      name: 'repo.read',
+      description: 'Read a file inside the task worktree.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the worktree root.' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
+  'repo.write': {
+    type: 'function',
+    function: {
+      name: 'repo.write',
+      description: 'Write a file inside the task worktree. The parent directory must exist.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the worktree root.' },
+          content: { type: 'string', description: 'Full file content to write.' },
+        },
+        required: ['path', 'content'],
+        additionalProperties: false,
+      },
+    },
+  },
+  'git.status': {
+    type: 'function',
+    function: {
+      name: 'git.status',
+      description: 'Show the working tree status for the task worktree.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  'git.diff': {
+    type: 'function',
+    function: {
+      name: 'git.diff',
+      description: 'Show the diff of the task worktree against HEAD.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  'git.commit': {
+    type: 'function',
+    function: {
+      name: 'git.commit',
+      description: 'Stage all changes and commit them on the task branch.',
+      parameters: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', description: 'Commit message.' },
+        },
+        required: ['message'],
+        additionalProperties: false,
+      },
+    },
+  },
+  'tests.run': {
+    type: 'function',
+    function: {
+      name: 'tests.run',
+      description: 'Run a test or verification command in the task worktree and capture evidence.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Command to run in the worktree root.' },
+        },
+        required: ['command'],
+        additionalProperties: false,
+      },
+    },
+  },
+  shell: {
+    type: 'function',
+    function: {
+      name: 'shell',
+      description: 'Run a non-destructive shell command in the task worktree.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Command to run in the worktree root.' },
+        },
+        required: ['command'],
+        additionalProperties: false,
+      },
+    },
+  },
+  'task.complete': {
+    type: 'function',
+    function: {
+      name: 'task.complete',
+      description:
+        'Finish the task with a summary, evidence for every acceptance criterion, test results, and unresolved issues.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+          acceptanceCriteria: {
+            type: 'array',
+            minItems: 1,
+            items: {
+              type: 'object',
+              properties: {
+                criterion: { type: 'string' },
+                evidence: { type: 'string' },
+              },
+              required: ['criterion', 'evidence'],
+              additionalProperties: false,
+            },
+          },
+          tests: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                command: { type: 'string' },
+                exitCode: { type: 'integer' },
+                summary: { type: 'string' },
+              },
+              required: ['command', 'exitCode'],
+              additionalProperties: false,
+            },
+          },
+          unresolvedIssues: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        required: ['summary', 'acceptanceCriteria'],
+        additionalProperties: false,
+      },
+    },
+  },
+};
+
+const TOOL_REQUIREMENTS: Record<string, string[]> = {
+  'repo.read': ['repo.read'],
+  'repo.write': ['repo.write'],
+  'git.status': ['shell', 'git.commit', 'repo.read'],
+  'git.diff': ['shell', 'git.commit', 'repo.read'],
+  'git.commit': ['git.commit', 'repo.write'],
+  'tests.run': ['tests.run', 'shell'],
+  shell: ['shell'],
+  'task.complete': [],
+};
+
+const FORBIDDEN_COMMANDS: RegExp[] = [
+  /(^|\s)git\s+push\b/i,
+  /(^|\s)git\s+reset\s+--hard\b/i,
+  /(^|\s)git\s+rebase\b/i,
+  /(^|\s)git\s+branch\s+-[dD]\b/,
+  /(^|\s)git\s+worktree\s+remove\b/i,
+  /(^|\s)git\s+clean\s+-[a-z]*f/i,
+  /(^|\s)sudo\b/i,
+  /(^|\s)(shutdown|reboot|halt)\b/i,
+  /rm\s+-rf\s+\/(\s|$)/i,
+];
+
+interface ToolOutcome {
+  ok: boolean;
+  output?: string;
+  error?: string;
+  exitCode?: number;
+  commit?: string;
+  completion?: TaskCompletion;
+  test?: { command: string; exitCode: number; stdout: string; stderr: string };
+}
+
+interface RuntimeState {
+  usage: TaskUsage;
+  evidence: unknown[];
+  commit: string | null;
+}
+
+interface LoopContext {
+  runId: string;
+  task: RunTask;
+  plan: Plan;
+  agent: RunAgentConfig;
+  worktree: RunWorktree;
+  attempt: TaskAttempt;
+  session: AgentSession;
+  tools: InferenceFunctionTool[];
+  state: RuntimeState;
+}
+
+function zeroUsage(): TaskUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function addUsage(total: TaskUsage, usage: InferenceUsage): TaskUsage {
+  const cachedTokens = usage.cachedInputTokens ?? 0;
+  return {
+    inputTokens: total.inputTokens + usage.inputTokens,
+    outputTokens: total.outputTokens + usage.outputTokens,
+    reasoningTokens: total.reasoningTokens + (usage.reasoningTokens ?? 0),
+    cachedTokens: total.cachedTokens + cachedTokens,
+    totalTokens: total.totalTokens + usage.totalTokens,
+  };
+}
+
+function truncate(value: string, limit = MAX_TOOL_OUTPUT): string {
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit)}\n...[truncated ${value.length - limit} characters]`;
+}
+
+function serializeOutcome(outcome: ToolOutcome): string {
+  return JSON.stringify({
+    ...outcome,
+    output: outcome.output === undefined ? undefined : truncate(outcome.output),
+    error: outcome.error === undefined ? undefined : truncate(outcome.error),
+    test: outcome.test
+      ? {
+          ...outcome.test,
+          stdout: truncate(outcome.test.stdout),
+          stderr: truncate(outcome.test.stderr),
+        }
+      : undefined,
+  });
+}
+
+function normalizeRelativePath(raw: string): string {
+  const value = raw.trim();
+  if (!value || value.includes('\0') || posix.isAbsolute(value)) {
+    throw new AppError(422, 'TOOL_PATH_INVALID', 'The path must be relative to the worktree');
+  }
+  const normalized = posix.normalize(value);
+  if (normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    throw new AppError(422, 'TOOL_PATH_ESCAPE', 'The path escapes the task worktree');
+  }
+  return normalized;
+}
+
+function isForbiddenCommand(command: string): boolean {
+  return FORBIDDEN_COMMANDS.some((pattern) => pattern.test(command));
+}
+
+function normalizeCriterion(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function availableTools(agentTools: string[]): InferenceFunctionTool[] {
+  return Object.entries(TOOL_DEFINITIONS)
+    .filter(([name]) => {
+      const required = TOOL_REQUIREMENTS[name] ?? [];
+      return required.length === 0 || required.some((tool) => agentTools.includes(tool));
+    })
+    .map(([, definition]) => definition);
+}
+
+function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string {
+  return [
+    agent.systemPrompt,
+    '',
+    'You are executing exactly one approved task in Spec Lathe.',
+    `Task worktree: ${worktree.path}`,
+    `Task branch: ${worktree.branch}`,
+    'Operate only inside the worktree. Use the provided tools and keep changes limited to the task scope.',
+    'Do not push, merge, rebase, reset --hard, or delete branches.',
+    'Commit your changes with git.commit and call task.complete with evidence for every acceptance criterion.',
+    'Copy each acceptance criterion verbatim into task.complete.acceptanceCriteria[].criterion.',
+  ].join('\n');
+}
+
+function buildUserPrompt(input: {
+  projectName: string;
+  prdMarkdown: string;
+  plan: Plan;
+  task: RunTask;
+  dependencies: RunTask[];
+}): string {
+  const criteria = input.task.acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
+  const scopes = input.task.fileScopes.length
+    ? input.task.fileScopes.map((scope) => `- ${scope}`).join('\n')
+    : '- No declared file scopes';
+  const dependencies = input.dependencies.length
+    ? input.dependencies
+        .map((task) => `- ${task.planTaskId} (${task.status}): ${task.title}`)
+        .join('\n')
+    : '- No dependencies';
+
+  return [
+    `Project: ${input.projectName}`,
+    '',
+    'PRD:',
+    input.prdMarkdown,
+    '',
+    `Plan summary: ${input.plan.summary}`,
+    '',
+    'Design:',
+    input.plan.designMarkdown,
+    '',
+    `Task ${input.task.planTaskId}: ${input.task.title}`,
+    input.task.description,
+    '',
+    'Acceptance criteria:',
+    criteria,
+    '',
+    'File scopes:',
+    scopes,
+    '',
+    'Dependencies:',
+    dependencies,
+  ].join('\n');
+}
+
+/**
+ * Runs one persisted task through a fake or real inference client and a real
+ * tool loop. Git integration, pushes, and merges stay outside this runtime.
+ */
+export class AgentRuntime {
+  constructor(private readonly options: AgentRuntimeOptions) {}
+
+  async runTask(
+    runId: string,
+    taskId: string,
+    options: RunTaskOptions = {},
+  ): Promise<TaskRuntimeResult> {
+    const run = this.options.store.getRun(runId);
+    if (!run) throw notFound('RUN_NOT_FOUND', `Run not found: ${runId}`);
+    const task = this.options.store.getTask(taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${taskId} was not found in run ${runId}`);
+    }
+    if (run.status !== 'executing') {
+      throw conflict(
+        'RUN_NOT_EXECUTING',
+        `Run ${runId} is ${run.status}; tasks can only run while executing`,
+      );
+    }
+    if (task.status !== 'queued' && task.status !== 'failed') {
+      throw conflict(
+        'TASK_NOT_RUNNABLE',
+        `Task ${task.planTaskId} cannot run from status ${task.status}`,
+      );
+    }
+    const dependencies = this.options.store
+      .listRunTasks(runId)
+      .filter((candidate) => task.dependsOn.includes(candidate.planTaskId));
+    const unmet = dependencies.filter((dependency) => dependency.status !== 'succeeded');
+    if (unmet.length > 0) {
+      throw conflict(
+        'TASK_DEPENDENCIES_NOT_READY',
+        `Task ${task.planTaskId} is waiting on ${unmet.map((dep) => dep.planTaskId).join(', ')}`,
+      );
+    }
+
+    const plan = this.options.store.getPlan(runId);
+    if (!plan) throw conflict('PLAN_MISSING', `Run ${runId} has no plan to execute`);
+    const project = this.options.store.getProject(run.projectId);
+    if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found for run ${runId}`);
+
+    const agent = this.selectAgent(runId, task, options.agentId);
+    if (agent.role === 'planner') {
+      throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
+    }
+    const tools = availableTools(agent.tools);
+    // A crash after this claim leaves the task, attempt, agent, and session
+    // running. Startup reconciliation must reset those rows before retrying.
+    const attempt = this.options.store.createTaskAttempt({ taskId, agentId: agent.id });
+    const session = this.options.store.startAgentSession({ agentId: agent.id, taskId });
+    const state: RuntimeState = { usage: zeroUsage(), evidence: [], commit: null };
+
+    let worktree: RunWorktree;
+    try {
+      worktree = await this.options.worktrees.createTaskWorktree(runId, taskId);
+    } catch (error) {
+      this.recordFailure(task, attempt, session, agent, state, error);
+      throw error;
+    }
+
+    const context: LoopContext = {
+      runId,
+      task,
+      plan,
+      agent,
+      worktree,
+      attempt,
+      session,
+      tools,
+      state,
+    };
+
+    let completion: TaskCompletion;
+    try {
+      completion = await this.executeLoop(context, project.name, project.prdMarkdown);
+    } catch (error) {
+      this.recordFailure(task, attempt, session, agent, state, error);
+      throw error;
+    }
+
+    const finishedAttempt = this.options.store.finishTaskAttempt(attempt.id, {
+      status: 'succeeded',
+      usage: state.usage,
+      resultSummary: completion.summary,
+      evidence: state.evidence,
+      error: null,
+    });
+    const finishedSession = this.options.store.finishAgentSession(session.id, 'completed');
+    const finishedTask = this.options.store.setTaskStatus(taskId, 'succeeded');
+    this.options.store.setRunAgentStatus(agent.id, 'idle');
+
+    return {
+      task: finishedTask,
+      attempt: finishedAttempt,
+      session: finishedSession,
+      summary: completion.summary,
+      commit: state.commit,
+    };
+  }
+
+  private selectAgent(runId: string, task: RunTask, agentId?: string): RunAgentConfig {
+    const agents = this.options.store.listRunAgents(runId);
+    const candidate = agentId
+      ? agents.find((agent) => agent.id === agentId)
+      : agents.find((agent) => agent.role === task.role && agent.status === 'idle');
+    if (!candidate) {
+      throw conflict(
+        'AGENT_UNAVAILABLE',
+        `No idle agent is available for role ${task.role} in run ${runId}`,
+      );
+    }
+    if (candidate.role !== task.role) {
+      throw conflict(
+        'AGENT_ROLE_MISMATCH',
+        `Agent ${candidate.id} has role ${candidate.role}, not ${task.role}`,
+      );
+    }
+    if (candidate.status !== 'idle') {
+      throw conflict('AGENT_BUSY', `Agent ${candidate.id} is not idle`);
+    }
+    const config = this.options.store.getRunAgentConfig(runId, candidate.id);
+    if (!config) throw notFound('AGENT_NOT_FOUND', `Agent ${candidate.id} was not found`);
+    return config;
+  }
+
+  private async executeLoop(
+    context: LoopContext,
+    projectName: string,
+    prdMarkdown: string,
+  ): Promise<TaskCompletion> {
+    const dependencies = this.options.store
+      .listRunTasks(context.runId)
+      .filter((task) => context.task.dependsOn.includes(task.planTaskId));
+    const messages: InferenceMessage[] = [
+      { role: 'system', content: buildSystemPrompt(context.agent, context.worktree) },
+      {
+        role: 'user',
+        content: buildUserPrompt({
+          projectName,
+          prdMarkdown,
+          plan: context.plan,
+          task: context.task,
+          dependencies,
+        }),
+      },
+    ];
+
+    const maxTurns = Math.max(1, context.agent.maxTurns);
+    let noToolNudges = 0;
+    for (let turn = 0; turn < maxTurns; turn += 1) {
+      const startedAt = Date.now();
+      const response = await this.options.inference.chat({
+        messages,
+        tools: context.tools,
+        toolChoice: 'auto',
+      });
+      const durationMs = Date.now() - startedAt;
+      context.state.usage = addUsage(context.state.usage, response.usage);
+      this.options.store.appendUsage({
+        runId: context.runId,
+        agentId: context.agent.id,
+        taskId: context.task.id,
+        model: response.model,
+        usage: {
+          inputTokens: response.usage.inputTokens,
+          outputTokens: response.usage.outputTokens,
+          reasoningTokens: response.usage.reasoningTokens ?? 0,
+          cachedTokens: response.usage.cachedInputTokens ?? 0,
+          totalTokens: response.usage.totalTokens,
+        },
+        requestDurationMs: durationMs,
+      });
+      this.options.store.touchAgentSession(context.session.id);
+
+      messages.push({
+        role: 'assistant',
+        content: response.content,
+        toolCalls: response.toolCalls,
+      });
+
+      if (response.toolCalls.length === 0) {
+        if (noToolNudges >= MAX_NO_TOOL_NUDGES) {
+          throw new AppError(
+            422,
+            'AGENT_NO_TOOL_CALL',
+            'The agent returned no tool calls before completing the task',
+          );
+        }
+        noToolNudges += 1;
+        messages.push({
+          role: 'user',
+          content:
+            'You must call one of the provided tools. Continue the task with tool calls and finish with task.complete; do not reply with prose only.',
+        });
+        continue;
+      }
+
+      for (const call of response.toolCalls) {
+        const outcome = await this.executeTool(call, context);
+        messages.push({
+          role: 'tool',
+          name: call.name,
+          toolCallId: call.id,
+          content: serializeOutcome(outcome),
+        });
+        if (call.name === 'task.complete' && outcome.completion) {
+          return outcome.completion;
+        }
+      }
+    }
+
+    throw new AppError(
+      422,
+      'AGENT_MAX_TURNS',
+      `Agent ${context.agent.id} exceeded ${maxTurns} turns without completing the task`,
+    );
+  }
+
+  private async executeTool(call: InferenceToolCall, context: LoopContext): Promise<ToolOutcome> {
+    if (!context.tools.some((tool) => tool.function.name === call.name)) {
+      const outcome = { ok: false, error: `Tool not available: ${call.name}` };
+      this.recordToolOutcome(call, context, outcome);
+      return outcome;
+    }
+    if (call.argumentsError) {
+      const outcome = { ok: false, error: `Invalid tool arguments: ${call.argumentsError}` };
+      this.recordToolOutcome(call, context, outcome);
+      return outcome;
+    }
+
+    let outcome: ToolOutcome;
+    try {
+      outcome = await this.dispatchTool(call, context);
+    } catch (error) {
+      outcome = { ok: false, error: errorMessage(error) };
+    }
+
+    this.recordToolOutcome(call, context, outcome);
+    return outcome;
+  }
+
+  private recordToolOutcome(
+    call: InferenceToolCall,
+    context: LoopContext,
+    outcome: ToolOutcome,
+  ): void {
+    this.options.store.appendTaskEvidence({
+      taskId: context.task.id,
+      taskAttemptId: context.attempt.id,
+      kind: 'tool',
+      summary: `${call.name} ${outcome.ok ? 'ok' : 'failed'}`,
+      payload: {
+        name: call.name,
+        arguments: call.arguments,
+        ok: outcome.ok,
+        error: outcome.error ?? null,
+        output: outcome.output === undefined ? null : truncate(outcome.output),
+      },
+    });
+    context.state.evidence.push({
+      tool: call.name,
+      ok: outcome.ok,
+      error: outcome.error ?? null,
+    });
+
+    if (outcome.test) {
+      this.options.store.appendTaskEvidence({
+        taskId: context.task.id,
+        taskAttemptId: context.attempt.id,
+        kind: 'test',
+        summary: `${outcome.test.command} exited ${outcome.test.exitCode}`,
+        payload: {
+          command: outcome.test.command,
+          exitCode: outcome.test.exitCode,
+          stdout: truncate(outcome.test.stdout),
+          stderr: truncate(outcome.test.stderr),
+        },
+      });
+    }
+    if (outcome.commit) {
+      context.state.commit = outcome.commit;
+      this.options.store.appendTaskEvidence({
+        taskId: context.task.id,
+        taskAttemptId: context.attempt.id,
+        kind: 'commit',
+        summary: `Committed ${outcome.commit}`,
+        payload: { commit: outcome.commit },
+      });
+    }
+    if (outcome.completion) {
+      this.options.store.appendTaskEvidence({
+        taskId: context.task.id,
+        taskAttemptId: context.attempt.id,
+        kind: 'summary',
+        summary: outcome.completion.summary,
+        payload: outcome.completion,
+      });
+    }
+  }
+
+  private async dispatchTool(call: InferenceToolCall, context: LoopContext): Promise<ToolOutcome> {
+    switch (call.name) {
+      case 'repo.read':
+        return this.repoRead(context.worktree, call.arguments);
+      case 'repo.write':
+        return this.repoWrite(context.worktree, call.arguments);
+      case 'git.status':
+        return this.gitStatus(context.worktree);
+      case 'git.diff':
+        return this.gitDiff(context.worktree);
+      case 'git.commit':
+        return this.gitCommit(context.worktree, call.arguments);
+      case 'tests.run':
+        return this.runCommand(context.worktree, call.arguments, 'tests.run');
+      case 'shell':
+        return this.runCommand(context.worktree, call.arguments, 'shell');
+      case 'task.complete':
+        return this.completeTask(context.task, call.arguments);
+      default:
+        return { ok: false, error: `Unknown tool: ${call.name}` };
+    }
+  }
+
+  private async repoRead(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
+    const parsed = repoReadArguments.safeParse(rawArguments);
+    if (!parsed.success) return { ok: false, error: 'repo.read requires a relative path' };
+    const path = normalizeRelativePath(parsed.data.path);
+    const script = [
+      'set -e',
+      `base=$(cd ${shellQuote(worktree.path)} && pwd -P)`,
+      `target=$(cd ${shellQuote(worktree.path)} && realpath -q -- ${shellQuote(path)})`,
+      `case "$target" in "$base"/*) ;; *) echo PATH_ESCAPE; exit 5 ;; esac`,
+      'cat "$target"',
+    ].join('\n');
+    const result = await this.options.vm.run(script, { timeoutMs: TOOL_TIMEOUT_MS });
+    if (result.exitCode !== 0) {
+      return {
+        ok: false,
+        error:
+          result.stdout.trim() || result.stderr.trim() || `read failed with ${result.exitCode}`,
+      };
+    }
+    return { ok: true, output: result.stdout };
+  }
+
+  private async repoWrite(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
+    const parsed = repoWriteArguments.safeParse(rawArguments);
+    if (!parsed.success) {
+      return { ok: false, error: 'repo.write requires a relative path and string content' };
+    }
+    const path = normalizeRelativePath(parsed.data.path);
+    const script = [
+      'set -e',
+      `base=$(cd ${shellQuote(worktree.path)} && pwd -P)`,
+      `target="$base"/${shellQuote(path)}`,
+      'parent=$(dirname "$target")',
+      `if [ ! -d "$parent" ]; then echo PATH_PARENT_MISSING; exit 4; fi`,
+      `resolved=$(cd "$parent" && pwd -P)`,
+      `case "$resolved" in "$base"|"$base"/*) ;; *) echo PATH_ESCAPE; exit 5 ;; esac`,
+      `if [ -L "$target" ]; then echo PATH_SYMLINK; exit 6; fi`,
+      `printf '%s' ${shellQuote(parsed.data.content)} > "$target"`,
+    ].join('\n');
+    const result = await this.options.vm.run(script, { timeoutMs: TOOL_TIMEOUT_MS });
+    if (result.exitCode !== 0) {
+      return {
+        ok: false,
+        error:
+          result.stdout.trim() || result.stderr.trim() || `write failed with ${result.exitCode}`,
+      };
+    }
+    return { ok: true, output: `Wrote ${path}` };
+  }
+
+  private async gitStatus(worktree: RunWorktree): Promise<ToolOutcome> {
+    const result = await this.options.vm.run(
+      `cd ${shellQuote(worktree.path)} && git status --porcelain`,
+      { timeoutMs: TOOL_TIMEOUT_MS },
+    );
+    if (result.exitCode !== 0) {
+      return { ok: false, error: result.stderr.trim() || 'git status failed' };
+    }
+    return { ok: true, output: result.stdout || '(clean)' };
+  }
+
+  private async gitDiff(worktree: RunWorktree): Promise<ToolOutcome> {
+    const result = await this.options.vm.run(
+      `cd ${shellQuote(worktree.path)} && git diff HEAD -- .`,
+      { timeoutMs: TOOL_TIMEOUT_MS },
+    );
+    if (result.exitCode !== 0) {
+      return { ok: false, error: result.stderr.trim() || 'git diff failed' };
+    }
+    return { ok: true, output: result.stdout || '(no changes)' };
+  }
+
+  private async gitCommit(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
+    const parsed = gitCommitArguments.safeParse(rawArguments);
+    if (!parsed.success) return { ok: false, error: 'git.commit requires a commit message' };
+    const script = [
+      'set -e',
+      `cd ${shellQuote(worktree.path)}`,
+      'git add -A',
+      'if git diff --cached --quiet; then echo NOTHING_TO_COMMIT; exit 7; fi',
+      `git commit -m ${shellQuote(parsed.data.message)}`,
+      'git rev-parse HEAD',
+    ].join('\n');
+    const result = await this.options.vm.run(script, { timeoutMs: TOOL_TIMEOUT_MS });
+    const commit = result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .at(-1);
+    if (result.exitCode !== 0 || !commit || !COMMIT_PATTERN.test(commit)) {
+      return {
+        ok: false,
+        error:
+          result.stdout.trim() || result.stderr.trim() || `commit failed with ${result.exitCode}`,
+      };
+    }
+    return { ok: true, commit, output: `Committed ${commit}` };
+  }
+
+  private async runCommand(
+    worktree: RunWorktree,
+    rawArguments: unknown,
+    toolName: string,
+  ): Promise<ToolOutcome> {
+    const parsed = commandArguments.safeParse(rawArguments);
+    if (!parsed.success) return { ok: false, error: `${toolName} requires a command` };
+    if (isForbiddenCommand(parsed.data.command)) {
+      return {
+        ok: false,
+        error: `COMMAND_BLOCKED: ${toolName} refuses destructive or integration commands`,
+      };
+    }
+    const result = await this.options.vm.run(
+      `cd ${shellQuote(worktree.path)} && ${parsed.data.command}`,
+      { timeoutMs: TOOL_TIMEOUT_MS },
+    );
+    const outcome: ToolOutcome = {
+      ok: result.exitCode === 0,
+      output: result.stdout,
+      error: result.stderr || undefined,
+      exitCode: result.exitCode,
+    };
+    if (toolName === 'tests.run') {
+      outcome.test = {
+        command: parsed.data.command,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      };
+    }
+    return outcome;
+  }
+
+  private completeTask(task: RunTask, rawArguments: unknown): ToolOutcome {
+    const parsed = completionSchema.safeParse(rawArguments);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: `task.complete payload is invalid: ${parsed.error.issues
+          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+          .join('; ')}`,
+      };
+    }
+    const reported = new Set(
+      parsed.data.acceptanceCriteria.map((item) => normalizeCriterion(item.criterion)),
+    );
+    const missing = task.acceptanceCriteria.filter(
+      (criterion) => !reported.has(normalizeCriterion(criterion)),
+    );
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        error: `Missing acceptance-criteria evidence: ${missing.join('; ')}`,
+      };
+    }
+    return { ok: true, completion: parsed.data };
+  }
+
+  private recordFailure(
+    task: RunTask,
+    attempt: TaskAttempt,
+    session: AgentSession,
+    agent: RunAgentConfig,
+    state: RuntimeState,
+    error: unknown,
+  ): void {
+    const message = errorMessage(error);
+    this.options.store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: attempt.id,
+      kind: 'error',
+      summary: message,
+      payload: { error: message },
+    });
+    this.options.store.finishTaskAttempt(attempt.id, {
+      status: 'failed',
+      usage: state.usage,
+      resultSummary: null,
+      evidence: state.evidence,
+      error: message,
+    });
+    this.options.store.finishAgentSession(session.id, 'failed');
+    this.options.store.setTaskStatus(task.id, 'failed', message);
+    this.options.store.setRunAgentStatus(agent.id, 'idle');
+  }
+}

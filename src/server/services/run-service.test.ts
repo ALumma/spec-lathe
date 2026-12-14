@@ -2,10 +2,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import type { RunWorkspace } from '../../shared/types';
+import type { PlanContent } from '../../shared/plan';
+import type { RunWorkspace, RunWorktree } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
-import { RunService } from './run-service';
+import { RunService, type RunWorktreeProvisioner } from './run-service';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function templateMarkdown(options: {
@@ -51,6 +52,64 @@ class FakeProvisioner implements RunWorkspaceProvisioner {
       updatedAt: '2026-12-13T00:00:00.000Z',
     };
   }
+}
+
+class FakeWorktrees implements RunWorktreeProvisioner {
+  readonly provisioned: string[] = [];
+  failure: Error | null = null;
+  onProvision: ((runId: string) => void) | null = null;
+
+  async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
+    if (this.failure) throw this.failure;
+    this.provisioned.push(runId);
+    this.onProvision?.(runId);
+    return {
+      id: 'worktree-1',
+      runId,
+      runWorkspaceId: 'workspace-1',
+      taskId: null,
+      branch: `spec-lathe/run-${runId.slice(0, 8)}/integration`,
+      path: `/Users/admin/spec-lathe/runs/${runId}/integration`,
+      baseCommit: 'a'.repeat(40),
+      status: 'ready',
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: '2026-12-13T00:00:00.000Z',
+    };
+  }
+}
+
+function plan(): PlanContent {
+  return {
+    summary: 'Build the intake flow.',
+    designMarkdown: '# Design',
+    integrationPolicy: 'auto-merge',
+    requirements: [
+      { id: 'R-1', title: 'Persist a project', source: 'PRD §1', disposition: 'planned' },
+      { id: 'R-2', title: 'Verify the flow', source: 'PRD §2', disposition: 'planned' },
+    ],
+    tasks: [
+      {
+        id: 'T-1',
+        title: 'Implement intake',
+        description: 'Persist the project.',
+        role: 'worker',
+        requirementIds: ['R-1'],
+        dependsOn: [],
+        acceptanceCriteria: ['The project can be fetched'],
+        fileScopes: ['src/server'],
+      },
+      {
+        id: 'T-2',
+        title: 'Verify intake',
+        description: 'Review the flow.',
+        role: 'reviewer',
+        requirementIds: ['R-2'],
+        dependsOn: ['T-1'],
+        acceptanceCriteria: ['The flow is verified'],
+        fileScopes: [],
+      },
+    ],
+  };
 }
 
 describe('RunService repository credential gate', () => {
@@ -99,6 +158,21 @@ describe('RunService repository credential gate', () => {
       baseBranch: 'main',
       repoAccess: 'write',
     });
+  }
+
+  async function createApprovedRun(target: RunService): Promise<string> {
+    const project = target.createProject({
+      name: 'Execution project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await target.createRun(project.id, { worker: 1, reviewer: 1 });
+    await target.startRun(created.run.id);
+    target.submitPlan(created.run.id, plan());
+    target.approvePlan(created.run.id);
+    return created.run.id;
   }
 
   it('provisions a workspace before starting a run', async () => {
@@ -253,5 +327,49 @@ describe('RunService repository credential gate', () => {
       repoAccess: 'write',
       credentialRef: credential.id,
     });
+  });
+
+  it('creates the integration worktree before starting execution', async () => {
+    const worktrees = new FakeWorktrees();
+    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);
+    const runId = await createApprovedRun(withWorktrees);
+
+    const run = await withWorktrees.startExecution(runId);
+
+    expect(worktrees.provisioned).toEqual([runId]);
+    expect(run.status).toBe('executing');
+    expect(store.listRunTasks(runId)).toHaveLength(2);
+  });
+
+  it('leaves the run approved when integration worktree creation fails', async () => {
+    const worktrees = new FakeWorktrees();
+    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);
+    const runId = await createApprovedRun(withWorktrees);
+    worktrees.failure = new Error('worktree unavailable');
+
+    await expect(withWorktrees.startExecution(runId)).rejects.toThrow('worktree unavailable');
+
+    expect(store.getRun(runId)?.status).toBe('approved');
+    expect(store.listRunTasks(runId)).toHaveLength(0);
+    expect(store.listEvents(runId).some((event) => event.type === 'run.execution_started')).toBe(
+      false,
+    );
+  });
+
+  it('rejects an execution start that loses the status race', async () => {
+    const worktrees = new FakeWorktrees();
+    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);
+    const runId = await createApprovedRun(withWorktrees);
+    worktrees.onProvision = () => {
+      const plan = store.getPlan(runId);
+      if (plan) store.startExecution(runId, plan);
+    };
+
+    await expect(withWorktrees.startExecution(runId)).rejects.toMatchObject({
+      code: 'RUN_STATE_CHANGED',
+    });
+
+    expect(store.getRun(runId)?.status).toBe('executing');
+    expect(store.listRunTasks(runId)).toHaveLength(2);
   });
 });

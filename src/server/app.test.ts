@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../shared/plan';
+import type { RunWorktree } from '../shared/types';
 import { buildApp } from './app';
 import type { RepoCredentialService } from './services/repo-credential-service';
 import type { VmService } from './vm/service';
@@ -389,6 +390,47 @@ describe('control-plane API', () => {
       if (first) await first.close();
       if (second) await second.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('creates the integration worktree when execution starts', async () => {
+    const worktrees = {
+      calls: [] as string[],
+      async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
+        this.calls.push(runId);
+        return {
+          id: 'worktree-1',
+          runId,
+          runWorkspaceId: 'workspace-1',
+          taskId: null,
+          branch: `spec-lathe/run-${runId.slice(0, 12)}/integration`,
+          path: `/Users/admin/spec-lathe/runs/${runId}/integration`,
+          baseCommit: 'a'.repeat(40),
+          status: 'ready',
+          createdAt: '2026-12-13T00:00:00.000Z',
+          updatedAt: '2026-12-13T00:00:00.000Z',
+        };
+      },
+    };
+    const configured = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      worktreeService: worktrees,
+    });
+    await configured.ready();
+
+    try {
+      const runId = await createApprovedRun(configured, 'Worktree project');
+      const started = await configured.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/execution/start`,
+      });
+      expect(started.statusCode).toBe(200);
+      expect(started.json().run.status).toBe('executing');
+      expect(worktrees.calls).toEqual([runId]);
+    } finally {
+      await configured.close();
     }
   });
 

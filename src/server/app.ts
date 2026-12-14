@@ -12,8 +12,9 @@ import { registerApi } from './routes';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
 import { SshRepositoryInspector, type RepositoryInspector } from './services/repository-inspector';
-import { RunService } from './services/run-service';
+import { RunService, type RunWorktreeProvisioner } from './services/run-service';
 import { RunWorkspaceService } from './services/run-workspace-service';
+import { WorktreeService } from './services/worktree-service';
 import { NodeCommandRunner } from './vm/command-runner';
 import { SshVmCommandExecutor } from './vm/command-executor';
 import type { VmConfig } from './vm/config';
@@ -31,6 +32,7 @@ export interface BuildAppOptions {
   vmService?: VmService;
   repoCredentialService?: RepoCredentialService;
   runWorkspaceService?: RunWorkspaceService;
+  worktreeService?: RunWorktreeProvisioner;
   repositoryInspector?: RepositoryInspector;
 }
 
@@ -78,7 +80,22 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
-  const service = new RunService(store, options.agentsDir, 8, runWorkspaceService ?? undefined);
+  const worktreeService =
+    options.worktreeService ??
+    (vmCommandExecutor && options.vmConfig
+      ? new WorktreeService({
+          store,
+          vm: vmCommandExecutor,
+          workspaceRoot: options.vmConfig.workspaceRoot,
+        })
+      : null);
+  const service = new RunService(
+    store,
+    options.agentsDir,
+    8,
+    runWorkspaceService ?? undefined,
+    worktreeService ?? undefined,
+  );
   const repositoryInspector =
     options.repositoryInspector ??
     (vmCommandExecutor && options.vmConfig

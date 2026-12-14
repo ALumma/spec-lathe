@@ -5,12 +5,15 @@ import type { AgentStatus, RunStatus, TaskStatus } from '../../shared/status';
 import { ACTIVE_RUN_STATUSES } from '../../shared/status';
 import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
+  AgentSession,
+  AgentSessionStatus,
   PlannerMessage,
   PlannerMessageRole,
   Project,
   RepoCredential,
   Run,
   RunAgent,
+  RunAgentConfig,
   RunEvent,
   RunRepositorySnapshot,
   RunTask,
@@ -18,10 +21,16 @@ import type {
   RunWorktreeStatus,
   RunWorkspace,
   RunWorkspaceCloneStatus,
+  TaskAttempt,
+  TaskAttemptStatus,
+  TaskEvidence,
+  TaskUsage,
+  UsageLedgerEntry,
 } from '../../shared/types';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../../shared/repository';
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
+import { conflict } from '../errors';
 
 interface ProjectRow {
   id: string;
@@ -141,6 +150,55 @@ interface RunWorktreeRow {
   status: RunWorktreeStatus;
   created_at: string;
   updated_at: string;
+}
+
+interface TaskAttemptRow {
+  id: number;
+  task_id: string;
+  attempt_number: number;
+  agent_id: string | null;
+  status: TaskAttemptStatus;
+  started_at: string | null;
+  ended_at: string | null;
+  inference_usage_json: string;
+  result_summary: string | null;
+  evidence_json: string;
+  error: string | null;
+}
+
+interface AgentSessionRow {
+  id: string;
+  agent_id: string;
+  task_id: string | null;
+  status: AgentSessionStatus;
+  started_at: string;
+  stopped_at: string | null;
+  last_activity_at: string | null;
+}
+
+interface UsageLedgerRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  model: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  request_duration_ms: number | null;
+  created_at: string;
+}
+
+interface TaskEvidenceRow {
+  id: number;
+  task_id: string;
+  task_attempt_id: number | null;
+  kind: string;
+  summary: string | null;
+  payload_json: string;
+  created_at: string;
 }
 
 interface TaskRow {
@@ -334,6 +392,71 @@ function mapRunWorktree(row: RunWorktreeRow): RunWorktree {
   };
 }
 
+function mapTaskAttempt(row: TaskAttemptRow): TaskAttempt {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    attemptNumber: row.attempt_number,
+    agentId: row.agent_id,
+    status: row.status,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    inferenceUsage: JSON.parse(row.inference_usage_json) as TaskUsage,
+    resultSummary: row.result_summary,
+    evidence: JSON.parse(row.evidence_json) as unknown[],
+    error: row.error,
+  };
+}
+
+function mapAgentSession(row: AgentSessionRow): AgentSession {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    status: row.status,
+    startedAt: row.started_at,
+    stoppedAt: row.stopped_at,
+    lastActivityAt: row.last_activity_at,
+  };
+}
+
+function mapUsageLedger(row: UsageLedgerRow): UsageLedgerEntry {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    model: row.model,
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+    reasoningTokens: row.reasoning_tokens,
+    cachedTokens: row.cached_tokens,
+    totalTokens: row.total_tokens,
+    requestDurationMs: row.request_duration_ms,
+    createdAt: row.created_at,
+  };
+}
+
+function mapTaskEvidence(row: TaskEvidenceRow): TaskEvidence {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    taskAttemptId: row.task_attempt_id,
+    kind: row.kind,
+    summary: row.summary,
+    payload: JSON.parse(row.payload_json) as unknown,
+    createdAt: row.created_at,
+  };
+}
+
+export const EMPTY_TASK_USAGE: TaskUsage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  reasoningTokens: 0,
+  cachedTokens: 0,
+  totalTokens: 0,
+};
+
 export class Store {
   constructor(readonly db: DatabaseConnection) {}
 
@@ -498,6 +621,28 @@ export class Store {
     return row?.system_prompt ?? null;
   }
 
+  getRunAgentConfig(runId: string, agentId: string): RunAgentConfig | null {
+    const row = this.db
+      .prepare('SELECT * FROM run_agents WHERE run_id = ? AND id = ?')
+      .get(runId, agentId) as RunAgentRow | undefined;
+    if (!row) return null;
+    return {
+      ...mapAgent(row),
+      systemPrompt: row.system_prompt,
+      tools: JSON.parse(row.tools_json) as string[],
+      permissions: JSON.parse(row.permissions_json) as string[],
+      maxTurns: row.max_turns,
+    };
+  }
+
+  setRunAgentStatus(agentId: string, status: AgentStatus): RunAgent {
+    this.db.prepare('UPDATE run_agents SET status = ? WHERE id = ?').run(status, agentId);
+    const row = this.db.prepare('SELECT * FROM run_agents WHERE id = ?').get(agentId) as
+      RunAgentRow | undefined;
+    if (!row) throw new Error('Run agent not found after status update');
+    return mapAgent(row);
+  }
+
   listPlannerMessages(runId: string): PlannerMessage[] {
     const rows = this.db
       .prepare('SELECT * FROM planner_messages WHERE run_id = ? ORDER BY id ASC')
@@ -607,10 +752,11 @@ export class Store {
 
   /**
    * Materializes the approved plan into durable task rows and moves the run
-   * into execution. The insert is idempotent so a stopped and resumed run
-   * does not duplicate tasks or forget per-task progress.
+   * into execution. The run update is a compare-and-set on `approved`, so a
+   * concurrent start cannot double-flip the run or duplicate events. Returns
+   * null when another caller already transitioned it.
    */
-  startExecution(runId: string, plan: Plan): Run {
+  startExecution(runId: string, plan: Plan): Run | null {
     const timestamp = now();
     const insertTask = this.db.prepare(
       `INSERT INTO tasks (
@@ -621,10 +767,13 @@ export class Store {
       ON CONFLICT(run_id, plan_task_id) DO NOTHING`,
     );
     const updateRun = this.db.prepare(
-      `UPDATE runs SET status = 'executing', updated_at = ? WHERE id = ?`,
+      `UPDATE runs SET status = 'executing', updated_at = ?
+       WHERE id = ? AND status = 'approved'`,
     );
 
-    this.db.transaction(() => {
+    const started = this.db.transaction(() => {
+      const result = updateRun.run(timestamp, runId);
+      if (result.changes === 0) return false;
       for (const task of plan.tasks) {
         insertTask.run(
           randomUUID(),
@@ -643,9 +792,10 @@ export class Store {
           timestamp,
         );
       }
-      updateRun.run(timestamp, runId);
+      return true;
     })();
 
+    if (!started) return null;
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after execution start');
     return run;
@@ -751,6 +901,234 @@ export class Store {
       )
       .run(now(), runId, branch);
     return this.getRunWorktree(runId, branch);
+  }
+
+  getTaskAttempt(id: number): TaskAttempt | null {
+    const row = this.db.prepare('SELECT * FROM task_attempts WHERE id = ?').get(id) as
+      TaskAttemptRow | undefined;
+    return row ? mapTaskAttempt(row) : null;
+  }
+
+  listTaskAttempts(taskId: string): TaskAttempt[] {
+    const rows = this.db
+      .prepare('SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt_number ASC')
+      .all(taskId) as TaskAttemptRow[];
+    return rows.map(mapTaskAttempt);
+  }
+
+  listTaskEvidence(taskId: string): TaskEvidence[] {
+    const rows = this.db
+      .prepare('SELECT * FROM task_evidence WHERE task_id = ? ORDER BY id ASC')
+      .all(taskId) as TaskEvidenceRow[];
+    return rows.map(mapTaskEvidence);
+  }
+
+  listUsageLedger(runId: string): UsageLedgerEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM usage_ledger WHERE run_id = ? ORDER BY id ASC')
+      .all(runId) as UsageLedgerRow[];
+    return rows.map(mapUsageLedger);
+  }
+
+  /**
+   * Atomically claims a task and an idle agent. The task status/attempt guard
+   * prevents double dispatch, and the agent guard prevents two tasks from
+   * claiming the same idle agent.
+   */
+  createTaskAttempt(input: { taskId: string; agentId: string }): TaskAttempt {
+    const timestamp = now();
+    let attemptId = 0;
+
+    this.db.transaction(() => {
+      const task = this.db
+        .prepare('SELECT attempt_count, status FROM tasks WHERE id = ?')
+        .get(input.taskId) as { attempt_count: number; status: TaskStatus } | undefined;
+      if (!task || (task.status !== 'queued' && task.status !== 'failed')) {
+        throw conflict(
+          'TASK_NOT_RUNNABLE',
+          `Task ${input.taskId} is not queued or failed and cannot be claimed`,
+        );
+      }
+
+      const attemptNumber = task.attempt_count + 1;
+      const taskClaim = this.db
+        .prepare(
+          `UPDATE tasks
+           SET attempt_count = ?, status = 'running', assigned_agent_id = ?,
+               error = NULL, updated_at = ?
+           WHERE id = ? AND status IN ('queued', 'failed') AND attempt_count = ?`,
+        )
+        .run(attemptNumber, input.agentId, timestamp, input.taskId, task.attempt_count);
+      if (taskClaim.changes === 0) {
+        throw conflict('TASK_NOT_RUNNABLE', `Task ${input.taskId} was claimed by another runtime`);
+      }
+
+      const agentClaim = this.db
+        .prepare(`UPDATE run_agents SET status = 'running' WHERE id = ? AND status = 'idle'`)
+        .run(input.agentId);
+      if (agentClaim.changes === 0) {
+        throw conflict('AGENT_BUSY', `Agent ${input.agentId} is no longer idle`);
+      }
+
+      const result = this.db
+        .prepare(
+          `INSERT INTO task_attempts (
+            task_id, attempt_number, agent_id, status, started_at, inference_usage_json, evidence_json
+          ) VALUES (?, ?, ?, 'running', ?, ?, ?)`,
+        )
+        .run(
+          input.taskId,
+          attemptNumber,
+          input.agentId,
+          timestamp,
+          JSON.stringify(EMPTY_TASK_USAGE),
+          JSON.stringify([]),
+        );
+      attemptId = Number(result.lastInsertRowid);
+    })();
+
+    const attempt = this.getTaskAttempt(attemptId);
+    if (!attempt) throw new Error('Task attempt insert failed');
+    return attempt;
+  }
+
+  finishTaskAttempt(
+    id: number,
+    input: {
+      status: TaskAttemptStatus;
+      usage: TaskUsage;
+      resultSummary: string | null;
+      evidence: unknown[];
+      error: string | null;
+    },
+  ): TaskAttempt {
+    this.db
+      .prepare(
+        `UPDATE task_attempts
+         SET status = ?, ended_at = ?, inference_usage_json = ?, result_summary = ?,
+             evidence_json = ?, error = ?
+         WHERE id = ?`,
+      )
+      .run(
+        input.status,
+        now(),
+        JSON.stringify(input.usage),
+        input.resultSummary,
+        JSON.stringify(input.evidence),
+        input.error,
+        id,
+      );
+    const attempt = this.getTaskAttempt(id);
+    if (!attempt) throw new Error('Task attempt not found after update');
+    return attempt;
+  }
+
+  startAgentSession(input: { agentId: string; taskId: string | null }): AgentSession {
+    const id = randomUUID();
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (id, agent_id, task_id, status, started_at, last_activity_at)
+         VALUES (?, ?, ?, 'running', ?, ?)`,
+      )
+      .run(id, input.agentId, input.taskId, timestamp, timestamp);
+    const session = this.getAgentSession(id);
+    if (!session) throw new Error('Agent session insert failed');
+    return session;
+  }
+
+  getAgentSession(id: string): AgentSession | null {
+    const row = this.db.prepare('SELECT * FROM agent_sessions WHERE id = ?').get(id) as
+      AgentSessionRow | undefined;
+    return row ? mapAgentSession(row) : null;
+  }
+
+  touchAgentSession(id: string): void {
+    this.db.prepare('UPDATE agent_sessions SET last_activity_at = ? WHERE id = ?').run(now(), id);
+  }
+
+  finishAgentSession(id: string, status: AgentSessionStatus): AgentSession {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `UPDATE agent_sessions SET status = ?, stopped_at = ?, last_activity_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, timestamp, timestamp, id);
+    const session = this.getAgentSession(id);
+    if (!session) throw new Error('Agent session not found after update');
+    return session;
+  }
+
+  appendUsage(input: {
+    runId: string;
+    agentId: string | null;
+    taskId: string | null;
+    model: string | null;
+    usage: TaskUsage;
+    requestDurationMs: number | null;
+  }): UsageLedgerEntry {
+    const result = this.db
+      .prepare(
+        `INSERT INTO usage_ledger (
+          run_id, agent_id, task_id, model, input_tokens, output_tokens, reasoning_tokens,
+          cached_tokens, total_tokens, request_duration_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId,
+        input.taskId,
+        input.model,
+        input.usage.inputTokens,
+        input.usage.outputTokens,
+        input.usage.reasoningTokens,
+        input.usage.cachedTokens,
+        input.usage.totalTokens,
+        input.requestDurationMs,
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM usage_ledger WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as UsageLedgerRow | undefined;
+    if (!row) throw new Error('Usage ledger insert failed');
+    return mapUsageLedger(row);
+  }
+
+  appendTaskEvidence(input: {
+    taskId: string;
+    taskAttemptId: number | null;
+    kind: string;
+    summary: string | null;
+    payload: unknown;
+  }): TaskEvidence {
+    const result = this.db
+      .prepare(
+        `INSERT INTO task_evidence (task_id, task_attempt_id, kind, summary, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId,
+        input.taskAttemptId,
+        input.kind,
+        input.summary,
+        JSON.stringify(input.payload ?? null),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM task_evidence WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as TaskEvidenceRow | undefined;
+    if (!row) throw new Error('Task evidence insert failed');
+    return mapTaskEvidence(row);
+  }
+
+  setTaskStatus(taskId: string, status: TaskStatus, error: string | null = null): RunTask {
+    this.db
+      .prepare('UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?')
+      .run(status, error, now(), taskId);
+    const task = this.getTask(taskId);
+    if (!task) throw new Error('Task not found after status update');
+    return task;
   }
 
   getRepoCredential(projectId: string, kind: RepoCredentialKind): RepoCredential | null {

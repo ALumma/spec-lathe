@@ -187,6 +187,6 @@ export async function registerApi(
 
   app.post('/runs/:id/execution/start', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
-    return { run: service.startExecution(id) };
+    return { run: await service.startExecution(id) };
   });
 }
