@@ -70,6 +70,8 @@ export interface RunAgent {
 
 export type RunWorkspaceCloneStatus = 'pending' | 'cloning' | 'ready' | 'error';
 
+export type RunWorktreeStatus = 'creating' | 'ready' | 'error';
+
 export interface RunWorkspace {
   id: string;
   runId: string;
@@ -79,6 +81,19 @@ export interface RunWorkspace {
   baseCommit: string | null;
   vmWorkspacePath: string;
   cloneStatus: RunWorkspaceCloneStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RunWorktree {
+  id: string;
+  runId: string;
+  runWorkspaceId: string;
+  taskId: string | null;
+  branch: string;
+  path: string;
+  baseCommit: string | null;
+  status: RunWorktreeStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -140,6 +155,7 @@ export interface RunDetail {
   plan: Plan | null;
   workspace: RunWorkspace | null;
   tasks: RunTask[];
+  worktrees: RunWorktree[];
   messages: PlannerMessage[];
   events: RunEvent[];
 }
