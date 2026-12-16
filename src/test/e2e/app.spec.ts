@@ -138,6 +138,9 @@ test('manual plan import, approval, and stop flow', async ({ page }) => {
   await page.getByRole('button', { name: 'Approve design' }).click();
   await expect(page.locator('.run-header h2')).toHaveText('Approved');
 
+  await page.getByRole('button', { name: 'Start execution' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Executing');
+
   await page.getByRole('button', { name: 'Stop run' }).click();
   await expect(page.locator('.run-header h2')).toHaveText('Stopped');
 });

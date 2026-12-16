@@ -52,6 +52,7 @@ class FakeInferenceClient implements InferenceClient {
   readonly defaultModel = 'fake-model';
   readonly requests: InferenceChatRequest[] = [];
   readonly responses: InferenceChatResponse[] = [];
+  onChat: ((request: InferenceChatRequest) => void) | null = null;
 
   async health(): Promise<InferenceHealth> {
     return { status: 'ok', model: this.defaultModel };
@@ -63,6 +64,7 @@ class FakeInferenceClient implements InferenceClient {
 
   async chat(request: InferenceChatRequest): Promise<InferenceChatResponse> {
     this.requests.push(request);
+    this.onChat?.(request);
     const response = this.responses.shift();
     if (!response) throw new Error('No fake inference response queued');
     return response;
@@ -385,6 +387,38 @@ describe('AgentRuntime', () => {
     expect(store.listTaskAttempts(task.id)[0]?.status).toBe('failed');
     expect(store.getRunAgentConfig(run.id, agent.id)?.status).toBe('idle');
     expect(store.listTaskEvidence(task.id).some((entry) => entry.kind === 'error')).toBe(true);
+  });
+
+  it('treats a user stop as a stoppable attempt rather than a failure', async () => {
+    const { run, task, agent, runtime } = await createRun();
+    inference.responses.push(
+      response([{ name: 'git.status', args: {} }]),
+      response([{ name: 'git.status', args: {} }]),
+    );
+    inference.onChat = () => {
+      if (inference.requests.length === 2) store.stopRun(run.id);
+    };
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'RUN_STOPPED',
+    });
+
+    expect(store.getTask(task.id)).toMatchObject({
+      status: 'queued',
+      error: null,
+      attemptCount: 1,
+    });
+    expect(store.countFailedTaskAttempts(task.id)).toBe(0);
+    const attempt = store.listTaskAttempts(task.id)[0]!;
+    expect(attempt.status).toBe('stopped');
+    expect(attempt.error).toBe('Execution stopped by user');
+    const session = db
+      .prepare('SELECT status FROM agent_sessions WHERE task_id = ?')
+      .get(task.id) as { status: string };
+    expect(session.status).toBe('stopped');
+    expect(store.getRunAgentConfig(run.id, agent.id)?.status).toBe('idle');
+    expect(store.listEvents(run.id).some((event) => event.type === 'run.task.stopped')).toBe(true);
+    expect(store.listTaskEvidence(task.id).some((entry) => entry.kind === 'stopped')).toBe(true);
   });
 
   it('atomically claims tasks and idle agents', async () => {

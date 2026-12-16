@@ -767,7 +767,7 @@ export class Store {
       ON CONFLICT(run_id, plan_task_id) DO NOTHING`,
     );
     const updateRun = this.db.prepare(
-      `UPDATE runs SET status = 'executing', updated_at = ?
+      `UPDATE runs SET status = 'executing', error = NULL, updated_at = ?
        WHERE id = ? AND status = 'approved'`,
     );
 
@@ -914,6 +914,15 @@ export class Store {
       .prepare('SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt_number ASC')
       .all(taskId) as TaskAttemptRow[];
     return rows.map(mapTaskAttempt);
+  }
+
+  countFailedTaskAttempts(taskId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM task_attempts WHERE task_id = ? AND status = 'failed'`,
+      )
+      .get(taskId) as { count: number };
+    return row.count;
   }
 
   listTaskEvidence(taskId: string): TaskEvidence[] {
@@ -1129,6 +1138,125 @@ export class Store {
     const task = this.getTask(taskId);
     if (!task) throw new Error('Task not found after status update');
     return task;
+  }
+
+  /**
+   * Compare-and-set run status transition. Returns null when the run is no
+   * longer in `fromStatus`, so a late scheduler completion cannot overwrite a
+   * user stop or another transition.
+   */
+  setRunStatus(
+    runId: string,
+    status: RunStatus,
+    input: { fromStatus: RunStatus; error?: string | null },
+  ): Run | null {
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `UPDATE runs SET status = ?, error = ?, updated_at = ?
+         WHERE id = ? AND status = ?`,
+      )
+      .run(status, input.error ?? null, timestamp, runId, input.fromStatus);
+    if (result.changes === 0) return null;
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after status update');
+    return run;
+  }
+
+  /**
+   * Resets rows left running by a server crash. Interrupted tasks become
+   * queued for retry when attempts remain, otherwise failed. The run returns
+   * to approved so a user must explicitly restart execution; startup does not
+   * silently resume paid inference work.
+   */
+  reconcileInterruptedRuns(): {
+    runs: number;
+    tasks: number;
+    attempts: number;
+    sessions: number;
+    agents: number;
+  } {
+    const runs = this.db.prepare(`SELECT id FROM runs WHERE status = 'executing'`).all() as {
+      id: string;
+    }[];
+    const totals = { runs: 0, tasks: 0, attempts: 0, sessions: 0, agents: 0 };
+
+    for (const run of runs) {
+      const timestamp = now();
+      this.db.transaction(() => {
+        const attempted = this.db
+          .prepare(
+            `UPDATE task_attempts
+             SET status = 'failed', ended_at = ?, error = ?
+             WHERE status = 'running'
+               AND task_id IN (SELECT id FROM tasks WHERE run_id = ?)`,
+          )
+          .run(timestamp, 'Interrupted by server restart', run.id);
+
+        const runningTasks = this.db
+          .prepare(
+            `SELECT id, max_attempts FROM tasks
+                    WHERE run_id = ? AND status = 'running'`,
+          )
+          .all(run.id) as { id: string; max_attempts: number }[];
+
+        for (const task of runningTasks) {
+          const failed = this.db
+            .prepare(
+              `SELECT COUNT(*) AS count FROM task_attempts
+               WHERE task_id = ? AND status = 'failed'`,
+            )
+            .get(task.id) as { count: number };
+          const status: TaskStatus = failed.count < task.max_attempts ? 'queued' : 'failed';
+          this.db
+            .prepare('UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?')
+            .run(status, 'Interrupted by server restart', timestamp, task.id);
+        }
+        const sessions = this.db
+          .prepare(
+            `UPDATE agent_sessions
+             SET status = 'failed', stopped_at = ?, last_activity_at = ?
+             WHERE status = 'running'
+               AND task_id IN (SELECT id FROM tasks WHERE run_id = ?)`,
+          )
+          .run(timestamp, timestamp, run.id);
+        const agents = this.db
+          .prepare(`UPDATE run_agents SET status = 'idle' WHERE run_id = ? AND status = 'running'`)
+          .run(run.id);
+        const runUpdate = this.db
+          .prepare(
+            `UPDATE runs
+             SET status = 'approved', error = ?, updated_at = ?
+             WHERE id = ? AND status = 'executing'`,
+          )
+          .run(
+            'Execution interrupted by server restart; restart execution to continue',
+            timestamp,
+            run.id,
+          );
+
+        if (runUpdate.changes > 0) {
+          totals.runs += 1;
+          totals.tasks += runningTasks.length;
+          totals.attempts += attempted.changes;
+          totals.sessions += sessions.changes;
+          totals.agents += agents.changes;
+          this.appendEvent({
+            runId: run.id,
+            type: 'run.recovery.reconciled',
+            payload: {
+              tasks: runningTasks.length,
+              attempts: attempted.changes,
+              sessions: sessions.changes,
+              agents: agents.changes,
+              nextStatus: 'approved',
+            },
+          });
+        }
+      })();
+    }
+
+    return totals;
   }
 
   getRepoCredential(projectId: string, kind: RepoCredentialKind): RepoCredential | null {

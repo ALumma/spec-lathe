@@ -13,6 +13,7 @@ interface RunWorkspaceProps {
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
   onStart: () => void;
+  onStartExecution: () => void;
   onStop: () => void;
   onResume: () => void;
   onApprove: () => void;
@@ -36,6 +37,7 @@ export function RunWorkspace({
   selectedAgentId,
   onSelectAgent,
   onStart,
+  onStartExecution,
   onStop,
   onResume,
   onApprove,
@@ -114,6 +116,16 @@ export function RunWorkspace({
               {busy === 'resume' ? 'Resuming…' : 'Resume run'}
             </button>
           ) : null}
+          {run.status === 'approved' ? (
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={onStartExecution}
+              disabled={busy !== null}
+            >
+              {busy === 'execute' ? 'Starting execution…' : 'Start execution'}
+            </button>
+          ) : null}
           {isActive ? (
             <button
               className="button button--danger"
@@ -136,8 +148,9 @@ export function RunWorkspace({
 
       {run.status === 'approved' ? (
         <p className="notice notice--info">
-          The design is approved. The agent execution loop is intentionally not connected in this
-          foundation commit; only the control-plane state and event log are implemented.
+          The design is approved. Starting execution creates the integration worktree and dispatches
+          tasks when the VM is configured. Progress is recorded in the event log; refresh to see new
+          events until the execution board is implemented.
         </p>
       ) : null}
 

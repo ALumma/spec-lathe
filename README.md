@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, and run-workspace provisioning**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, a run lifecycle, a deterministic scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent execution/tool runtime and Git integration are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch when a VM is configured; Git merge/push integration and the execution UI are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -37,6 +37,18 @@ Implemented:
   - persists attempts, agent sessions, token usage, and task evidence
   - atomically claims a queued/failed task and an idle agent
   - verified with a fake inference client against real Git worktrees
+- Persisted execution scheduler:
+  - dispatches dependency-ready tasks up to the eight-agent ceiling
+  - blocks overlapping file scopes and respects idle-agent role availability; unscoped tasks serialize against any running task
+  - retries failed tasks up to their attempt limit with a bounded delay; stopped attempts do not consume retry budget
+  - pauses at `waiting_for_user` when all tasks succeed, attempts are exhausted, or tasks are blocked
+  - stops dispatching when the run leaves `executing`; the agent loop checks the stop signal between turns
+  - a deliberate stop records a stopped attempt/session, returns the task to `queued`, and emits `run.task.stopped` instead of a failure event
+  - in-flight inference or VM commands may finish before the next turn-boundary stop check
+- Startup reconciliation:
+  - resets interrupted tasks, attempts, sessions, and agents left `running`
+  - returns interrupted runs to `approved` instead of silently resuming paid inference
+  - records `run.recovery.reconciled` for auditability
 - Project repository metadata:
   - `repoUrl`, `baseBranch`, `repoAccess`, and `credentialRef`
   - GitHub HTTPS/SSH remote and branch validation
@@ -86,14 +98,15 @@ Implemented:
   - branch, status, recent commits, diff stat, file list, test files, manifests, and README
   - injected into planner chat and plan synthesis
   - inspection success and failure recorded in the event log
-- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, workspace status, and event inspection
+- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
-- Scheduler-driven task dispatch, retries, and real agent sessions
 - Live TensorFold execution of a real task
+- Deterministic task-branch integration into the run worktree
+- Execution task board, evidence, usage, and logs views
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
 - Workspace and worktree cleanup and retention policy

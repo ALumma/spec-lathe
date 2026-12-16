@@ -479,6 +479,10 @@ export class AgentRuntime {
     try {
       completion = await this.executeLoop(context, project.name, project.prdMarkdown);
     } catch (error) {
+      if (error instanceof AppError && error.code === 'RUN_STOPPED') {
+        this.recordStop(task, attempt, session, agent, state);
+        throw error;
+      }
       this.recordFailure(task, attempt, session, agent, state, error);
       throw error;
     }
@@ -553,6 +557,10 @@ export class AgentRuntime {
     const maxTurns = Math.max(1, context.agent.maxTurns);
     let noToolNudges = 0;
     for (let turn = 0; turn < maxTurns; turn += 1) {
+      const run = this.options.store.getRun(context.runId);
+      if (!run || run.status !== 'executing') {
+        throw new AppError(409, 'RUN_STOPPED', 'Execution was stopped before the next turn');
+      }
       const startedAt = Date.now();
       const response = await this.options.inference.chat({
         messages,
@@ -882,6 +890,39 @@ export class AgentRuntime {
       };
     }
     return { ok: true, completion: parsed.data };
+  }
+
+  private recordStop(
+    task: RunTask,
+    attempt: TaskAttempt,
+    session: AgentSession,
+    agent: RunAgentConfig,
+    state: RuntimeState,
+  ): void {
+    const message = 'Execution stopped by user';
+    this.options.store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: attempt.id,
+      kind: 'stopped',
+      summary: message,
+      payload: { stopped: true },
+    });
+    this.options.store.finishTaskAttempt(attempt.id, {
+      status: 'stopped',
+      usage: state.usage,
+      resultSummary: null,
+      evidence: state.evidence,
+      error: message,
+    });
+    this.options.store.finishAgentSession(session.id, 'stopped');
+    this.options.store.setTaskStatus(task.id, 'queued', null);
+    this.options.store.setRunAgentStatus(agent.id, 'idle');
+    this.options.store.appendEvent({
+      runId: task.runId,
+      taskId: task.id,
+      type: 'run.task.stopped',
+      payload: { planTaskId: task.planTaskId, attemptNumber: attempt.attemptNumber },
+    });
   }
 
   private recordFailure(
