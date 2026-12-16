@@ -943,6 +943,11 @@ export class Store {
    * Atomically claims a task and an idle agent. The task status/attempt guard
    * prevents double dispatch, and the agent guard prevents two tasks from
    * claiming the same idle agent.
+   *
+   * `attempt_count` increments for every attempt, including stopped ones, so
+   * it tracks attempt numbering/history and can exceed `max_attempts` after
+   * repeated stops. Retry exhaustion is intentionally measured by
+   * `countFailedTaskAttempts()`, not this counter.
    */
   createTaskAttempt(input: { taskId: string; agentId: string }): TaskAttempt {
     const timestamp = now();
