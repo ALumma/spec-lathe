@@ -34,6 +34,10 @@ export interface RunWorktreeProvisioner {
   ensureIntegrationWorktree(runId: string): Promise<RunWorktree>;
 }
 
+export interface ExecutionStarter {
+  start(runId: string): void;
+}
+
 export class RunService {
   constructor(
     private readonly store: Store,
@@ -41,6 +45,7 @@ export class RunService {
     private readonly maxAgents = 8,
     private readonly workspaces?: RunWorkspaceProvisioner,
     private readonly worktrees?: RunWorktreeProvisioner,
+    private readonly execution?: ExecutionStarter,
   ) {}
 
   listTemplates(): Promise<AgentTemplateSummary[]> {
@@ -388,6 +393,7 @@ export class RunService {
       type: 'run.execution_started',
       payload: { planVersion: plan.version, taskCount: tasks.length },
     });
+    this.execution?.start(runId);
     return updated;
   }
 

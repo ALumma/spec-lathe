@@ -6,7 +6,7 @@ import type { PlanContent } from '../../shared/plan';
 import type { RunWorkspace, RunWorktree } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
-import { RunService, type RunWorktreeProvisioner } from './run-service';
+import { RunService, type ExecutionStarter, type RunWorktreeProvisioner } from './run-service';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function templateMarkdown(options: {
@@ -75,6 +75,14 @@ class FakeWorktrees implements RunWorktreeProvisioner {
       createdAt: '2026-12-13T00:00:00.000Z',
       updatedAt: '2026-12-13T00:00:00.000Z',
     };
+  }
+}
+
+class FakeScheduler implements ExecutionStarter {
+  readonly started: string[] = [];
+
+  start(runId: string): void {
+    this.started.push(runId);
   }
 }
 
@@ -341,9 +349,21 @@ describe('RunService repository credential gate', () => {
     expect(store.listRunTasks(runId)).toHaveLength(2);
   });
 
+  it('starts persisted dispatch after execution begins', async () => {
+    const worktrees = new FakeWorktrees();
+    const scheduler = new FakeScheduler();
+    const withBoth = new RunService(store, agentsDir, 8, undefined, worktrees, scheduler);
+    const runId = await createApprovedRun(withBoth);
+
+    await withBoth.startExecution(runId);
+
+    expect(scheduler.started).toEqual([runId]);
+  });
+
   it('leaves the run approved when integration worktree creation fails', async () => {
     const worktrees = new FakeWorktrees();
-    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);
+    const scheduler = new FakeScheduler();
+    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees, scheduler);
     const runId = await createApprovedRun(withWorktrees);
     worktrees.failure = new Error('worktree unavailable');
 
@@ -354,6 +374,7 @@ describe('RunService repository credential gate', () => {
     expect(store.listEvents(runId).some((event) => event.type === 'run.execution_started')).toBe(
       false,
     );
+    expect(scheduler.started).toEqual([]);
   });
 
   it('rejects an execution start that loses the status race', async () => {

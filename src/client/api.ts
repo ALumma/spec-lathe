@@ -145,6 +145,10 @@ export const api = {
     return request(`/runs/${runId}/approve`, { method: 'POST' });
   },
 
+  startExecution(runId: string): Promise<{ run: Run }> {
+    return request(`/runs/${runId}/execution/start`, { method: 'POST' });
+  },
+
   stopRun(runId: string): Promise<{ run: Run }> {
     return request(`/runs/${runId}/stop`, { method: 'POST' });
   },

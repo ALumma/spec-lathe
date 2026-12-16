@@ -28,6 +28,9 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Worktree/branch manager with a run integration worktree and isolated per-task worktrees from the integration head at creation, including adoption after interrupted creates and monotonic ready status
 - Execution start creates the integration worktree before flipping the run to `executing`, leaving the run approved on failure
 - One-task agent runtime with a fake inference client, real tool loop, worktree confinement, command guardrails, acceptance evidence, bounded text-only nudges, atomic task/agent claims, and persisted attempts/sessions/usage
+- Agent stop handling at turn boundaries records stopped attempts/sessions, returns tasks to queued without consuming failed-attempt retry budget, and avoids dispatch-failure events
+- Persisted execution scheduler with dependency dispatch, eight-agent concurrency, conservative file-scope conflict checks (unscoped tasks serialize against any running task), role availability, bounded retries, compare-and-set run status transitions, and `waiting_for_user` completion/pause states
+- Startup reconciliation that resets interrupted tasks/attempts/sessions/agents and returns interrupted runs to `approved` without auto-resuming paid inference
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
 - SSH deploy-key generation inside the VM with `repo_credentials` metadata, public-key display, and `git ls-remote` access/branch verification
 - Repository URL, base branch, and access-level editing after project creation, with credential re-verification
@@ -38,7 +41,8 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
 - Plan validation, traceability, dependency checks, and approval gate
 - Stop/resume lifecycle
-- Deterministic in-memory scheduler
+- Execution start/stop/resume controls in the operator UI
+- Deterministic scheduler domain model plus the persisted execution scheduler
 - TensorFold adapter:
   - health checks
   - model discovery
@@ -56,16 +60,15 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 ### Not wired yet
 
-- `startExecution()` creates the run integration worktree and materializes tasks when a VM is configured, but it does not dispatch agents.
-- The scheduler exists but is not connected to persistence or agents.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, and a one-task fake-model runtime exist; tool-driven inspection, scheduler dispatch, and merge/push integration remain.
-- The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; restart recovery under an interrupted run is still untested.
-- The one-task runtime persists attempts, sessions, usage, and evidence and creates task worktrees, but scheduler dispatch does not call it yet.
+- `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
+- The scheduler is connected to persisted tasks/agents and the one-task runtime, but it has only been driven by fake inference clients; no real TensorFold task has run through it.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, and persisted dispatch exist; tool-driven inspection, task-branch integration, review gates, and merge/push integration remain.
+- The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - There is no planner repository inspection loop.
 - There is no push/merge integration path.
-- There is no reviewer/tester completion workflow.
-- The UI explicitly says the execution loop is not connected.
+- There is no reviewer/tester completion workflow; a run currently pauses at `waiting_for_user` after all tasks succeed.
+- The UI exposes execution start/stop/resume but has no task board, evidence, usage, or log views.
 - Native structured output remains unsupported by the served model; the prompt fallback is the normal path.
 
 ---
@@ -574,18 +577,20 @@ Completed in the current foundation pass:
 - Worktree/branch manager with integration and per-task worktrees, real-git coverage, idempotent reuse, and failure preservation.
 - Integration worktree creation wired into execution start with an approved-on-failure guarantee.
 - One-task fake-model agent runtime with real tools, worktree confinement, command guardrails, evidence, attempts, sessions, and usage accounting.
+- Persisted scheduler dispatch with dependency order, concurrency, file-scope exclusion, retries, and pause/completion states.
+- Startup reconciliation for interrupted tasks, attempts, sessions, and agents.
 
 Next:
 
 1. Run the live planner-inspection test on the Mac Studio and fix host-contract issues.
 2. Add tool-driven planner file inspection beyond the bounded snapshot.
-3. Build persisted scheduler dispatch from materialized tasks to the agent runtime, including task worktrees and retries.
-4. Run one real TensorFold task against a temporary repository.
-5. Add deterministic task-branch integration into the run worktree.
-6. Add stop/resume, startup reconciliation, and Git side-effect recovery.
-7. Add reviewer/tester completion gates and remediation limits.
-8. Add policy-gated push and merge integration.
-9. Add the execution task board, integration status, evidence, usage, and logs UI.
+3. Run one real TensorFold task through persisted dispatch against a temporary repository.
+4. Add deterministic task-branch integration into the run worktree.
+5. Add reviewer/tester completion gates and remediation limits.
+6. Add policy-gated push and merge integration plus Git side-effect recovery.
+7. Add the execution task board, integration status, evidence, usage, and logs UI.
+8. Run a live crash/restart recovery test on the Mac Studio.
+9. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 

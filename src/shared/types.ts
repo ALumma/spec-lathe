@@ -113,7 +113,7 @@ export interface TaskUsage {
   totalTokens: number;
 }
 
-export type TaskAttemptStatus = 'running' | 'succeeded' | 'failed';
+export type TaskAttemptStatus = 'running' | 'succeeded' | 'failed' | 'stopped';
 
 export interface TaskAttempt {
   id: number;

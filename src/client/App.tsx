@@ -516,6 +516,11 @@ export default function App() {
                       api.startRun(runDetail.run.id).then((r) => r.run),
                     )
                   }
+                  onStartExecution={() =>
+                    void withRunAction('execute', () =>
+                      api.startExecution(runDetail.run.id).then((r) => r.run),
+                    )
+                  }
                   onStop={() =>
                     void withRunAction('stop', () =>
                       api.stopRun(runDetail.run.id).then((r) => r.run),

@@ -384,8 +384,13 @@ describe('control-plane API', () => {
       await second.ready();
       const detail = await second.inject({ method: 'GET', url: `/api/runs/${runId}` });
       expect(detail.statusCode).toBe(200);
-      expect(detail.json().run.status).toBe('executing');
+      expect(detail.json().run.status).toBe('approved');
       expect(detail.json().tasks).toHaveLength(2);
+      expect(
+        detail
+          .json()
+          .events.some((event: { type: string }) => event.type === 'run.recovery.reconciled'),
+      ).toBe(true);
     } finally {
       if (first) await first.close();
       if (second) await second.close();

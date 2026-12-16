@@ -9,6 +9,8 @@ import type { InferenceClient } from './inference/types';
 import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
 import { registerApi } from './routes';
+import { AgentRuntime } from './services/agent-runtime';
+import { ExecutionScheduler } from './services/execution-scheduler';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
 import { SshRepositoryInspector, type RepositoryInspector } from './services/repository-inspector';
@@ -33,6 +35,8 @@ export interface BuildAppOptions {
   repoCredentialService?: RepoCredentialService;
   runWorkspaceService?: RunWorkspaceService;
   worktreeService?: RunWorktreeProvisioner;
+  agentRuntime?: AgentRuntime;
+  executionScheduler?: ExecutionScheduler;
   repositoryInspector?: RepositoryInspector;
 }
 
@@ -80,21 +84,35 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
-  const worktreeService =
-    options.worktreeService ??
-    (vmCommandExecutor && options.vmConfig
+  const realWorktrees =
+    vmCommandExecutor && options.vmConfig
       ? new WorktreeService({
           store,
           vm: vmCommandExecutor,
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
+      : null;
+  const worktreeService = options.worktreeService ?? realWorktrees;
+  const agentRuntime =
+    options.agentRuntime ??
+    (realWorktrees && vmCommandExecutor
+      ? new AgentRuntime({
+          store,
+          inference: inferenceClient,
+          vm: vmCommandExecutor,
+          worktrees: realWorktrees,
+        })
       : null);
+  const executionScheduler =
+    options.executionScheduler ??
+    (agentRuntime ? new ExecutionScheduler({ store, runtime: agentRuntime }) : null);
   const service = new RunService(
     store,
     options.agentsDir,
     8,
     runWorkspaceService ?? undefined,
     worktreeService ?? undefined,
+    executionScheduler ?? undefined,
   );
   const repositoryInspector =
     options.repositoryInspector ??
@@ -127,6 +145,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         });
     });
   }
+
+  app.addHook('onReady', async () => {
+    const reconciled = store.reconcileInterruptedRuns();
+    if (reconciled.runs > 0) {
+      app.log.warn(reconciled, 'Reconciled interrupted runs');
+    }
+  });
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {
