@@ -17,7 +17,7 @@ import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import type { CommandResult } from '../vm/command-runner';
-import { AgentRuntime } from './agent-runtime';
+import { AgentRuntime, availableTools } from './agent-runtime';
 import { WorktreeService } from './worktree-service';
 
 class LocalVmExecutor implements VmCommandExecutor {
@@ -144,8 +144,8 @@ function roleAgent(role: string): RunAgentSnapshot {
     ordinal: 1,
     systemPrompt: `You are a ${role}.`,
     tools: writable
-      ? ['repo.read', 'repo.write', 'shell', 'tests.run', 'git.commit']
-      : ['repo.read', 'shell', 'tests.run'],
+      ? ['repo_read', 'repo_write', 'shell', 'tests_run', 'git_commit']
+      : ['repo_read', 'shell', 'tests_run'],
     permissions: writable ? ['workspace.read', 'workspace.write'] : ['workspace.read'],
     maxTurns: 10,
     configHash: 'hash',
@@ -236,25 +236,44 @@ describe('AgentRuntime', () => {
     return { project, run, agent, task, repoPath, baseCommit, runtime };
   }
 
+  it('normalizes legacy dotted template tool names to inference-safe names', () => {
+    const names = availableTools(['repo.read', 'tests.run', 'shell']).map(
+      (tool) => tool.function.name,
+    );
+
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'repo_read',
+        'tests_run',
+        'shell',
+        'git_status',
+        'git_diff',
+        'task_complete',
+      ]),
+    );
+    expect(names).not.toContain('repo_write');
+    expect(names).not.toContain('git_commit');
+  });
+
   it('completes one task through a fake tool loop and persists evidence', async () => {
     const { run, agent, task, repoPath, baseCommit, runtime } = await createRun();
     inference.responses.push(
       response([
         {
-          name: 'repo.write',
+          name: 'repo_write',
           args: { path: 'README.md', content: 'implemented\n' },
         },
       ]),
       response([
         {
-          name: 'tests.run',
+          name: 'tests_run',
           args: { command: 'grep -q implemented README.md' },
         },
       ]),
-      response([{ name: 'git.commit', args: { message: 'Implement task T-1' } }]),
+      response([{ name: 'git_commit', args: { message: 'Implement task T-1' } }]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             summary: 'Implemented the README marker.',
             acceptanceCriteria: [
@@ -311,7 +330,7 @@ describe('AgentRuntime', () => {
       response([{ name: 'shell', args: { command: 'git push origin main' } }]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             summary: 'No changes were needed.',
             acceptanceCriteria: [
@@ -344,7 +363,7 @@ describe('AgentRuntime', () => {
       response([], 'I have finished the work.'),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             summary: 'No repository changes were required.',
             acceptanceCriteria: [
@@ -396,8 +415,8 @@ describe('AgentRuntime', () => {
   it('treats a user stop as a stoppable attempt rather than a failure', async () => {
     const { run, task, agent, runtime } = await createRun();
     inference.responses.push(
-      response([{ name: 'git.status', args: {} }]),
-      response([{ name: 'git.status', args: {} }]),
+      response([{ name: 'git_status', args: {} }]),
+      response([{ name: 'git_status', args: {} }]),
     );
     inference.onChat = () => {
       if (inference.requests.length === 2) store.stopRun(run.id);
@@ -438,22 +457,22 @@ describe('AgentRuntime', () => {
       unresolvedIssues: [],
     };
     inference.responses.push(
-      response([{ name: 'tests.run', args: { command: 'test -f ready.txt' } }]),
+      response([{ name: 'tests_run', args: { command: 'test -f ready.txt' } }]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             ...completion,
             tests: [{ command: 'test -f ready.txt', exitCode: 1, summary: 'missing file' }],
           },
         },
       ]),
-      response([{ name: 'repo.write', args: { path: 'ready.txt', content: 'ready\n' } }]),
-      response([{ name: 'tests.run', args: { command: 'test -f ready.txt' } }]),
-      response([{ name: 'git.commit', args: { message: 'Add ready marker' } }]),
+      response([{ name: 'repo_write', args: { path: 'ready.txt', content: 'ready\n' } }]),
+      response([{ name: 'tests_run', args: { command: 'test -f ready.txt' } }]),
+      response([{ name: 'git_commit', args: { message: 'Add ready marker' } }]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             ...completion,
             tests: [{ command: 'test -f ready.txt', exitCode: 0, summary: 'passed' }],
@@ -470,7 +489,7 @@ describe('AgentRuntime', () => {
     const tests = evidence.filter((entry) => entry.kind === 'test');
     expect(tests.map((entry) => (entry.payload as { exitCode: number }).exitCode)).toEqual([1, 0]);
     const rejected = evidence.find(
-      (entry) => entry.kind === 'tool' && entry.summary === 'task.complete failed',
+      (entry) => entry.kind === 'tool' && entry.summary === 'task_complete failed',
     );
     expect((rejected?.payload as { error?: string }).error).toContain(
       'cannot complete while tests are failing',
@@ -486,10 +505,10 @@ describe('AgentRuntime', () => {
       },
     ];
     inference.responses.push(
-      response([{ name: 'git.diff', args: {} }]),
+      response([{ name: 'git_diff', args: {} }]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             summary: 'Looks fine.',
             acceptanceCriteria,
@@ -500,7 +519,7 @@ describe('AgentRuntime', () => {
       ]),
       response([
         {
-          name: 'task.complete',
+          name: 'task_complete',
           args: {
             summary: 'Changes requested.',
             acceptanceCriteria,
@@ -527,7 +546,7 @@ describe('AgentRuntime', () => {
       requiredChanges: ['Add the edge-case test'],
     });
     const rejected = evidence.find(
-      (entry) => entry.kind === 'tool' && entry.summary === 'task.complete failed',
+      (entry) => entry.kind === 'tool' && entry.summary === 'task_complete failed',
     );
     expect((rejected?.payload as { error?: string }).error).toContain('structured review verdict');
   });

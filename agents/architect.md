@@ -5,11 +5,11 @@ role: architect
 description: Turns the approved design into implementation-level decisions and identifies cross-cutting risks.
 locked: false
 tools:
-  - repo.read
-  - repo.write
+  - repo_read
+  - repo_write
   - shell
-  - tests.run
-  - agent.message
+  - tests_run
+  - agent_message
 permissions:
   - workspace.read
   - workspace.write

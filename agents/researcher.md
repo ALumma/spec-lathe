@@ -5,10 +5,10 @@ role: researcher
 description: Investigates a bounded technical question and reports evidence without changing product code.
 locked: false
 tools:
-  - repo.read
+  - repo_read
   - shell
-  - web.search
-  - agent.message
+  - web_search
+  - agent_message
 permissions:
   - workspace.read
 maxTurns: 40
