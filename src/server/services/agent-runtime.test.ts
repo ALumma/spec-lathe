@@ -96,7 +96,7 @@ function response(
   };
 }
 
-function plan(): Plan {
+function plan(role = 'worker'): Plan {
   return materializePlan(
     {
       summary: 'Implement and verify a small change.',
@@ -111,7 +111,7 @@ function plan(): Plan {
           id: 'T-1',
           title: 'Implement the change',
           description: 'Update the README with the implemented marker.',
-          role: 'worker',
+          role,
           requirementIds: ['R-1'],
           dependsOn: [],
           acceptanceCriteria: ['The project can be fetched'],
@@ -133,20 +133,23 @@ function plan(): Plan {
   );
 }
 
-function workerAgent(): RunAgentSnapshot {
+function roleAgent(role: string): RunAgentSnapshot {
+  const writable = role !== 'reviewer';
   return {
     id: randomUUID(),
-    templateKey: 'worker',
-    templateName: 'Worker',
-    displayName: 'Worker 1',
-    role: 'worker',
+    templateKey: role,
+    templateName: role,
+    displayName: role,
+    role,
     ordinal: 1,
-    systemPrompt: 'You are an implementation worker.',
-    tools: ['repo.read', 'repo.write', 'shell', 'tests.run', 'git.commit'],
-    permissions: ['workspace.read', 'workspace.write'],
+    systemPrompt: `You are a ${role}.`,
+    tools: writable
+      ? ['repo.read', 'repo.write', 'shell', 'tests.run', 'git.commit']
+      : ['repo.read', 'shell', 'tests.run'],
+    permissions: writable ? ['workspace.read', 'workspace.write'] : ['workspace.read'],
     maxTurns: 10,
     configHash: 'hash',
-    sourcePath: 'agents/worker.md',
+    sourcePath: `agents/${role}.md`,
     status: 'idle',
   };
 }
@@ -177,7 +180,7 @@ describe('AgentRuntime', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  async function createRun() {
+  async function createRun(role = 'worker') {
     const project = store.createProject({
       id: randomUUID(),
       name: 'Runtime project',
@@ -188,7 +191,7 @@ describe('AgentRuntime', () => {
       repoAccess: 'read',
       credentialRef: null,
     });
-    const agent = workerAgent();
+    const agent = roleAgent(role);
     const run = store.createRunWithAgents({
       id: randomUUID(),
       projectId: project.id,
@@ -222,9 +225,10 @@ describe('AgentRuntime', () => {
       vmWorkspacePath: repoPath,
       cloneStatus: 'ready',
     });
-    store.savePlan(run.id, plan());
+    const content = plan(role);
+    store.savePlan(run.id, content);
     store.approvePlan(run.id, 1);
-    store.startExecution(run.id, plan());
+    store.startExecution(run.id, content);
     const task = store.listRunTasks(run.id)[0]!;
 
     const worktrees = new WorktreeService({ store, vm, workspaceRoot });
@@ -419,6 +423,113 @@ describe('AgentRuntime', () => {
     expect(store.getRunAgentConfig(run.id, agent.id)?.status).toBe('idle');
     expect(store.listEvents(run.id).some((event) => event.type === 'run.task.stopped')).toBe(true);
     expect(store.listTaskEvidence(task.id).some((entry) => entry.kind === 'stopped')).toBe(true);
+  });
+
+  it('requires passing recorded test evidence for tester completion', async () => {
+    const { run, task, runtime } = await createRun('tester');
+    const completion = {
+      summary: 'Ran the readiness test.',
+      acceptanceCriteria: [
+        {
+          criterion: 'The project can be fetched',
+          evidence: 'The readiness marker test passed.',
+        },
+      ],
+      unresolvedIssues: [],
+    };
+    inference.responses.push(
+      response([{ name: 'tests.run', args: { command: 'test -f ready.txt' } }]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            ...completion,
+            tests: [{ command: 'test -f ready.txt', exitCode: 1, summary: 'missing file' }],
+          },
+        },
+      ]),
+      response([{ name: 'repo.write', args: { path: 'ready.txt', content: 'ready\n' } }]),
+      response([{ name: 'tests.run', args: { command: 'test -f ready.txt' } }]),
+      response([{ name: 'git.commit', args: { message: 'Add ready marker' } }]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            ...completion,
+            tests: [{ command: 'test -f ready.txt', exitCode: 0, summary: 'passed' }],
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    expect(inference.requests).toHaveLength(6);
+    const evidence = store.listTaskEvidence(task.id);
+    const tests = evidence.filter((entry) => entry.kind === 'test');
+    expect(tests.map((entry) => (entry.payload as { exitCode: number }).exitCode)).toEqual([1, 0]);
+    const rejected = evidence.find(
+      (entry) => entry.kind === 'tool' && entry.summary === 'task.complete failed',
+    );
+    expect((rejected?.payload as { error?: string }).error).toContain(
+      'cannot complete while tests are failing',
+    );
+  });
+
+  it('requires a structured reviewer verdict and records review evidence', async () => {
+    const { run, task, runtime } = await createRun('reviewer');
+    const acceptanceCriteria = [
+      {
+        criterion: 'The project can be fetched',
+        evidence: 'Inspected the repository diff.',
+      },
+    ];
+    inference.responses.push(
+      response([{ name: 'git.diff', args: {} }]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            summary: 'Looks fine.',
+            acceptanceCriteria,
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+      response([
+        {
+          name: 'task.complete',
+          args: {
+            summary: 'Changes requested.',
+            acceptanceCriteria,
+            tests: [],
+            unresolvedIssues: [],
+            review: {
+              verdict: 'fail',
+              findings: ['Missing edge case'],
+              requiredChanges: ['Add the edge-case test'],
+            },
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    expect(inference.requests).toHaveLength(3);
+    const evidence = store.listTaskEvidence(task.id);
+    const review = evidence.find((entry) => entry.kind === 'review');
+    expect(review?.payload).toMatchObject({
+      verdict: 'fail',
+      requiredChanges: ['Add the edge-case test'],
+    });
+    const rejected = evidence.find(
+      (entry) => entry.kind === 'tool' && entry.summary === 'task.complete failed',
+    );
+    expect((rejected?.payload as { error?: string }).error).toContain('structured review verdict');
   });
 
   it('atomically claims tasks and idle agents', async () => {

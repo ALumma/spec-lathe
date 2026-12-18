@@ -442,7 +442,7 @@ export class PlannerService {
       '## Plan artifact mode',
       'You are producing the complete plan artifact in a separate synthesis step. Return only one JSON object that matches the schema below.',
       'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
-      'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria.',
+      'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria. Include at least one task with role "reviewer" for independent sign-off; plans without a reviewer task are rejected.',
       'Set integrationPolicy to "review" when the PRD requires human review before merging; otherwise use "auto-merge". Never propose force-push or automatic branch deletion.',
       'Use the conversation and repository inspection as design context, but produce a complete plan, not a patch or a description of a plan.',
       'The repository inspection is read-only and bounded. Do not claim to have inspected files outside it.',

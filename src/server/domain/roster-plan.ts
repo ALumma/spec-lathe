@@ -15,6 +15,13 @@ export function validatePlanAgainstRoster(
     });
   }
 
+  if (!plan.tasks.some((task) => task.role === 'reviewer')) {
+    issues.push({
+      code: 'NO_REVIEWER_TASK',
+      message: 'The plan must include at least one reviewer task for completion sign-off',
+    });
+  }
+
   for (const task of plan.tasks) {
     if (!roles.has(task.role)) {
       issues.push({

@@ -2,6 +2,7 @@ import type { RunTask } from '../../shared/types';
 import { AppError } from '../errors';
 import type { Store } from '../persistence/store';
 import { errorMessage } from '../vm/errors';
+import { CompletionGate } from './completion-gate';
 import type { TaskIntegrator } from './integration-service';
 
 export interface SchedulerRuntime {
@@ -12,6 +13,7 @@ export interface ExecutionSchedulerOptions {
   store: Store;
   runtime: SchedulerRuntime;
   integrator?: TaskIntegrator;
+  completionGate?: CompletionGate;
   maxConcurrent?: number;
   retryDelayMs?: number;
   maxIntegrationAttempts?: number;
@@ -66,6 +68,7 @@ export class ExecutionScheduler {
   private readonly maxConcurrent: number;
   private readonly retryDelayMs: number;
   private readonly maxIntegrationAttempts: number;
+  private readonly completionGate: CompletionGate;
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly retryNotBefore = new Map<string, number>();
@@ -74,6 +77,7 @@ export class ExecutionScheduler {
     this.maxConcurrent = Math.min(Math.max(options.maxConcurrent ?? 8, 1), 8);
     this.retryDelayMs = Math.max(options.retryDelayMs ?? 1_000, 0);
     this.maxIntegrationAttempts = Math.max(options.maxIntegrationAttempts ?? 3, 1);
+    this.completionGate = options.completionGate ?? new CompletionGate(options.store);
   }
 
   start(runId: string): void {
@@ -297,14 +301,32 @@ export class ExecutionScheduler {
     const allSucceeded = tasks.every((task) => task.status === 'succeeded');
 
     if (allSucceeded) {
+      const gate = this.completionGate.evaluate(runId);
+      if (gate.passed) {
+        const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
+          fromStatus: 'executing',
+        });
+        if (!updated) return;
+        this.options.store.appendEvent({
+          runId,
+          type: 'run.execution_completed',
+          payload: { taskCount: tasks.length },
+        });
+        return;
+      }
+      const error = `Completion blocked: ${gate.issues.join('; ')}`;
       const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
+        error,
         fromStatus: 'executing',
       });
       if (!updated) return;
       this.options.store.appendEvent({
         runId,
-        type: 'run.execution_completed',
-        payload: { taskCount: tasks.length },
+        type: 'run.completion_blocked',
+        payload: {
+          issues: gate.issues,
+          requiredChanges: gate.requiredChanges,
+        },
       });
       return;
     }
