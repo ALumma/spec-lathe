@@ -639,6 +639,24 @@ describe('control-plane API', () => {
     expect(active.json().run.id).toBe(created.run.id);
   });
 
+  it('rejects a plan with no reviewer task before approval', async () => {
+    const project = await createProject();
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/start` });
+    const reviewerless = plan();
+    reviewerless.tasks = reviewerless.tasks.map((task) => ({ ...task, role: 'worker' }));
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${created.run.id}/plan`,
+      payload: reviewerless,
+    });
+
+    expect(response.statusCode).toBe(422);
+    const codes = response.json().error.details.issues.map((issue: { code: string }) => issue.code);
+    expect(codes).toContain('NO_REVIEWER_TASK');
+  });
+
   it('rejects a plan whose tasks need unconfigured roles', async () => {
     const project = await createProject();
     const created = await createRun(project.id, {});

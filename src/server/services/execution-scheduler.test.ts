@@ -5,13 +5,20 @@ import type { RunAgentSnapshot } from '../domain/templates';
 import { AppError } from '../errors';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
+import { CompletionGate } from './completion-gate';
 import { ExecutionScheduler, type SchedulerRuntime } from './execution-scheduler';
 import type { IntegrationResult, TaskIntegrator } from './integration-service';
+
+const PASS_THROUGH_GATE = {
+  evaluate: () => ({ passed: true, issues: [], requiredChanges: [] }),
+} as unknown as CompletionGate;
 
 class FakeRuntime implements SchedulerRuntime {
   readonly calls: string[] = [];
   readonly failures = new Map<string, number>();
   readonly stopTaskIds = new Set<string>();
+  readonly reviewVerdicts = new Map<string, 'pass' | 'fail'>();
+  readonly reviewChanges = new Map<string, string[]>();
   readonly gates = new Map<string, Promise<void>>();
   readonly releases = new Map<string, () => void>();
   active = 0;
@@ -92,6 +99,27 @@ class FakeRuntime implements SchedulerRuntime {
         evidence: [],
         error: null,
       });
+      if (task.role === 'tester') {
+        this.store.appendTaskEvidence({
+          taskId,
+          taskAttemptId: attempt.id,
+          kind: 'test',
+          summary: 'test passed',
+          payload: { command: 'test', exitCode: 0 },
+        });
+      }
+      if (task.role === 'reviewer') {
+        const verdict = this.reviewVerdicts.get(taskId) ?? 'pass';
+        const requiredChanges =
+          this.reviewChanges.get(taskId) ?? (verdict === 'fail' ? ['Fix the issue'] : []);
+        this.store.appendTaskEvidence({
+          taskId,
+          taskAttemptId: attempt.id,
+          kind: 'review',
+          summary: `Review verdict: ${verdict}`,
+          payload: { verdict, findings: [], requiredChanges },
+        });
+      }
       this.store.finishAgentSession(session.id, 'completed');
       this.store.setTaskStatus(taskId, 'succeeded');
       this.store.setRunAgentStatus(agent.id, 'idle');
@@ -260,7 +288,13 @@ describe('ExecutionScheduler', () => {
     );
     const runtime = new FakeRuntime(store);
     runtime.hold(taskIds.get('T-1')!);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 2, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
 
     const running = scheduler.run(runId);
     await tick();
@@ -292,6 +326,7 @@ describe('ExecutionScheduler', () => {
       store,
       runtime,
       integrator,
+      completionGate: PASS_THROUGH_GATE,
       maxConcurrent: 2,
       retryDelayMs: 0,
     });
@@ -325,6 +360,7 @@ describe('ExecutionScheduler', () => {
       store,
       runtime,
       integrator,
+      completionGate: PASS_THROUGH_GATE,
       maxConcurrent: 1,
       retryDelayMs: 0,
     });
@@ -351,6 +387,7 @@ describe('ExecutionScheduler', () => {
       store,
       runtime,
       integrator,
+      completionGate: PASS_THROUGH_GATE,
       maxConcurrent: 1,
       retryDelayMs: 0,
       maxIntegrationAttempts: 3,
@@ -374,6 +411,7 @@ describe('ExecutionScheduler', () => {
       store,
       runtime,
       integrator,
+      completionGate: PASS_THROUGH_GATE,
       maxConcurrent: 1,
       retryDelayMs: 0,
       maxIntegrationAttempts: 3,
@@ -390,6 +428,70 @@ describe('ExecutionScheduler', () => {
     );
   });
 
+  it('completes when tester evidence and a passing review exist', async () => {
+    const { runId } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/a'] }),
+        task('T-2', 'tester', { dependsOn: ['T-1'], fileScopes: ['src/tests'] }),
+        task('T-3', 'reviewer', { dependsOn: ['T-2'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('tester', 1), agentSnapshot('reviewer', 1)],
+    );
+    const runtime = new FakeRuntime(store);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.listEvents(runId).some((event) => event.type === 'run.execution_completed')).toBe(
+      true,
+    );
+    expect(store.listEvents(runId).some((event) => event.type === 'run.completion_blocked')).toBe(
+      false,
+    );
+  });
+
+  it('blocks completion when the reviewer returns a fail verdict', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/a'] }),
+        task('T-2', 'reviewer', { dependsOn: ['T-1'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('reviewer', 1)],
+    );
+    const reviewerTaskId = taskIds.get('T-2')!;
+    const runtime = new FakeRuntime(store);
+    runtime.reviewVerdicts.set(reviewerTaskId, 'fail');
+    runtime.reviewChanges.set(reviewerTaskId, ['Fix the failing acceptance test']);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.getRun(runId)?.error).toContain('Completion blocked');
+    expect(store.listEvents(runId).some((event) => event.type === 'run.execution_completed')).toBe(
+      false,
+    );
+    const blocked = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.completion_blocked');
+    expect(blocked?.payload).toMatchObject({
+      requiredChanges: ['Fix the failing acceptance test'],
+    });
+  });
+
   it('honors max concurrency and file-scope conflicts', async () => {
     const { runId, taskIds } = createRun(
       [
@@ -402,7 +504,13 @@ describe('ExecutionScheduler', () => {
     const runtime = new FakeRuntime(store);
     runtime.hold(taskIds.get('T-1')!);
     runtime.hold(taskIds.get('T-3')!);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 2, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
 
     const running = scheduler.run(runId);
     await tick();
@@ -425,7 +533,13 @@ describe('ExecutionScheduler', () => {
     );
     const runtime = new FakeRuntime(store);
     runtime.hold(taskIds.get('T-1')!);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 2, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
 
     const running = scheduler.run(runId);
     await tick();
@@ -442,7 +556,13 @@ describe('ExecutionScheduler', () => {
     const taskId = taskIds.get('T-1')!;
     const runtime = new FakeRuntime(store);
     runtime.stopTaskIds.add(taskId);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 1, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
 
     await scheduler.run(runId);
 
@@ -460,7 +580,13 @@ describe('ExecutionScheduler', () => {
     const taskId = taskIds.get('T-1')!;
     const runtime = new FakeRuntime(store);
     runtime.failures.set(taskId, 3);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 1, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
 
     await scheduler.run(runId);
 
@@ -483,7 +609,13 @@ describe('ExecutionScheduler', () => {
     );
     const runtime = new FakeRuntime(store);
     runtime.failures.set(taskIds.get('T-1')!, 3);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 1, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
 
     await scheduler.run(runId);
 
@@ -498,7 +630,13 @@ describe('ExecutionScheduler', () => {
     const taskId = taskIds.get('T-1')!;
     const runtime = new FakeRuntime(store);
     runtime.failures.set(taskId, 1);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 1, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
 
     await scheduler.run(runId);
 
@@ -514,7 +652,13 @@ describe('ExecutionScheduler', () => {
     );
     const runtime = new FakeRuntime(store);
     runtime.hold(taskIds.get('T-1')!);
-    const scheduler = new ExecutionScheduler({ store, runtime, maxConcurrent: 1, retryDelayMs: 0 });
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
 
     const running = scheduler.run(runId);
     await tick();

@@ -285,6 +285,12 @@ export class RunService {
     if (run.planVersion < 1) {
       throw conflict('PLAN_MISSING', `Run ${runId} has no plan to approve`);
     }
+    const plan = this.store.getPlan(runId);
+    if (!plan) throw conflict('PLAN_MISSING', `Run ${runId} has no plan to approve`);
+    const issues = validatePlanAgainstRoster(plan, this.store.listRunAgents(runId));
+    if (issues.length > 0) {
+      throw unprocessable('PLAN_INVALID', 'The plan cannot be approved', { issues });
+    }
 
     this.store.approvePlan(runId, run.planVersion);
     this.store.appendEvent({

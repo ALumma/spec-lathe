@@ -50,6 +50,22 @@ const MAX_TOOL_OUTPUT = 20_000;
 const MAX_NO_TOOL_NUDGES = 2;
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
 
+const reviewSchema = z
+  .object({
+    verdict: z.enum(['pass', 'fail']),
+    findings: z.array(z.string().trim().min(1)).default([]),
+    requiredChanges: z.array(z.string().trim().min(1)).default([]),
+  })
+  .superRefine((value, context) => {
+    if (value.verdict === 'fail' && value.requiredChanges.length === 0) {
+      context.addIssue({
+        code: 'custom',
+        message: 'A failed review must list at least one required change',
+        path: ['requiredChanges'],
+      });
+    }
+  });
+
 const completionSchema = z.object({
   summary: z.string().trim().min(1).max(20_000),
   acceptanceCriteria: z
@@ -70,6 +86,7 @@ const completionSchema = z.object({
     )
     .default([]),
   unresolvedIssues: z.array(z.string().trim().min(1)).default([]),
+  review: reviewSchema.optional(),
 });
 
 export type TaskCompletion = z.infer<typeof completionSchema>;
@@ -213,6 +230,16 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
             type: 'array',
             items: { type: 'string' },
           },
+          review: {
+            type: 'object',
+            properties: {
+              verdict: { type: 'string', enum: ['pass', 'fail'] },
+              findings: { type: 'array', items: { type: 'string' } },
+              requiredChanges: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['verdict'],
+            additionalProperties: false,
+          },
         },
         required: ['summary', 'acceptanceCriteria'],
         additionalProperties: false,
@@ -258,6 +285,7 @@ interface RuntimeState {
   usage: TaskUsage;
   evidence: unknown[];
   commit: string | null;
+  testRuns: { command: string; exitCode: number }[];
 }
 
 interface LoopContext {
@@ -343,7 +371,7 @@ function availableTools(agentTools: string[]): InferenceFunctionTool[] {
 }
 
 function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string {
-  return [
+  const lines = [
     agent.systemPrompt,
     '',
     'You are executing exactly one approved task in Spec Lathe.',
@@ -353,7 +381,18 @@ function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string
     'Do not push, merge, rebase, reset --hard, or delete branches.',
     'Commit your changes with git.commit and call task.complete with evidence for every acceptance criterion.',
     'Copy each acceptance criterion verbatim into task.complete.acceptanceCriteria[].criterion.',
-  ].join('\n');
+  ];
+  if (agent.role === 'tester') {
+    lines.push(
+      'As a tester, run at least one test with tests.run. task.complete is rejected while the latest result for any test command is failing or no test evidence exists.',
+    );
+  }
+  if (agent.role === 'reviewer') {
+    lines.push(
+      'As a reviewer, include review { verdict: "pass" | "fail", findings, requiredChanges } in task.complete. A fail verdict must include requiredChanges.',
+    );
+  }
+  return lines.join('\n');
 }
 
 function buildUserPrompt(input: {
@@ -453,7 +492,12 @@ export class AgentRuntime {
     // running. Startup reconciliation must reset those rows before retrying.
     const attempt = this.options.store.createTaskAttempt({ taskId, agentId: agent.id });
     const session = this.options.store.startAgentSession({ agentId: agent.id, taskId });
-    const state: RuntimeState = { usage: zeroUsage(), evidence: [], commit: null };
+    const state: RuntimeState = {
+      usage: zeroUsage(),
+      evidence: [],
+      commit: null,
+      testRuns: [],
+    };
 
     let worktree: RunWorktree;
     try {
@@ -677,6 +721,10 @@ export class AgentRuntime {
     });
 
     if (outcome.test) {
+      context.state.testRuns.push({
+        command: outcome.test.command,
+        exitCode: outcome.test.exitCode,
+      });
       this.options.store.appendTaskEvidence({
         taskId: context.task.id,
         taskAttemptId: context.attempt.id,
@@ -708,6 +756,15 @@ export class AgentRuntime {
         summary: outcome.completion.summary,
         payload: outcome.completion,
       });
+      if (outcome.completion.review) {
+        this.options.store.appendTaskEvidence({
+          taskId: context.task.id,
+          taskAttemptId: context.attempt.id,
+          kind: 'review',
+          summary: `Review verdict: ${outcome.completion.review.verdict}`,
+          payload: outcome.completion.review,
+        });
+      }
     }
   }
 
@@ -728,7 +785,7 @@ export class AgentRuntime {
       case 'shell':
         return this.runCommand(context.worktree, call.arguments, 'shell');
       case 'task.complete':
-        return this.completeTask(context.task, call.arguments);
+        return this.completeTask(context, call.arguments);
       default:
         return { ok: false, error: `Unknown tool: ${call.name}` };
     }
@@ -867,7 +924,7 @@ export class AgentRuntime {
     return outcome;
   }
 
-  private completeTask(task: RunTask, rawArguments: unknown): ToolOutcome {
+  private completeTask(context: LoopContext, rawArguments: unknown): ToolOutcome {
     const parsed = completionSchema.safeParse(rawArguments);
     if (!parsed.success) {
       return {
@@ -877,8 +934,10 @@ export class AgentRuntime {
           .join('; ')}`,
       };
     }
+    const task = context.task;
+    const completion = parsed.data;
     const reported = new Set(
-      parsed.data.acceptanceCriteria.map((item) => normalizeCriterion(item.criterion)),
+      completion.acceptanceCriteria.map((item) => normalizeCriterion(item.criterion)),
     );
     const missing = task.acceptanceCriteria.filter(
       (criterion) => !reported.has(normalizeCriterion(criterion)),
@@ -889,7 +948,55 @@ export class AgentRuntime {
         error: `Missing acceptance-criteria evidence: ${missing.join('; ')}`,
       };
     }
-    return { ok: true, completion: parsed.data };
+
+    const recorded = context.state.testRuns;
+    const unmatched = completion.tests.filter(
+      (test) =>
+        !recorded.some((run) => run.command === test.command && run.exitCode === test.exitCode),
+    );
+    if (unmatched.length > 0) {
+      return {
+        ok: false,
+        error: `Reported test results must come from tests.run: ${unmatched
+          .map((test) => `${test.command} (exit ${test.exitCode})`)
+          .join('; ')}`,
+      };
+    }
+
+    if (task.role === 'tester') {
+      if (recorded.length === 0) {
+        return {
+          ok: false,
+          error: 'Tester tasks must run at least one test with tests.run before completing',
+        };
+      }
+      const latestByCommand = new Map<string, number>();
+      for (const run of recorded) latestByCommand.set(run.command, run.exitCode);
+      const failing = [...latestByCommand.entries()].filter(([, exitCode]) => exitCode !== 0);
+      if (failing.length > 0) {
+        return {
+          ok: false,
+          error: `Tester tasks cannot complete while tests are failing: ${failing
+            .map(([command, exitCode]) => `${command} (exit ${exitCode})`)
+            .join('; ')}`,
+        };
+      }
+      if (completion.tests.length === 0) {
+        return {
+          ok: false,
+          error: 'Tester task.complete must include at least one passing test result',
+        };
+      }
+    }
+
+    if (task.role === 'reviewer' && !completion.review) {
+      return {
+        ok: false,
+        error: 'Reviewer task.complete must include a structured review verdict',
+      };
+    }
+
+    return { ok: true, completion };
   }
 
   private recordStop(

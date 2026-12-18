@@ -37,6 +37,16 @@ Implemented:
   - persists attempts, agent sessions, token usage, and task evidence
   - atomically claims a queued/failed task and an idle agent
   - verified with a fake inference client against real Git worktrees
+- Role-aware completion contracts:
+  - reported test results must match actual `tests.run` evidence
+  - tester tasks require at least one recorded test and reject completion while any latest test command is failing
+  - reviewer tasks require a structured `pass`/`fail` verdict, with `requiredChanges` required on `fail`
+  - review and test evidence are persisted per task attempt
+- Run completion gate:
+  - requires a structured passing reviewer verdict and passing tester evidence from the latest attempt
+  - plan submission and approval require at least one reviewer task, so reviewer-less plans fail while still editable
+  - blocks completion with `run.completion_blocked` and pauses at `waiting_for_user` on missing or failed evidence
+  - remediation after a failed review is currently a manual pause, not an automatic task
 - Persisted execution scheduler:
   - dispatches dependency-ready tasks up to the eight-agent ceiling
   - blocks overlapping file scopes and respects idle-agent role availability; unscoped tasks serialize against any running task
@@ -67,7 +77,7 @@ Implemented:
   - deferred requirements require an explicit reason
   - dependency existence and cycle detection
   - task roles must exist in the configured roster
-  - a reviewer must be present
+  - at least one task with the reviewer role must be present
 - Explicit design approval gate
 - Single active run across all projects
 - Stop and resume of planning/approved runs
@@ -120,7 +130,7 @@ Not implemented yet:
 - UI editing of agent templates
 - Editable communication topology
 - SSE/WebSocket event streaming
-- Full reviewer sign-off and remediation workflow
+- Automatic remediation tasks after a failed review; the run currently pauses for user action
 - Stop/edit/resume migration semantics for changed rosters or templates
 - Tailscale deployment automation
 - Authentication or multi-user access
