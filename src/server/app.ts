@@ -11,6 +11,7 @@ import { Store } from './persistence/store';
 import { registerApi } from './routes';
 import { AgentRuntime } from './services/agent-runtime';
 import { ExecutionScheduler } from './services/execution-scheduler';
+import { IntegrationService } from './services/integration-service';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
 import { SshRepositoryInspector, type RepositoryInspector } from './services/repository-inspector';
@@ -37,6 +38,7 @@ export interface BuildAppOptions {
   worktreeService?: RunWorktreeProvisioner;
   agentRuntime?: AgentRuntime;
   executionScheduler?: ExecutionScheduler;
+  integrationService?: IntegrationService;
   repositoryInspector?: RepositoryInspector;
 }
 
@@ -103,9 +105,23 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           worktrees: realWorktrees,
         })
       : null);
+  const integrationService =
+    options.integrationService ??
+    (vmCommandExecutor && options.vmConfig
+      ? new IntegrationService({
+          store,
+          vm: vmCommandExecutor,
+        })
+      : null);
   const executionScheduler =
     options.executionScheduler ??
-    (agentRuntime ? new ExecutionScheduler({ store, runtime: agentRuntime }) : null);
+    (agentRuntime
+      ? new ExecutionScheduler({
+          store,
+          runtime: agentRuntime,
+          integrator: integrationService ?? undefined,
+        })
+      : null);
   const service = new RunService(
     store,
     options.agentsDir,

@@ -30,6 +30,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - One-task agent runtime with a fake inference client, real tool loop, worktree confinement, command guardrails, acceptance evidence, bounded text-only nudges, atomic task/agent claims, and persisted attempts/sessions/usage
 - Agent stop handling at turn boundaries records stopped attempts/sessions, returns tasks to queued without consuming failed-attempt retry budget, and avoids dispatch-failure events
 - Persisted execution scheduler with dependency dispatch, eight-agent concurrency, conservative file-scope conflict checks (unscoped tasks serialize against any running task), role availability, bounded retries, compare-and-set run status transitions, and `waiting_for_user` completion/pause states
+- Deterministic task-branch integration with per-run serialized `--no-ff` merges into the integration worktree, clean-worktree enforcement, idempotent re-merge, evidence/events, bounded retries for transient merge failures, and conflict/dirty-worktree abort/block handling; dependents wait while an upstream task is still integrating
 - Startup reconciliation that resets interrupted tasks/attempts/sessions/agents and returns interrupted runs to `approved` without auto-resuming paid inference
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
 - SSH deploy-key generation inside the VM with `repo_credentials` metadata, public-key display, and `git ls-remote` access/branch verification
@@ -62,12 +63,12 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the one-task runtime, but it has only been driven by fake inference clients; no real TensorFold task has run through it.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, and persisted dispatch exist; tool-driven inspection, task-branch integration, review gates, and merge/push integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, and task-branch integration exist; tool-driven inspection, review gates, and base-branch merge/push integration remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - There is no planner repository inspection loop.
 - There is no push/merge integration path.
-- There is no reviewer/tester completion workflow; a run currently pauses at `waiting_for_user` after all tasks succeed.
+- There is no reviewer/tester completion workflow; a run currently pauses at `waiting_for_user` after all tasks succeed and integrate into the run worktree.
 - The UI exposes execution start/stop/resume but has no task board, evidence, usage, or log views.
 - Native structured output remains unsupported by the served model; the prompt fallback is the normal path.
 
@@ -579,18 +580,18 @@ Completed in the current foundation pass:
 - One-task fake-model agent runtime with real tools, worktree confinement, command guardrails, evidence, attempts, sessions, and usage accounting.
 - Persisted scheduler dispatch with dependency order, concurrency, file-scope exclusion, retries, and pause/completion states.
 - Startup reconciliation for interrupted tasks, attempts, sessions, and agents.
+- Deterministic task-branch integration with serialized merges, idempotent re-merge, real-git tests, and conflict abort/block handling.
 
 Next:
 
 1. Run the live planner-inspection test on the Mac Studio and fix host-contract issues.
 2. Add tool-driven planner file inspection beyond the bounded snapshot.
 3. Run one real TensorFold task through persisted dispatch against a temporary repository.
-4. Add deterministic task-branch integration into the run worktree.
-5. Add reviewer/tester completion gates and remediation limits.
-6. Add policy-gated push and merge integration plus Git side-effect recovery.
-7. Add the execution task board, integration status, evidence, usage, and logs UI.
-8. Run a live crash/restart recovery test on the Mac Studio.
-9. Harden stop semantics for in-flight inference and VM commands.
+4. Add reviewer/tester completion gates and remediation limits.
+5. Add policy-gated push and merge integration plus Git side-effect recovery.
+6. Add the execution task board, integration status, evidence, usage, and logs UI.
+7. Run a live crash/restart recovery test on the Mac Studio.
+8. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 
