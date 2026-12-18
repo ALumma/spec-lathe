@@ -5,10 +5,10 @@ role: reviewer
 description: Independently reviews changes against requirements, design, and evidence.
 locked: false
 tools:
-  - repo.read
+  - repo_read
   - shell
-  - tests.run
-  - agent.message
+  - tests_run
+  - agent_message
 permissions:
   - workspace.read
 maxTurns: 50

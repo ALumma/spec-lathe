@@ -31,14 +31,14 @@ Implemented:
 - Execution start creates the run integration worktree when the VM is configured, before flipping the run to `executing`; failures leave the run `approved`
 - One-task agent runtime:
   - builds task context from the snapshotted prompt, PRD, plan, task, scopes, and dependency status
-  - drives a tool loop through the inference client with `repo.read`, `repo.write`, `git.status`, `git.diff`, `git.commit`, `tests.run`, `shell`, and `task.complete`
+  - drives a tool loop through the inference client with `repo_read`, `repo_write`, `git_status`, `git_diff`, `git_commit`, `tests_run`, `shell`, and `task_complete`
   - confines file tools to the task worktree and blocks destructive/integration commands
   - requires evidence for every acceptance criterion, with bounded corrective nudges for text-only replies
   - persists attempts, agent sessions, token usage, and task evidence
   - atomically claims a queued/failed task and an idle agent
   - verified with a fake inference client against real Git worktrees
 - Role-aware completion contracts:
-  - reported test results must match actual `tests.run` evidence
+  - reported test results must match actual `tests_run` evidence
   - tester tasks require at least one recorded test and reject completion while any latest test command is failing
   - reviewer tasks require a structured `pass`/`fail` verdict, with `requiredChanges` required on `fail`
   - review and test evidence are persisted per task attempt
@@ -47,6 +47,11 @@ Implemented:
   - plan submission and approval require at least one reviewer task, so reviewer-less plans fail while still editable
   - blocks completion with `run.completion_blocked` and pauses at `waiting_for_user` on missing or failed evidence
   - remediation after a failed review is currently a manual pause, not an automatic task
+- Live TensorFold/Tart validation:
+  - planner repository inspection and plan synthesis against a temporary GitHub repository
+  - worker, tester, and reviewer tasks through persisted dispatch with `DeepSeek-V4.1-Flash-1214`
+  - task evidence, reviewer pass verdict, integration merge commit, completion gate, and usage ledger verified
+  - inference tool names use underscore form (`repo_read`, `repo_write`, `tests_run`, `task_complete`, etc.) because TensorFold rejects dotted function names; dotted template tool names are normalized
 - Persisted execution scheduler:
   - dispatches dependency-ready tasks up to the eight-agent ceiling
   - blocks overlapping file scopes and respects idle-agent role availability; unscoped tasks serialize against any running task
@@ -121,7 +126,6 @@ The currently served DeepSeek model does not support native `response_format`, s
 
 Not implemented yet:
 
-- Live TensorFold execution of a real task
 - Execution task board, evidence, usage, and logs views
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
@@ -304,8 +308,8 @@ role: worker
 description: Implements scoped changes.
 locked: false
 tools:
-  - repo.read
-  - repo.write
+  - repo_read
+  - repo_write
   - shell
 permissions:
   - workspace.read

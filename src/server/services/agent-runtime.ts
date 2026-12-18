@@ -98,10 +98,10 @@ const gitCommitArguments = z.object({ message: z.string().trim().min(1).max(500)
 const commandArguments = z.object({ command: z.string().trim().min(1).max(2_000) });
 
 const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
-  'repo.read': {
+  repo_read: {
     type: 'function',
     function: {
-      name: 'repo.read',
+      name: 'repo_read',
       description: 'Read a file inside the task worktree.',
       parameters: {
         type: 'object',
@@ -113,10 +113,10 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
       },
     },
   },
-  'repo.write': {
+  repo_write: {
     type: 'function',
     function: {
-      name: 'repo.write',
+      name: 'repo_write',
       description: 'Write a file inside the task worktree. The parent directory must exist.',
       parameters: {
         type: 'object',
@@ -129,26 +129,26 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
       },
     },
   },
-  'git.status': {
+  git_status: {
     type: 'function',
     function: {
-      name: 'git.status',
+      name: 'git_status',
       description: 'Show the working tree status for the task worktree.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
-  'git.diff': {
+  git_diff: {
     type: 'function',
     function: {
-      name: 'git.diff',
+      name: 'git_diff',
       description: 'Show the diff of the task worktree against HEAD.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
-  'git.commit': {
+  git_commit: {
     type: 'function',
     function: {
-      name: 'git.commit',
+      name: 'git_commit',
       description: 'Stage all changes and commit them on the task branch.',
       parameters: {
         type: 'object',
@@ -160,10 +160,10 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
       },
     },
   },
-  'tests.run': {
+  tests_run: {
     type: 'function',
     function: {
-      name: 'tests.run',
+      name: 'tests_run',
       description: 'Run a test or verification command in the task worktree and capture evidence.',
       parameters: {
         type: 'object',
@@ -190,10 +190,10 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
       },
     },
   },
-  'task.complete': {
+  task_complete: {
     type: 'function',
     function: {
-      name: 'task.complete',
+      name: 'task_complete',
       description:
         'Finish the task with a summary, evidence for every acceptance criterion, test results, and unresolved issues.',
       parameters: {
@@ -232,6 +232,7 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
           },
           review: {
             type: 'object',
+            description: 'Required for reviewer tasks; other roles should omit it.',
             properties: {
               verdict: { type: 'string', enum: ['pass', 'fail'] },
               findings: { type: 'array', items: { type: 'string' } },
@@ -249,14 +250,14 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
 };
 
 const TOOL_REQUIREMENTS: Record<string, string[]> = {
-  'repo.read': ['repo.read'],
-  'repo.write': ['repo.write'],
-  'git.status': ['shell', 'git.commit', 'repo.read'],
-  'git.diff': ['shell', 'git.commit', 'repo.read'],
-  'git.commit': ['git.commit', 'repo.write'],
-  'tests.run': ['tests.run', 'shell'],
+  repo_read: ['repo_read'],
+  repo_write: ['repo_write'],
+  git_status: ['shell', 'git_commit', 'repo_read'],
+  git_diff: ['shell', 'git_commit', 'repo_read'],
+  git_commit: ['git_commit', 'repo_write'],
+  tests_run: ['tests_run', 'shell'],
   shell: ['shell'],
-  'task.complete': [],
+  task_complete: [],
 };
 
 const FORBIDDEN_COMMANDS: RegExp[] = [
@@ -361,11 +362,18 @@ function normalizeCriterion(value: string): string {
   return value.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-function availableTools(agentTools: string[]): InferenceFunctionTool[] {
+function normalizeToolName(name: string): string {
+  return name.replaceAll('.', '_');
+}
+
+export function availableTools(agentTools: string[]): InferenceFunctionTool[] {
+  // Template tool lists historically used dotted names (repo.read). Inference
+  // function names must match [A-Za-z0-9_-]+, so normalize both sides.
+  const normalizedAgentTools = new Set(agentTools.map(normalizeToolName));
   return Object.entries(TOOL_DEFINITIONS)
     .filter(([name]) => {
       const required = TOOL_REQUIREMENTS[name] ?? [];
-      return required.length === 0 || required.some((tool) => agentTools.includes(tool));
+      return required.length === 0 || required.some((tool) => normalizedAgentTools.has(tool));
     })
     .map(([, definition]) => definition);
 }
@@ -379,17 +387,18 @@ function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string
     `Task branch: ${worktree.branch}`,
     'Operate only inside the worktree. Use the provided tools and keep changes limited to the task scope.',
     'Do not push, merge, rebase, reset --hard, or delete branches.',
-    'Commit your changes with git.commit and call task.complete with evidence for every acceptance criterion.',
-    'Copy each acceptance criterion verbatim into task.complete.acceptanceCriteria[].criterion.',
+    'Commit your changes with git_commit and call task_complete with evidence for every acceptance criterion.',
+    'Copy each acceptance criterion verbatim into task_complete.acceptanceCriteria[].criterion.',
+    'In task_complete.tests, include only commands actually executed with tests_run, copy each command verbatim with its real exitCode, and do not append status text or summarize other shell commands.',
   ];
   if (agent.role === 'tester') {
     lines.push(
-      'As a tester, run at least one test with tests.run. task.complete is rejected while the latest result for any test command is failing or no test evidence exists.',
+      'As a tester, run at least one test with tests_run. task_complete is rejected while the latest result for any test command is failing or no test evidence exists.',
     );
   }
   if (agent.role === 'reviewer') {
     lines.push(
-      'As a reviewer, include review { verdict: "pass" | "fail", findings, requiredChanges } in task.complete. A fail verdict must include requiredChanges.',
+      'As a reviewer, include review { verdict: "pass" | "fail", findings, requiredChanges } in task_complete. A fail verdict must include requiredChanges.',
     );
   }
   return lines.join('\n');
@@ -647,7 +656,7 @@ export class AgentRuntime {
         messages.push({
           role: 'user',
           content:
-            'You must call one of the provided tools. Continue the task with tool calls and finish with task.complete; do not reply with prose only.',
+            'You must call one of the provided tools. Continue the task with tool calls and finish with task_complete; do not reply with prose only.',
         });
         continue;
       }
@@ -660,7 +669,7 @@ export class AgentRuntime {
           toolCallId: call.id,
           content: serializeOutcome(outcome),
         });
-        if (call.name === 'task.complete' && outcome.completion) {
+        if (call.name === 'task_complete' && outcome.completion) {
           return outcome.completion;
         }
       }
@@ -756,7 +765,7 @@ export class AgentRuntime {
         summary: outcome.completion.summary,
         payload: outcome.completion,
       });
-      if (outcome.completion.review) {
+      if (outcome.completion.review && context.agent.role === 'reviewer') {
         this.options.store.appendTaskEvidence({
           taskId: context.task.id,
           taskAttemptId: context.attempt.id,
@@ -770,21 +779,21 @@ export class AgentRuntime {
 
   private async dispatchTool(call: InferenceToolCall, context: LoopContext): Promise<ToolOutcome> {
     switch (call.name) {
-      case 'repo.read':
+      case 'repo_read':
         return this.repoRead(context.worktree, call.arguments);
-      case 'repo.write':
+      case 'repo_write':
         return this.repoWrite(context.worktree, call.arguments);
-      case 'git.status':
+      case 'git_status':
         return this.gitStatus(context.worktree);
-      case 'git.diff':
+      case 'git_diff':
         return this.gitDiff(context.worktree);
-      case 'git.commit':
+      case 'git_commit':
         return this.gitCommit(context.worktree, call.arguments);
-      case 'tests.run':
-        return this.runCommand(context.worktree, call.arguments, 'tests.run');
+      case 'tests_run':
+        return this.runCommand(context.worktree, call.arguments, 'tests_run');
       case 'shell':
         return this.runCommand(context.worktree, call.arguments, 'shell');
-      case 'task.complete':
+      case 'task_complete':
         return this.completeTask(context, call.arguments);
       default:
         return { ok: false, error: `Unknown tool: ${call.name}` };
@@ -793,7 +802,7 @@ export class AgentRuntime {
 
   private async repoRead(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
     const parsed = repoReadArguments.safeParse(rawArguments);
-    if (!parsed.success) return { ok: false, error: 'repo.read requires a relative path' };
+    if (!parsed.success) return { ok: false, error: 'repo_read requires a relative path' };
     const path = normalizeRelativePath(parsed.data.path);
     const script = [
       'set -e',
@@ -816,7 +825,7 @@ export class AgentRuntime {
   private async repoWrite(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
     const parsed = repoWriteArguments.safeParse(rawArguments);
     if (!parsed.success) {
-      return { ok: false, error: 'repo.write requires a relative path and string content' };
+      return { ok: false, error: 'repo_write requires a relative path and string content' };
     }
     const path = normalizeRelativePath(parsed.data.path);
     const script = [
@@ -865,7 +874,7 @@ export class AgentRuntime {
 
   private async gitCommit(worktree: RunWorktree, rawArguments: unknown): Promise<ToolOutcome> {
     const parsed = gitCommitArguments.safeParse(rawArguments);
-    if (!parsed.success) return { ok: false, error: 'git.commit requires a commit message' };
+    if (!parsed.success) return { ok: false, error: 'git_commit requires a commit message' };
     const script = [
       'set -e',
       `cd ${shellQuote(worktree.path)}`,
@@ -913,7 +922,7 @@ export class AgentRuntime {
       error: result.stderr || undefined,
       exitCode: result.exitCode,
     };
-    if (toolName === 'tests.run') {
+    if (toolName === 'tests_run') {
       outcome.test = {
         command: parsed.data.command,
         exitCode: result.exitCode,
@@ -929,7 +938,7 @@ export class AgentRuntime {
     if (!parsed.success) {
       return {
         ok: false,
-        error: `task.complete payload is invalid: ${parsed.error.issues
+        error: `task_complete payload is invalid: ${parsed.error.issues
           .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
           .join('; ')}`,
       };
@@ -957,7 +966,7 @@ export class AgentRuntime {
     if (unmatched.length > 0) {
       return {
         ok: false,
-        error: `Reported test results must come from tests.run: ${unmatched
+        error: `Reported test results must come from tests_run: ${unmatched
           .map((test) => `${test.command} (exit ${test.exitCode})`)
           .join('; ')}`,
       };
@@ -967,7 +976,7 @@ export class AgentRuntime {
       if (recorded.length === 0) {
         return {
           ok: false,
-          error: 'Tester tasks must run at least one test with tests.run before completing',
+          error: 'Tester tasks must run at least one test with tests_run before completing',
         };
       }
       const latestByCommand = new Map<string, number>();
@@ -984,7 +993,7 @@ export class AgentRuntime {
       if (completion.tests.length === 0) {
         return {
           ok: false,
-          error: 'Tester task.complete must include at least one passing test result',
+          error: 'Tester task_complete must include at least one passing test result',
         };
       }
     }
@@ -992,7 +1001,7 @@ export class AgentRuntime {
     if (task.role === 'reviewer' && !completion.review) {
       return {
         ok: false,
-        error: 'Reviewer task.complete must include a structured review verdict',
+        error: 'Reviewer task_complete must include a structured review verdict',
       };
     }
 

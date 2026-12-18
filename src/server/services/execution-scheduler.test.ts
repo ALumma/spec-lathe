@@ -215,7 +215,7 @@ function agentSnapshot(role: string, ordinal: number): RunAgentSnapshot {
     role,
     ordinal,
     systemPrompt: `You are a ${role}.`,
-    tools: ['repo.read', 'repo.write', 'git.commit', 'tests.run', 'shell'],
+    tools: ['repo_read', 'repo_write', 'git_commit', 'tests_run', 'shell'],
     permissions: [],
     maxTurns: 10,
     configHash: 'hash',

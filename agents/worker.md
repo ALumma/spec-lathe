@@ -5,12 +5,12 @@ role: worker
 description: Implements scoped changes in an isolated Git worktree and reports evidence.
 locked: false
 tools:
-  - repo.read
-  - repo.write
+  - repo_read
+  - repo_write
   - shell
-  - tests.run
-  - git.commit
-  - agent.message
+  - tests_run
+  - git_commit
+  - agent_message
 permissions:
   - workspace.read
   - workspace.write

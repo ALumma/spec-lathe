@@ -38,7 +38,7 @@ function worker(): RunAgentSnapshot {
     role: 'worker',
     ordinal: 1,
     systemPrompt: 'You are a worker.',
-    tools: ['repo.read', 'repo.write', 'git.commit'],
+    tools: ['repo_read', 'repo_write', 'git_commit'],
     permissions: [],
     maxTurns: 10,
     configHash: 'hash',

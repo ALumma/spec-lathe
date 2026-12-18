@@ -5,15 +5,15 @@ role: planner
 description: Fixed project planner. Owns requirements analysis, design, traceability, and task decomposition.
 locked: true
 tools:
-  - user.chat
-  - repo.inspect
-  - plan.write
-  - task.read
-  - task.assign
-  - agent.message
+  - user_chat
+  - repo_inspect
+  - plan_write
+  - task_read
+  - task_assign
+  - agent_message
 permissions:
   - project.read
-  - plan.write
+  - plan_write
   - roster.read
 maxTurns: 120
 ---
