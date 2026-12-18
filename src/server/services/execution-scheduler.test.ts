@@ -6,6 +6,7 @@ import { AppError } from '../errors';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
 import { ExecutionScheduler, type SchedulerRuntime } from './execution-scheduler';
+import type { IntegrationResult, TaskIntegrator } from './integration-service';
 
 class FakeRuntime implements SchedulerRuntime {
   readonly calls: string[] = [];
@@ -97,6 +98,52 @@ class FakeRuntime implements SchedulerRuntime {
     } finally {
       this.active -= 1;
     }
+  }
+}
+
+class FakeIntegrator implements TaskIntegrator {
+  readonly calls: string[] = [];
+  readonly failures = new Set<string>();
+  readonly transientFailures = new Map<string, number>();
+  readonly gates = new Map<string, Promise<void>>();
+  readonly releases = new Map<string, () => void>();
+
+  hold(taskId: string): void {
+    let release!: () => void;
+    this.gates.set(
+      taskId,
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    this.releases.set(taskId, release);
+  }
+
+  release(taskId: string): void {
+    this.releases.get(taskId)?.();
+    this.releases.delete(taskId);
+  }
+
+  async integrateTask(runId: string, taskId: string): Promise<IntegrationResult> {
+    this.calls.push(taskId);
+    const gate = this.gates.get(taskId);
+    if (gate) await gate;
+    const transientRemaining = this.transientFailures.get(taskId) ?? 0;
+    if (transientRemaining > 0) {
+      this.transientFailures.set(taskId, transientRemaining - 1);
+      throw new AppError(502, 'TASK_MERGE_FAILED', `Transient merge failure for ${taskId}`);
+    }
+    if (this.failures.has(taskId)) {
+      throw new AppError(409, 'TASK_MERGE_CONFLICT', `Conflict integrating ${taskId}`);
+    }
+    return {
+      taskId,
+      taskBranch: `task-${taskId}`,
+      integrationBranch: `integration-${runId}`,
+      mergeCommit: 'a'.repeat(40),
+      merged: true,
+      alreadyIntegrated: false,
+    };
   }
 }
 
@@ -226,6 +273,120 @@ describe('ExecutionScheduler', () => {
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
     expect(store.listEvents(runId).some((event) => event.type === 'run.execution_completed')).toBe(
       true,
+    );
+  });
+
+  it('waits for task integration before dispatching dependents', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/one'] }),
+        task('T-2', 'worker', { dependsOn: ['T-1'], fileScopes: ['src/two'] }),
+        task('T-3', 'worker', { fileScopes: ['src/three'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('worker', 2)],
+    );
+    const runtime = new FakeRuntime(store);
+    const integrator = new FakeIntegrator();
+    integrator.hold(taskIds.get('T-1')!);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      integrator,
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
+
+    const running = scheduler.run(runId);
+    await tick();
+
+    expect(runtime.calls).toEqual([taskIds.get('T-1'), taskIds.get('T-3')]);
+    expect(integrator.calls).toEqual([taskIds.get('T-1'), taskIds.get('T-3')]);
+    expect(runtime.calls).not.toContain(taskIds.get('T-2'));
+    expect(store.getTask(taskIds.get('T-2')!)?.status).toBe('queued');
+
+    integrator.release(taskIds.get('T-1')!);
+    await running;
+
+    expect(runtime.calls).toContain(taskIds.get('T-2'));
+    expect(integrator.calls).toContain(taskIds.get('T-2'));
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
+  it('blocks a task and its dependents when integration conflicts', async () => {
+    const { runId, taskIds } = createRun(
+      [task('T-1', 'worker'), task('T-2', 'worker', { dependsOn: ['T-1'] })],
+      [agentSnapshot('worker', 1)],
+    );
+    const taskId = taskIds.get('T-1')!;
+    const runtime = new FakeRuntime(store);
+    const integrator = new FakeIntegrator();
+    integrator.failures.add(taskId);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      integrator,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(runtime.calls).toEqual([taskId]);
+    expect(integrator.calls).toEqual([taskId]);
+    expect(store.getTask(taskId)?.status).toBe('blocked');
+    expect(store.getTask(taskIds.get('T-2')!)?.status).toBe('blocked');
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.listEvents(runId).some((event) => event.type === 'run.task.dispatch_failed')).toBe(
+      false,
+    );
+  });
+
+  it('retries transient integration failures without rerunning the task', async () => {
+    const { runId, taskIds } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const taskId = taskIds.get('T-1')!;
+    const runtime = new FakeRuntime(store);
+    const integrator = new FakeIntegrator();
+    integrator.transientFailures.set(taskId, 2);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      integrator,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+      maxIntegrationAttempts: 3,
+    });
+
+    await scheduler.run(runId);
+
+    expect(runtime.calls).toEqual([taskId]);
+    expect(integrator.calls).toEqual([taskId, taskId, taskId]);
+    expect(store.getTask(taskId)?.status).toBe('succeeded');
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
+  it('blocks a task when transient integration failures exhaust attempts', async () => {
+    const { runId, taskIds } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const taskId = taskIds.get('T-1')!;
+    const runtime = new FakeRuntime(store);
+    const integrator = new FakeIntegrator();
+    integrator.transientFailures.set(taskId, 3);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      integrator,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+      maxIntegrationAttempts: 3,
+    });
+
+    await scheduler.run(runId);
+
+    expect(runtime.calls).toEqual([taskId]);
+    expect(integrator.calls).toEqual([taskId, taskId, taskId]);
+    expect(store.getTask(taskId)?.status).toBe('blocked');
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.listEvents(runId).some((event) => event.type === 'run.task.dispatch_failed')).toBe(
+      false,
     );
   });
 

@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch when a VM is configured; Git merge/push integration and the execution UI are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch and deterministic task-branch integration when a VM is configured; base-branch merge/push integration and the execution UI are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -45,6 +45,13 @@ Implemented:
   - stops dispatching when the run leaves `executing`; the agent loop checks the stop signal between turns
   - a deliberate stop records a stopped attempt/session, returns the task to `queued`, and emits `run.task.stopped` instead of a failure event
   - in-flight inference or VM commands may finish before the next turn-boundary stop check
+- Deterministic task-branch integration:
+  - serializes merges per run into the integration worktree with `git merge --no-ff`
+  - dependency dispatch waits until the upstream task's in-flight promise finishes integration
+  - requires a clean task worktree and records merge evidence and `run.task.integrated` events
+  - is idempotent when a task branch is already an ancestor of the integration head
+  - aborts conflicting merges, preserves task branches, blocks the task, and pauses the run
+  - retries transient merge failures up to three attempts before blocking; conflicts and dirty worktrees block immediately
 - Startup reconciliation:
   - resets interrupted tasks, attempts, sessions, and agents left `running`
   - returns interrupted runs to `approved` instead of silently resuming paid inference
@@ -105,7 +112,6 @@ The currently served DeepSeek model does not support native `response_format`, s
 Not implemented yet:
 
 - Live TensorFold execution of a real task
-- Deterministic task-branch integration into the run worktree
 - Execution task board, evidence, usage, and logs views
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot

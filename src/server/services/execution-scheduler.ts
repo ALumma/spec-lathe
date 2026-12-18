@@ -2,6 +2,7 @@ import type { RunTask } from '../../shared/types';
 import { AppError } from '../errors';
 import type { Store } from '../persistence/store';
 import { errorMessage } from '../vm/errors';
+import type { TaskIntegrator } from './integration-service';
 
 export interface SchedulerRuntime {
   runTask(runId: string, taskId: string): Promise<unknown>;
@@ -10,12 +11,25 @@ export interface SchedulerRuntime {
 export interface ExecutionSchedulerOptions {
   store: Store;
   runtime: SchedulerRuntime;
+  integrator?: TaskIntegrator;
   maxConcurrent?: number;
   retryDelayMs?: number;
+  maxIntegrationAttempts?: number;
 }
 
 const BLOCKING_CODES = new Set(['PLANNER_TASK_FORBIDDEN', 'AGENT_ROLE_MISMATCH']);
 const STOP_CODES = new Set(['RUN_STOPPED']);
+const INTEGRATION_CODES = new Set([
+  'TASK_MERGE_CONFLICT',
+  'TASK_MERGE_FAILED',
+  'TASK_WORKTREE_DIRTY',
+  'WORKTREE_NOT_READY',
+]);
+const TERMINAL_INTEGRATION_CODES = new Set([
+  'TASK_MERGE_CONFLICT',
+  'TASK_WORKTREE_DIRTY',
+  'TASK_NOT_SUCCEEDED',
+]);
 
 function normalizeScope(scope: string): string {
   return scope.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -51,6 +65,7 @@ function sleep(ms: number): Promise<void> {
 export class ExecutionScheduler {
   private readonly maxConcurrent: number;
   private readonly retryDelayMs: number;
+  private readonly maxIntegrationAttempts: number;
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly retryNotBefore = new Map<string, number>();
@@ -58,6 +73,7 @@ export class ExecutionScheduler {
   constructor(private readonly options: ExecutionSchedulerOptions) {
     this.maxConcurrent = Math.min(Math.max(options.maxConcurrent ?? 8, 1), 8);
     this.retryDelayMs = Math.max(options.retryDelayMs ?? 1_000, 0);
+    this.maxIntegrationAttempts = Math.max(options.maxIntegrationAttempts ?? 3, 1);
   }
 
   start(runId: string): void {
@@ -155,7 +171,36 @@ export class ExecutionScheduler {
   private launch(runId: string, task: RunTask): void {
     const promise = this.options.runtime
       .runTask(runId, task.id)
-      .then(() => {})
+      .then(async () => {
+        if (!this.options.integrator) return;
+        const current = this.options.store.getTask(task.id);
+        if (current?.status !== 'succeeded') return;
+        for (let attempt = 1; attempt <= this.maxIntegrationAttempts; attempt += 1) {
+          try {
+            await this.options.integrator.integrateTask(runId, task.id);
+            return;
+          } catch (error) {
+            const code = error instanceof AppError ? error.code : null;
+            const terminal = code !== null && TERMINAL_INTEGRATION_CODES.has(code);
+            if (!code || !INTEGRATION_CODES.has(code)) {
+              this.options.store.appendEvent({
+                runId,
+                taskId: task.id,
+                type: 'run.task.integration_failed',
+                payload: { error: errorMessage(error), conflict: false, attempt },
+              });
+            }
+            if (terminal || attempt >= this.maxIntegrationAttempts) {
+              const latest = this.options.store.getTask(task.id);
+              if (latest && latest.status !== 'blocked') {
+                this.options.store.setTaskStatus(task.id, 'blocked', errorMessage(error));
+              }
+              return;
+            }
+            if (this.retryDelayMs > 0) await sleep(this.retryDelayMs);
+          }
+        }
+      })
       .catch((error) => {
         if (error instanceof AppError && STOP_CODES.has(error.code)) return;
         this.options.store.appendEvent({
@@ -193,7 +238,10 @@ export class ExecutionScheduler {
 
   private dependenciesSucceeded(tasks: RunTask[], task: RunTask): boolean {
     const byPlanId = new Map(tasks.map((candidate) => [candidate.planTaskId, candidate]));
-    return task.dependsOn.every((dependency) => byPlanId.get(dependency)?.status === 'succeeded');
+    return task.dependsOn.every((dependency) => {
+      const candidate = byPlanId.get(dependency);
+      return candidate?.status === 'succeeded' && !this.inflight.has(candidate.id);
+    });
   }
 
   private blockUnrunnableTasks(runId: string): void {
