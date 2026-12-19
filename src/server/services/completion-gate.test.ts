@@ -138,7 +138,12 @@ describe('CompletionGate', () => {
       { kind: 'review', payload: { verdict: 'pass', findings: [], requiredChanges: [] } },
     ]);
 
-    expect(gate.evaluate(run.id)).toEqual({ passed: true, issues: [], requiredChanges: [] });
+    expect(gate.evaluate(run.id)).toEqual({
+      passed: true,
+      issues: [],
+      requiredChanges: [],
+      failedReviews: [],
+    });
   });
 
   it('fails without a reviewer task', () => {
@@ -222,6 +227,85 @@ describe('CompletionGate', () => {
       { kind: 'review', payload: { verdict: 'pass' } },
     ]);
 
-    expect(gate.evaluate(run.id)).toEqual({ passed: true, issues: [], requiredChanges: [] });
+    expect(gate.evaluate(run.id)).toEqual({
+      passed: true,
+      issues: [],
+      requiredChanges: [],
+      failedReviews: [],
+    });
+  });
+
+  it('returns structured failed review details for remediation', () => {
+    const { run, tasksById, agentsByRole } = createRun(
+      [task('T-1', 'worker'), task('T-2', 'reviewer')],
+      ['worker', 'reviewer'],
+    );
+    succeedTask(tasksById.get('T-1')!.id, agentsByRole.get('worker')!.id);
+    const reviewer = tasksById.get('T-2')!;
+    succeedTask(reviewer.id, agentsByRole.get('reviewer')!.id, [
+      {
+        kind: 'review',
+        payload: {
+          verdict: 'fail',
+          findings: ['Edge case is missing'],
+          requiredChanges: ['Add the missing edge-case test', 'Handle empty input'],
+        },
+      },
+    ]);
+
+    const result = gate.evaluate(run.id);
+
+    expect(result.passed).toBe(false);
+    expect(result.failedReviews).toEqual([
+      {
+        taskId: reviewer.id,
+        planTaskId: 'T-2',
+        remediationRound: 0,
+        findings: ['Edge case is missing'],
+        requiredChanges: ['Add the missing edge-case test', 'Handle empty input'],
+      },
+    ]);
+  });
+
+  it('ignores a failed review after a passing re-review supersedes it', () => {
+    const { run, tasksById, agentsByRole } = createRun(
+      [task('T-1', 'worker'), task('T-2', 'reviewer')],
+      ['worker', 'reviewer'],
+    );
+    succeedTask(tasksById.get('T-1')!.id, agentsByRole.get('worker')!.id);
+    const originalReviewer = tasksById.get('T-2')!;
+    succeedTask(originalReviewer.id, agentsByRole.get('reviewer')!.id, [
+      {
+        kind: 'review',
+        payload: { verdict: 'fail', findings: [], requiredChanges: ['Fix it'] },
+      },
+    ]);
+    const [reReview] = store.createSyntheticTasks([
+      {
+        runId: run.id,
+        planVersion: originalReviewer.planVersion,
+        planTaskId: 'REVIEW-R1-T-2',
+        taskKind: 're_review',
+        remediationRound: 1,
+        supersedesTaskId: originalReviewer.id,
+        title: 'Re-review round 1',
+        description: 'Re-review the fix.',
+        role: 'reviewer',
+        dependsOn: [],
+        requirementIds: ['R-1'],
+        acceptanceCriteria: ['T-2 complete'],
+        fileScopes: [],
+      },
+    ]);
+    succeedTask(reReview!.id, agentsByRole.get('reviewer')!.id, [
+      { kind: 'review', payload: { verdict: 'pass', findings: [], requiredChanges: [] } },
+    ]);
+
+    expect(gate.evaluate(run.id)).toEqual({
+      passed: true,
+      issues: [],
+      requiredChanges: [],
+      failedReviews: [],
+    });
   });
 });

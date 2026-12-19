@@ -1,8 +1,13 @@
 import type { RunTask } from '../../shared/types';
 import { AppError } from '../errors';
-import type { Store } from '../persistence/store';
+import type { Store, SyntheticTaskInput } from '../persistence/store';
 import { errorMessage } from '../vm/errors';
-import { CompletionGate } from './completion-gate';
+import {
+  CompletionGate,
+  MAX_REVIEW_REMEDIATION_ROUNDS,
+  type CompletionGateResult,
+  type FailedReview,
+} from './completion-gate';
 import type { TaskIntegrator } from './integration-service';
 
 export interface SchedulerRuntime {
@@ -57,6 +62,81 @@ function taskScopesConflict(left: string[], right: string[]): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function bulletList(values: string[], fallback: string): string {
+  const entries = values.length > 0 ? values : [fallback];
+  return entries.map((entry) => `- ${entry}`).join('\n');
+}
+
+function reviewChainRootPlanTaskId(tasks: RunTask[], reviewer: RunTask): string {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  let current = reviewer;
+  const seen = new Set<string>();
+  while (current.supersedesTaskId && !seen.has(current.id)) {
+    seen.add(current.id);
+    const previous = byId.get(current.supersedesTaskId);
+    if (!previous) break;
+    current = previous;
+  }
+  return current.planTaskId;
+}
+
+function buildRemediationDescription(
+  reviewer: RunTask,
+  failedReview: FailedReview,
+  round: number,
+): string {
+  const lines = [
+    `Remediation round ${round} of ${MAX_REVIEW_REMEDIATION_ROUNDS} for failed review task ${reviewer.planTaskId} (${reviewer.title}).`,
+    '',
+    'Reviewer-required changes:',
+    bulletList(failedReview.requiredChanges, 'Address the reviewer findings'),
+  ];
+  if (failedReview.findings.length > 0) {
+    lines.push(
+      '',
+      'Reviewer findings:',
+      failedReview.findings.map((finding) => `- ${finding}`).join('\n'),
+    );
+  }
+  lines.push(
+    '',
+    'Reviewer task description:',
+    reviewer.description,
+    '',
+    'Inspect the integrated repository changes, implement every required change, run relevant tests, and commit the fix. Keep changes focused on the remediation.',
+  );
+  return lines.join('\n');
+}
+
+function buildReReviewDescription(
+  reviewer: RunTask,
+  failedReview: FailedReview,
+  round: number,
+  remediationPlanTaskId: string,
+): string {
+  const lines = [
+    `Re-review round ${round} of ${MAX_REVIEW_REMEDIATION_ROUNDS} after remediation task ${remediationPlanTaskId} addressed the failed review of ${reviewer.planTaskId}.`,
+    '',
+    'Previously required changes:',
+    bulletList(failedReview.requiredChanges, 'Review the remediation for the prior findings'),
+  ];
+  if (failedReview.findings.length > 0) {
+    lines.push(
+      '',
+      'Previous review findings:',
+      failedReview.findings.map((finding) => `- ${finding}`).join('\n'),
+    );
+  }
+  lines.push(
+    '',
+    'Verify that the remediation addressed every required change and that the implementation and evidence still satisfy the acceptance criteria. Return a new structured pass or fail verdict.',
+    '',
+    'Original reviewer task description:',
+    reviewer.description,
+  );
+  return lines.join('\n');
 }
 
 /**
@@ -118,7 +198,8 @@ export class ExecutionScheduler {
           await sleep(wait);
           continue;
         }
-        this.finishRun(runId);
+        const continues = this.finishRun(runId);
+        if (continues) continue;
         return;
       }
 
@@ -292,9 +373,9 @@ export class ExecutionScheduler {
     return Number.isFinite(earliest) ? Math.max(earliest - now, 0) : 0;
   }
 
-  private finishRun(runId: string): void {
+  private finishRun(runId: string): boolean {
     const run = this.options.store.getRun(runId);
-    if (!run || run.status !== 'executing') return;
+    if (!run || run.status !== 'executing') return false;
     const tasks = this.options.store.listRunTasks(runId);
     const failed = tasks.filter((task) => task.status === 'failed');
     const blocked = tasks.filter((task) => task.status === 'blocked');
@@ -306,29 +387,34 @@ export class ExecutionScheduler {
         const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
           fromStatus: 'executing',
         });
-        if (!updated) return;
+        if (!updated) return false;
         this.options.store.appendEvent({
           runId,
           type: 'run.execution_completed',
           payload: { taskCount: tasks.length },
         });
-        return;
+        return false;
+      }
+      if (gate.failedReviews.length > 0) {
+        return this.remediateFailedReviews(runId, tasks, gate);
       }
       const error = `Completion blocked: ${gate.issues.join('; ')}`;
       const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
         error,
         fromStatus: 'executing',
       });
-      if (!updated) return;
+      if (!updated) return false;
       this.options.store.appendEvent({
         runId,
         type: 'run.completion_blocked',
         payload: {
           issues: gate.issues,
           requiredChanges: gate.requiredChanges,
+          humanConsultationRequired: false,
+          autoMergeAllowed: false,
         },
       });
-      return;
+      return false;
     }
 
     const error =
@@ -339,7 +425,7 @@ export class ExecutionScheduler {
       error,
       fromStatus: 'executing',
     });
-    if (!updated) return;
+    if (!updated) return false;
     this.options.store.appendEvent({
       runId,
       type: 'run.execution_paused',
@@ -349,5 +435,199 @@ export class ExecutionScheduler {
         error,
       },
     });
+    return false;
+  }
+
+  private remediateFailedReviews(
+    runId: string,
+    tasks: RunTask[],
+    gate: CompletionGateResult,
+  ): boolean {
+    const failedReviews = gate.failedReviews;
+    if (failedReviews.some((review) => review.remediationRound >= MAX_REVIEW_REMEDIATION_ROUNDS)) {
+      this.escalateReviewFailure(
+        runId,
+        gate,
+        `Review remediation reached its ${MAX_REVIEW_REMEDIATION_ROUNDS}-round limit`,
+      );
+      return false;
+    }
+
+    const byId = new Map(tasks.map((task) => [task.id, task]));
+    const planned: {
+      reviewer: RunTask;
+      failedReview: FailedReview;
+      round: number;
+      role: string;
+      remediationInput: SyntheticTaskInput;
+      reReviewInput: SyntheticTaskInput;
+    }[] = [];
+
+    for (const failedReview of failedReviews) {
+      const reviewer = byId.get(failedReview.taskId);
+      if (!reviewer) {
+        this.escalateReviewFailure(
+          runId,
+          gate,
+          `Failed review task ${failedReview.taskId} was not found`,
+        );
+        return false;
+      }
+      const role = this.selectRemediationRole(runId, tasks, reviewer);
+      if (!role) {
+        this.escalateReviewFailure(
+          runId,
+          gate,
+          `No available remediation role can address review task ${reviewer.planTaskId}`,
+        );
+        return false;
+      }
+
+      const round = failedReview.remediationRound + 1;
+      const rootPlanTaskId = reviewChainRootPlanTaskId(tasks, reviewer);
+      const remediationPlanTaskId = `REMEDIATION-R${round}-${rootPlanTaskId}`;
+      const reReviewPlanTaskId = `REVIEW-R${round}-${rootPlanTaskId}`;
+      const acceptanceCriteria =
+        failedReview.requiredChanges.length > 0
+          ? failedReview.requiredChanges.map((change) => `Required change addressed: ${change}`)
+          : ['All reviewer-required changes are addressed'];
+
+      const remediationInput: SyntheticTaskInput = {
+        runId,
+        planVersion: reviewer.planVersion,
+        planTaskId: remediationPlanTaskId,
+        taskKind: 'remediation',
+        remediationRound: round,
+        supersedesTaskId: null,
+        title: `Remediate review round ${round}: ${reviewer.title}`,
+        description: buildRemediationDescription(reviewer, failedReview, round),
+        role,
+        dependsOn: [reviewer.planTaskId],
+        requirementIds: reviewer.requirementIds,
+        acceptanceCriteria,
+        fileScopes: reviewer.fileScopes,
+      };
+      const reReviewInput: SyntheticTaskInput = {
+        runId,
+        planVersion: reviewer.planVersion,
+        planTaskId: reReviewPlanTaskId,
+        taskKind: 're_review',
+        remediationRound: round,
+        supersedesTaskId: reviewer.id,
+        title: `Re-review round ${round}: ${reviewer.title}`,
+        description: buildReReviewDescription(reviewer, failedReview, round, remediationPlanTaskId),
+        role: 'reviewer',
+        dependsOn: [remediationPlanTaskId],
+        requirementIds: reviewer.requirementIds,
+        acceptanceCriteria:
+          reviewer.acceptanceCriteria.length > 0
+            ? reviewer.acceptanceCriteria
+            : ['Review sign-off evidence is recorded'],
+        fileScopes: reviewer.fileScopes,
+      };
+      planned.push({
+        reviewer,
+        failedReview,
+        round,
+        role,
+        remediationInput,
+        reReviewInput,
+      });
+    }
+
+    const inputs: SyntheticTaskInput[] = [];
+    for (const entry of planned) {
+      inputs.push(entry.remediationInput, entry.reReviewInput);
+    }
+    const created = this.options.store.createSyntheticTasks(inputs);
+
+    for (let index = 0; index < planned.length; index += 1) {
+      const entry = planned[index]!;
+      const remediationTask = created[index * 2]!;
+      const reReviewTask = created[index * 2 + 1]!;
+      this.options.store.appendEvent({
+        runId,
+        taskId: remediationTask.id,
+        type: 'run.remediation.started',
+        payload: {
+          round: entry.round,
+          maxRounds: MAX_REVIEW_REMEDIATION_ROUNDS,
+          role: entry.role,
+          reviewerTaskId: entry.reviewer.id,
+          reviewerPlanTaskId: entry.reviewer.planTaskId,
+          remediationTaskId: remediationTask.id,
+          remediationPlanTaskId: remediationTask.planTaskId,
+          reReviewTaskId: reReviewTask.id,
+          reReviewPlanTaskId: reReviewTask.planTaskId,
+          requiredChanges: entry.failedReview.requiredChanges,
+          findings: entry.failedReview.findings,
+        },
+      });
+    }
+    return true;
+  }
+
+  private selectRemediationRole(runId: string, tasks: RunTask[], reviewer: RunTask): string | null {
+    const agents = this.options.store
+      .listRunAgents(runId)
+      .filter((agent) => agent.role !== 'planner' && agent.role !== 'reviewer');
+    const writableRoles = new Set<string>();
+    for (const agent of agents) {
+      const config = this.options.store.getRunAgentConfig(runId, agent.id);
+      if (config?.tools.some((tool) => tool.replaceAll('.', '_') === 'repo_write')) {
+        writableRoles.add(agent.role);
+      }
+    }
+    if (writableRoles.size === 0) return null;
+
+    // Prefer implementation-capable owners, then upstream roles. Testers can
+    // write tests, so they remain a last-resort remediation role only when no
+    // other writable role is available.
+    const preferred: string[] = [];
+    if (writableRoles.has('worker')) preferred.push('worker');
+    for (const dependencyId of reviewer.dependsOn) {
+      const dependency = tasks.find((task) => task.planTaskId === dependencyId);
+      if (dependency && dependency.role !== 'tester' && writableRoles.has(dependency.role)) {
+        preferred.push(dependency.role);
+      }
+    }
+    for (const role of writableRoles) {
+      if (role !== 'tester' && !preferred.includes(role)) preferred.push(role);
+    }
+    for (const role of preferred) {
+      if (writableRoles.has(role)) return role;
+    }
+    return writableRoles.has('tester') ? 'tester' : null;
+  }
+
+  private escalateReviewFailure(runId: string, gate: CompletionGateResult, reason: string): void {
+    const failedReviews = gate.failedReviews;
+    const roundsAttempted = Math.max(...failedReviews.map((review) => review.remediationRound), 0);
+    const error = `Human consultation required: ${reason}; ${gate.issues.join('; ')}`;
+    const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
+      error,
+      fromStatus: 'executing',
+    });
+    if (!updated) return;
+    const payload = {
+      reason,
+      issues: gate.issues,
+      requiredChanges: gate.requiredChanges,
+      failedReviews,
+      remediationRounds: roundsAttempted,
+      maxRemediationRounds: MAX_REVIEW_REMEDIATION_ROUNDS,
+      humanConsultationRequired: true,
+      autoMergeAllowed: false,
+    };
+    if (roundsAttempted >= MAX_REVIEW_REMEDIATION_ROUNDS) {
+      this.options.store.appendEvent({ runId, type: 'run.remediation.exhausted', payload });
+    } else {
+      this.options.store.appendEvent({
+        runId,
+        type: 'run.human_consultation_required',
+        payload,
+      });
+    }
+    this.options.store.appendEvent({ runId, type: 'run.completion_blocked', payload });
   }
 }

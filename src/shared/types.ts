@@ -2,6 +2,8 @@ import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { Plan } from './plan';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
 
+export type TaskKind = 'plan' | 'remediation' | 're_review';
+
 export interface Project {
   id: string;
   name: string;
@@ -199,6 +201,9 @@ export interface RunTask {
   runId: string;
   planVersion: number;
   planTaskId: string;
+  taskKind: TaskKind;
+  remediationRound: number;
+  supersedesTaskId: string | null;
   title: string;
   description: string;
   role: string;

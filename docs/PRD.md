@@ -671,12 +671,12 @@ These notes reflect the current implementation and benchmark state; they do not 
 
 - Planner chat, bounded read-only repository inspection, tool-driven read-only planner file inspection (`repo_list`, `repo_read`, `repo_search`), and separate plan synthesis are implemented; planner chat and plan synthesis are live-validated against TensorFold.
 - Tart VM lifecycle, programmatic start/stop, SSH execution, repository deploy-key generation/verification, run-workspace cloning, and bounded planner inspection are implemented and smoke-tested.
-- Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, tester/reviewer completion contracts, the completion gate, and startup reconciliation are implemented.
+- Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, tester/reviewer completion contracts, the completion gate, bounded four-round reviewer remediation with human-consultation fallback, and startup reconciliation are implemented.
 - A live TensorFold/Tart smoke passed for one small plan on `DeepSeek-V4.1-Flash-1214`: planner inspection/synthesis, worker/tester/reviewer execution, evidence, reviewer pass, integration merge, completion gate, and usage accounting. Inference tool names use underscore form because TensorFold rejects dotted function names; legacy dotted template tool names are normalized.
 - Not yet implemented:
   - fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated base-branch push/merge, branch-protection/PR-rule handling, and Git/PR side-effect recovery
   - immediate local task worktree/branch cleanup after merge
-  - explicit blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback
+  - explicit blocking-question `awaiting_answers` handling and explicit planner/human choices to proceed without auto-merge after remediation exhaustion
   - truthful task-board, evidence, usage, log, PR-status, and agent-history UI plus SSE streaming and REST endpoints
   - agent-to-agent messaging and configured communication-topology enforcement
   - web template editing, configurable environment/secrets UI, Tailscale/launchd deployment automation, and secret redaction in stored logs/evidence

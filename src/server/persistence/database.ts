@@ -297,10 +297,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS runs_single_active_idx
   );
 `;
 
+const REVIEW_REMEDIATION_MIGRATION = `
+ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'plan';
+ALTER TABLE tasks ADD COLUMN remediation_round INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN supersedes_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
   { version: 3, name: 'durable_execution_schema', sql: EXECUTION_SCHEMA_MIGRATION },
+  { version: 4, name: 'review_remediation_tasks', sql: REVIEW_REMEDIATION_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

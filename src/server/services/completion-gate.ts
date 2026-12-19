@@ -1,14 +1,45 @@
 import type { RunTask } from '../../shared/types';
 import type { Store } from '../persistence/store';
 
+export const MAX_REVIEW_REMEDIATION_ROUNDS = 4;
+
+export interface FailedReview {
+  taskId: string;
+  planTaskId: string;
+  remediationRound: number;
+  findings: string[];
+  requiredChanges: string[];
+}
+
 export interface CompletionGateResult {
   passed: boolean;
   issues: string[];
   requiredChanges: string[];
+  failedReviews: FailedReview[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+/**
+ * Returns the review tasks that still count for completion. A failed review
+ * that has been superseded by a later re-review task stays in task history but
+ * no longer gates the run.
+ */
+export function activeReviewerTasks(tasks: RunTask[]): RunTask[] {
+  const supersededIds = new Set(
+    tasks
+      .map((task) => task.supersedesTaskId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
+  return tasks.filter((task) => task.role === 'reviewer' && !supersededIds.has(task.id));
 }
 
 /**
@@ -23,10 +54,11 @@ export class CompletionGate {
     const tasks = this.store.listRunTasks(runId);
     const issues: string[] = [];
     const requiredChanges: string[] = [];
+    const failedReviews: FailedReview[] = [];
     // Reviewer sign-off is mandatory for every run; plan validation requires
     // at least one reviewer task. Tester evidence is required only when the
     // plan includes tester tasks — testing is an optional plan capability.
-    const reviewers = tasks.filter((task) => task.role === 'reviewer');
+    const reviewers = activeReviewerTasks(tasks);
 
     if (reviewers.length === 0) {
       issues.push('Run has no reviewer task');
@@ -48,10 +80,16 @@ export class CompletionGate {
       }
       if (verdict !== 'pass') {
         issues.push(`Reviewer task ${reviewer.planTaskId} returned verdict ${verdict}`);
-        const changes = Array.isArray(payload?.requiredChanges)
-          ? payload.requiredChanges.filter((value): value is string => typeof value === 'string')
-          : [];
+        const findings = stringArray(payload?.findings);
+        const changes = stringArray(payload?.requiredChanges);
         requiredChanges.push(...changes);
+        failedReviews.push({
+          taskId: reviewer.id,
+          planTaskId: reviewer.planTaskId,
+          remediationRound: reviewer.remediationRound,
+          findings,
+          requiredChanges: changes,
+        });
       }
     }
 
@@ -82,7 +120,7 @@ export class CompletionGate {
       }
     }
 
-    return { passed: issues.length === 0, issues, requiredChanges };
+    return { passed: issues.length === 0, issues, requiredChanges, failedReviews };
   }
 
   private latestAttemptEvidence(task: RunTask) {
