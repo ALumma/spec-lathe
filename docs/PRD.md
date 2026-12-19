@@ -310,11 +310,12 @@ The orchestration layer must enforce the configured topology and record all exch
 
 - Agents write and execute automated tests throughout implementation.
 - Reviewer agents assess implementation and test evidence against PRD-derived acceptance criteria.
-- Reviewers provide sign-off or request remediation.
+- Reviewers provide structured sign-off or request remediation with explicit required changes.
 - Deficiencies are delegated to appropriate agents for remediation.
+- Remediation is bounded to at most four remediation cycles (initial review plus up to four reviewer `fail` → remediation → re-review rounds).
+- After the fourth failed review, the planner either stops the run for human consultation or proceeds without auto-merge. The planner cannot override a failed review for auto-merge without explicit human approval.
+- If something cannot be implemented, the planner completes all independent work it can, records the blocked requirements and unresolved issues, and stops the run for human consultation.
 - Results are evaluated against both the technical design and the original PRD.
-
-The precise reviewer approval and escalation workflow remains to be defined.
 
 ### 7.7 Completion
 
@@ -324,15 +325,16 @@ The planner presents:
 - automated test evidence
 - reviewer sign-off
 - outstanding issues
+- PR status, checks, comments, and integration result when applicable
 
 The PRD defines project-specific completion criteria.
 
 The planner records an integration policy derived from the PRD:
 
-- `auto-merge` — after tests and reviewer sign-off, merge the run branch into the base branch and push.
-- `review` — push the run branch and stop for user review before merging.
+- `auto-merge` — after tests and reviewer sign-off, the orchestrator pushes the run branch, creates/updates a PR when required, merges the run branch into the base branch, and pushes.
+- `review` — the orchestrator pushes the run branch, creates/updates a PR for human review, and stops for user action before merging.
 
-The user approves the integration policy with the design. Force-push and branch deletion are prohibited. Repository branch protection is never bypassed.
+The user approves the integration policy with the design. PR creation and handling are orchestrator-owned capabilities using the project's GitHub token; individual task agents do not push, merge, or create PRs directly. Force-push, remote branch deletion, and automatic deletion of integration/base branches are prohibited. Local task branch/worktree cleanup after successful merge is the only automatic branch deletion. Repository branch protection and PR rules are never bypassed.
 
 Deployment is required only when specified or agreed with the user.
 
@@ -358,7 +360,20 @@ Spec Lathe is responsible for:
 - VM configuration
 - startup and shutdown
 - health monitoring
-- snapshots and recovery
+- recovery
+
+VM stop policy:
+
+- start the VM programmatically before the first VM command
+- stop on server shutdown, explicit user action, or after a configurable idle timeout (default 15 minutes; `0` disables idle stop) when execution is quiescent
+- never stop while a VM command is in flight
+- preserve the VM disk, workspaces, and worktrees across stops
+
+VM snapshot policy for v1:
+
+- do not take automatic per-run VM snapshots
+- preserve the VM disk/workspaces/worktrees and rely on Git state plus startup reconciliation for recovery
+- document a manual `tart clone` snapshot/restore procedure for risky work; automated snapshots are deferred
 
 Repository clones, worktrees, and agent command execution live inside the VM. The Spec Lathe server remains on the host.
 
@@ -370,7 +385,7 @@ The web interface must allow the user to configure:
 - login credentials
 - development workspace paths
 - repository remote URL, base branch, and read/write access
-- repository credentials, stored in the VM and referenced rather than copied into application storage
+- repository credentials — fine-grained GitHub PAT for push/PR automation (Pull requests and Contents permissions), with optional deploy keys for Git-only access — stored in the VM and referenced rather than copied into application storage
 - environment variables
 - API keys and secrets
 - available development tools
@@ -381,11 +396,13 @@ The web interface must allow the user to configure:
 
 All agents share one development environment while maintaining independent conversational and task contexts.
 
-The deterministic orchestrator clones the target GitHub repository into a run workspace inside the shared VM. It creates a run integration branch and one worktree/branch per task.
+The deterministic orchestrator clones the target GitHub repository into a run workspace inside the shared VM. It creates a run integration branch/worktree and one ephemeral **per-task topic branch/worktree** based on the current integration commit. There are no persistent per-agent worktrees; agent identity and conversation context persist independently.
 
-Concurrent implementation work must use separate Git worktrees and branches within the shared VM.
+Concurrent implementation work must use separate per-task Git worktrees and topic branches within the shared VM.
 
-The orchestrator owns task-branch integration and the final push or merge. Individual task agents do not push or merge.
+After a task branch is successfully merged into the run integration branch and evidence is captured, the orchestrator immediately removes the task worktree and deletes the local task branch. The integration branch stays until the run is accepted; remote branches are never deleted automatically. Failed or blocked task worktrees are preserved for inspection.
+
+The orchestrator owns task-branch integration, pushes, merges, and PR creation/handling. Individual task agents do not push, merge, or create PRs directly; they request PR actions through structured tools or the plan. Orchestrator Git/PR operations are idempotent and reconciled after interruption.
 
 The planner coordinates integration and conflict resolution through the plan and structured actions.
 
@@ -417,6 +434,14 @@ Credentials and secrets must be:
 
 - securely managed
 - redacted from visible agent conversations and execution logs
+
+v1 repository credential policy:
+
+- Public read-only repositories need no credential.
+- Private repositories, write access, and PR automation use one fine-grained GitHub PAT per project stored in the VM and referenced by `credentialRef`; SQLite stores only credential metadata and reference, never the token.
+- Minimum PAT permissions: Metadata read, Contents read/write, Pull requests read/write. Repository branch protection and PR rules are never bypassed.
+- SSH deploy keys may remain supported for Git-only access, but cannot create or manage PRs. GitHub App support can replace PATs later.
+- Tokens are passed to Git/GitHub tooling inside the VM without being written to logs, events, task evidence, or the repository.
 
 The shared VM does not guarantee secret isolation between agents. Credentials available to the shared execution identity may be accessible to other agents.
 
@@ -491,6 +516,8 @@ During autonomous implementation, the user must stop execution before giving fur
 
 Planner clarification and design approval are explicit human-input stages.
 
+Blocking planner questions are unavoidable but must be minimized: the planner first uses the PRD and bounded repository inspection, asks only when an answer materially changes architecture, scope, or acceptance criteria, and batches questions with recorded non-blocking assumptions. A blocking question sets the run to `awaiting_answers`; plan approval/execution is blocked until it is resolved or explicitly overridden by the user.
+
 ### 9.5 Agent graph
 
 The web interface must show a dynamic, interactive graph.
@@ -532,9 +559,12 @@ The platform must expose:
 - file creation and modifications
 - task assignments and status changes
 - errors and blockers
-- token consumption
+- token consumption (observability only; v1 has no token/time budgets)
 - inference performance metrics
+- PR status, checks, comments, reviews, and merge outcomes
 - historical project activity
+
+Live UI updates use Server-Sent Events (SSE) for server-to-browser event streaming with `after` sequence replay; REST handles user commands. WebSocket is deferred unless bidirectional real-time needs emerge.
 
 ---
 
@@ -566,7 +596,9 @@ Recovery must:
 - restore project and agent contexts
 - avoid losing committed progress
 - reconcile interrupted operations before retrying
-- prevent duplicate external side effects where possible
+- prevent duplicate external side effects, including pushes, merges, and PR create/update/merge operations, where possible
+
+v1 does not take automatic VM snapshots. The VM disk, workspaces, and worktrees persist across stops; Git state, idempotent Git/PR operation records, and startup reconciliation are the primary recovery mechanisms. A manual `tart clone` snapshot/restore procedure is required for backup and must be documented.
 
 Persistence remains subject to credential redaction.
 
@@ -582,7 +614,7 @@ Persistence remains subject to credential redaction.
 - Agent development workloads execute in the shared macOS guest VM, not on the host.
 - Configurable agents support advisory access policies for tools, credentials, and external resources.
 - Advisory policies are not enforced inter-agent security isolation.
-- Sensitive credentials must be stored securely and redacted from logs.
+- Sensitive credentials, including fine-grained GitHub PATs, are stored only in the VM (or host `.env` for platform inference) and redacted from logs, events, conversations, and task evidence; SQLite stores only credential references and non-secret metadata.
 - The global eight-agent concurrency limit must be enforced.
 - The platform must maintain an auditable history of agent actions and communications.
 - Agents have administrator authority inside the guest, not on the host.
@@ -615,21 +647,21 @@ The initial release is accepted when:
 4. The planner can chat with the user, produce a design, and map every requirement to tasks and evidence.
 5. Execution cannot begin before explicit design approval.
 6. Up to eight agents, including exactly one planner, can execute concurrently without exceeding the limit.
-7. Concurrent implementation uses separate Git worktrees and branches.
+7. Concurrent implementation uses separate per-task topic branches and worktrees; local task branches/worktrees are cleaned up immediately after successful merge and evidence capture, while failed/blocked worktrees are preserved.
 8. Agents can communicate only over user-configured connections, and all messages are recorded.
 9. Execution can be stopped and resumed without losing committed progress.
 10. State survives application crashes, inference outages, and host restarts.
-11. Interrupted operations are reconciled and duplicate external side effects are prevented where possible.
-12. The user can inspect tasks, agent histories, messages, tool calls, logs, diffs, tests, usage, and errors.
-13. Reviewer and tester evidence gates prevent unsupported completion.
+11. Interrupted operations, including pushes, merges, and PR operations, are reconciled and duplicate external side effects are prevented where possible.
+12. The user can inspect tasks, agent histories, messages, tool calls, logs, diffs, tests, usage, errors, and PR status via REST and SSE-updated UI.
+13. Reviewer and tester evidence gates prevent unsupported completion; remediation is bounded to four rounds, and unimplementable/blocked work stops for human consultation.
 14. The user retains final authority to declare a project complete.
-15. Credentials are redacted and host credentials remain inaccessible to the guest.
+15. Credentials, including fine-grained GitHub PATs, are redacted and host credentials remain inaccessible to the guest.
 16. Remote access is Tailscale-only.
 17. TensorFold capabilities are benchmarked before reliance on a new model or engine configuration.
 18. Plan artifacts remain structured and traceable even when native structured output is unavailable.
-19. The user can grant repository access as read-only or read-write, and credentials are held in the VM rather than application storage.
-20. The approved integration policy is respected: auto-merge after tests and reviewer sign-off, or a pushed review branch that waits for user action. Force-push and branch deletion never occur automatically, and branch protection is never bypassed.
-21. Spec Lathe starts and stops the Tart VM programmatically, waits for VM health before provisioning, and recovers VM state after a server restart without manual VM management.
+19. The user can grant repository access as read-only or read-write; repository credentials (fine-grained PAT or optional deploy key) are held in the VM rather than application storage.
+20. The approved integration policy is respected: auto-merge after tests and reviewer sign-off, or a pushed review branch/PR that waits for user action. PR creation and handling are orchestrator-owned. Force-push, remote branch deletion, and integration/base branch deletion never occur automatically; local merged-task cleanup is the only automatic branch deletion, and branch protection/PR rules are never bypassed.
+21. Spec Lathe starts and stops the Tart VM programmatically, waits for VM health before provisioning, recovers VM state after server restart, stops after configurable idle timeout when quiescent, never stops mid-command, and uses manual snapshots rather than automatic per-run snapshots in v1.
 
 ---
 
@@ -637,9 +669,21 @@ The initial release is accepted when:
 
 These notes reflect the current implementation and benchmark state; they do not reduce the product requirements.
 
-- Planner chat and separate plan synthesis are implemented and have been validated end-to-end against the live TensorFold endpoint.
-- Execution runtime, worktree management, push/merge automation, agent tool loops, and the live agent graph are not yet implemented.
-- Tart VM lifecycle and SSH access are implemented and smoke-tested. Repository deploy-key generation, `git ls-remote` access verification, run-workspace cloning, and bounded read-only planner repository inspection are implemented; tool-driven file inspection and write-path verification remain.
+- Planner chat, bounded read-only repository inspection, and separate plan synthesis are implemented and live-validated against TensorFold.
+- Tart VM lifecycle, programmatic start/stop, SSH execution, repository deploy-key generation/verification, run-workspace cloning, and bounded planner inspection are implemented and smoke-tested.
+- Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, tester/reviewer completion contracts, the completion gate, and startup reconciliation are implemented.
+- A live TensorFold/Tart smoke passed for one small plan on `DeepSeek-V4.1-Flash-1214`: planner inspection/synthesis, worker/tester/reviewer execution, evidence, reviewer pass, integration merge, completion gate, and usage accounting. Inference tool names use underscore form because TensorFold rejects dotted function names; legacy dotted template tool names are normalized.
+- Not yet implemented:
+  - fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated base-branch push/merge, branch-protection/PR-rule handling, and Git/PR side-effect recovery
+  - immediate local task worktree/branch cleanup after merge
+  - explicit blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback
+  - tool-driven planner file inspection beyond the bounded snapshot
+  - truthful task-board, evidence, usage, log, PR-status, and agent-history UI plus SSE streaming and REST endpoints
+  - agent-to-agent messaging and configured communication-topology enforcement
+  - web template editing, configurable environment/secrets UI, Tailscale/launchd deployment automation, and secret redaction in stored logs/evidence
+  - context summarization/compaction, persistent working notes, and full historical conversation retrieval
+  - VM idle-stop enforcement and documented manual `tart clone` snapshot/restore procedure
+  - live crash/restart, inference-outage, 8-agent concurrency, and protected-branch end-to-end tests
 - The current served model does not support native `response_format` or forced tool choice.
   - Tool calling is verified with `tool_choice: "auto"`.
   - Plan artifacts use prompt-validated JSON with bounded repair attempts.
@@ -647,20 +691,24 @@ These notes reflect the current implementation and benchmark state; they do not 
 - Current inference defaults are:
   - `TENSORFOLD_MAX_TOKENS=16384`
   - `TENSORFOLD_TIMEOUT_MS=300000`
-- The latest capability benchmark passed 6 of 7 checks; the only failure was native structured JSON.
-- The current repository provides the control plane and planner path, not the full execution platform described in this PRD.
+- The latest recorded capability benchmark passed 6 of 7 checks; the only failure was native structured JSON. A full benchmark should be repeated before relying on a new model/engine configuration; the current live smoke covers one small execution only.
+- The repository now implements a substantial part of the execution platform, but the gaps above mean the v1 acceptance criteria are not yet fully met.
 
 ---
 
-## 15. Open decisions
+## 15. Resolved open decisions
 
-1. Worktree granularity: per task or per agent. Recommended: per task, with a run integration branch.
-2. Reviewer escalation and remediation limits.
-3. Whether blocking planner questions set an explicit `awaiting_answers` state.
-4. Per-run and per-task token and time budgets.
-5. Worktree retention and cleanup policy.
-6. Credential storage: per-project SSH deploy keys versus a fine-grained token or GitHub App in the VM.
-7. GitHub pull-request automation. Deploy keys cover clone, push, and merge but not PR creation.
-8. VM snapshot and recovery policy for the local Tart guest.
-9. VM stop policy: after each run, after an idle timeout, or only on server shutdown. The lifecycle itself is decided; Spec Lathe starts and stops the VM programmatically.
-10. Real-time transport: SSE or WebSocket.
+All previous open decisions are resolved:
+
+1. **Worktree granularity:** one ephemeral topic branch/worktree per task, plus one run integration branch/worktree. No persistent per-agent worktrees; agent identity/context persist in SQLite.
+2. **Reviewer escalation and remediation limits:** at most four remediation cycles after initial review. After the fourth failed review, the planner stops for human consultation or proceeds without auto-merge; it cannot override a failed review for auto-merge. Unimplementable work is recorded, independent tasks continue, then the run stops for human consultation.
+3. **Blocking planner questions:** minimize and batch; ask only when an answer materially changes architecture, scope, or acceptance criteria; record non-blocking assumptions. Blocking questions set `awaiting_answers` and block plan approval/execution until answered or explicitly overridden.
+4. **Budgets:** no per-run or per-task token/time budgets in v1. Usage remains observable; template `maxTurns` and provider request timeouts remain safety bounds.
+5. **Worktree retention and cleanup:** after successful task merge and evidence capture, remove the task worktree and delete the local task branch immediately. Preserve failed/blocked worktrees until explicit confirmation. Remote branch deletion, integration/base branch deletion, and force-push are prohibited.
+6. **Credentials:** fine-grained GitHub PAT per project stored in the VM and referenced by `credentialRef`; SQLite stores no secret. Minimum permissions: Metadata read, Contents read/write, Pull requests read/write. Deploy keys may remain for Git-only access; GitHub App can replace PAT later.
+7. **GitHub PR automation:** required and orchestrator-owned. The orchestrator creates/updates/handles PRs, checks, comments, reviews, and merges under the approved integration policy; individual task agents do not push, merge, or create PRs directly.
+8. **VM snapshot and recovery policy:** no automatic per-run VM snapshots in v1; preserve VM disk/workspaces/worktrees, rely on Git state plus startup reconciliation, and document a manual `tart clone` snapshot/restore procedure.
+9. **VM stop policy:** start programmatically before the first VM command; stop on server shutdown, explicit stop, or after a configurable idle timeout (default 15 minutes; `0` disables) when quiescent; never stop while a VM command is in flight.
+10. **Real-time transport:** SSE for server-to-browser event streaming with sequence replay; REST for commands. WebSocket is deferred unless bidirectional real-time needs emerge.
+
+The remaining VM deployment configuration items are the VM name/image, SSH user and key, workspace root, and idle timeout value.

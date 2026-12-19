@@ -9,9 +9,17 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Spec Lathe programmatically starts and stops the Tart VM. Users do not start it manually.
 - Agents get a clone in the VM, not a host-local working copy.
 - Project repository access is explicitly granted as read-only or read-write.
-- Spec Lathe may push and merge automatically. Automatic pushes and merges are performed by the deterministic orchestrator, not by individual task agents.
+- Spec Lathe may push and merge automatically. Automatic pushes, merges, and PR creation/handling are performed by the deterministic orchestrator, not by individual task agents.
 - The PRD may require a separate integration branch off the base branch so the result can be reviewed before merging. The planner records that choice in the plan artifact, and the user approves it with the design.
-- Force-pushes and automatic branch deletion remain prohibited.
+- Work is organized per task: one run integration branch/worktree plus one ephemeral topic branch/worktree per task. Agent identity and conversation context persist independently of worktrees.
+- Force-pushes, remote branch deletion, and automatic deletion of integration/base branches are prohibited. Successful task merges clean up the task worktree and local task branch immediately after merge and evidence capture; failed/blocked task worktrees are preserved.
+- Reviewer remediation is bounded to four rounds. After the fourth failed review the planner either stops for human consultation or proceeds without auto-merge; it cannot override a failed review for auto-merge.
+- Blocking planner questions are minimized, batched, and represented by `awaiting_answers`; plan approval is blocked until they are resolved or explicitly overridden.
+- v1 has no per-run or per-task token or time budgets; usage is recorded for observability, with template `maxTurns` and provider request timeouts retained as safety bounds.
+- PR automation uses a fine-grained GitHub token held in the VM and referenced by credential ID; GitHub App support can replace it later. Deploy keys remain for read-only/public repository access.
+- v1 does not take automatic VM snapshots; the VM disk, workspaces, and worktrees persist across stops/restarts, and a manual `tart clone` snapshot/restore procedure must be documented.
+- Spec Lathe stops the VM on server shutdown, explicit stop, or after a configurable idle timeout when execution is quiescent; it never stops the VM while a VM command is in flight.
+- Live UI updates use Server-Sent Events (SSE) for server-to-browser events and REST for commands.
 - The user remains the final authority on run completion.
 
 ## Current state
@@ -65,13 +73,16 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the runtime; live TensorFold execution is validated for one small plan, but real-model edge cases, larger plans, and UI observability remain.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, and reviewer/tester completion gates exist; tool-driven inspection, automatic remediation, and base-branch merge/push integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, and reviewer/tester completion gates exist; tool-driven inspection, bounded reviewer remediation rounds, and base-branch merge/push integration remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - Planner inspection remains bounded/read-only; there is no tool-driven planner inspection loop yet.
-- There is no push/merge integration path.
-- Failed review or missing tester/reviewer evidence pauses the run at `waiting_for_user` with `run.completion_blocked`; automatic remediation tasks are not implemented yet.
-- The UI exposes execution start/stop/resume but has no task board, evidence, usage, or log views.
+- There is no push/merge or PR automation path yet; `repo_credentials` currently stores deploy-key metadata only, not fine-grained GitHub tokens.
+- Failed review or missing tester/reviewer evidence pauses the run at `waiting_for_user` with `run.completion_blocked`; the bounded four-round remediation loop and planner human-consultation behavior are not implemented yet.
+- Explicit blocking-question handling (`awaiting_answers`) is not wired into planner plan-synthesis/approval yet.
+- Successful task merges do not yet remove the task worktree or delete the local task branch; all worktrees currently remain until manual cleanup.
+- The UI exposes execution start/stop/resume but has no task board, evidence, usage, or log views, and no SSE event stream yet.
+- VM idle-stop enforcement and manual snapshot/restore tooling are not implemented yet.
 - Native structured output remains unsupported by the served model; the prompt fallback is the normal path.
 
 ---
@@ -83,15 +94,15 @@ Spec Lathe v1 is complete when the user can:
 1. Create a project from a PRD, an existing GitHub repository, and a local Tart VM.
 2. Chat with the planner and approve a validated design.
 3. Start execution with up to eight agents, including the locked planner.
-4. Run task DAGs in parallel with separate worktrees and branches.
+4. Run task DAGs in parallel with separate per-task topic branches and worktrees, cleaning up local task branches/worktrees after successful merge.
 5. Survive crashes, inference outages, and restarts without duplicate side effects.
 6. Stop and resume execution safely.
 7. Inspect task status, logs, diffs, tests, and token usage.
-8. Require tester/reviewer evidence before completion.
-9. Push and merge the approved integration result automatically, or stop at a review branch when the PRD requires review before merging.
+8. Require tester/reviewer evidence before completion, with at most four reviewer remediation rounds before human consultation.
+9. Push and merge the approved integration result automatically, or push a review branch and open/update a PR when the PRD requires review before merging; PR creation and handling are orchestrator-owned.
 10. Complete a run only after explicit user acceptance.
 
-Force-pushes and automatic branch deletion are prohibited. Git writes follow the approved integration policy.
+Force-pushes, remote branch deletion, and automatic deletion of integration/base branches are prohibited. Successful task merges clean up local task branches/worktrees immediately. Git writes follow the approved integration policy.
 
 ---
 
@@ -104,10 +115,11 @@ Spec Lathe owns the local Tart VM lifecycle:
 - start the VM before the first VM command for a run
 - wait for SSH and a basic tool/health check before provisioning a workspace
 - stop the VM only after execution is quiescent and no VM command is in flight
-- stop on server shutdown, explicit user action, or a configured idle policy
+- stop on server shutdown, explicit user action, or after a configurable idle timeout (default 15 minutes; `0` disables idle stop)
 - preserve the VM disk, run workspaces, and worktrees across stops
 - reconcile database state against `tart list` and the VM IP on server boot
 - never delete the VM or workspaces automatically
+- do not take automatic VM snapshots in v1; document a manual `tart clone` snapshot/restore procedure and keep Git state as the primary recovery mechanism
 - record start, stop, health, and reconciliation outcomes in the event log
 
 Add a `vm_instances` table for provider, VM name, status, IP address, last start/stop times, and error.
@@ -130,6 +142,7 @@ Validate on project/run creation:
 - base branch exists
 - the configured credential can read the repository
 - if `repoAccess` is `write`, the credential can push to the repository
+- if PR automation is required by the policy, the credential can create/update/merge pull requests
 - no unsupported submodule/worktree state after cloning
 
 The working copy is provisioned inside the local Tart VM. The host stores the remote URL and a derived VM workspace path; it does not clone the repository itself.
@@ -137,11 +150,11 @@ The working copy is provisioned inside the local Tart VM. The host stores the re
 ### Repository credentials
 
 - Public read-only repositories need no credential.
-- Private repositories and all write access require a credential stored in the VM.
-- Recommended v1 credential: one SSH deploy key per project, generated in the VM, with read-only or write access granted by the user in GitHub.
-- The UI must show the public key and instructions for adding it to the repository.
+- Private repositories, all write access, and PR creation/handling require a credential stored in the VM.
+- v1 credential: one fine-grained GitHub PAT per project stored in the VM and referenced by `credentialRef`; only the reference and non-secret metadata are stored in SQLite. Minimum permissions: Metadata read, Contents read/write, Pull requests read/write.
+- SSH deploy keys may remain supported for Git-only read/write access, but cannot create or manage PRs; GitHub App support can replace PATs later.
+- The UI must let the user configure the credential reference/token without persisting the secret in application storage, and show clear status for verified access and PR permissions.
 - Never store private keys or tokens in SQLite, logs, events, or the repository.
-- A fine-grained token or GitHub App may replace deploy keys later if PR automation is needed.
 - Write access is a capability, not permission to bypass the approved integration policy.
 
 ### Schema migrations
@@ -189,12 +202,12 @@ The database currently uses `CREATE TABLE IF NOT EXISTS` only. Add:
 - `run_worktrees`
   - worktree path, branch, base commit, status
 - `repo_credentials`
-  - project ID, credential kind, access level
-  - VM key path or reference, public key, status
+  - project ID, credential kind (`pat` or `ssh_deploy_key`), access level
+  - VM secret path or reference, public key/status metadata
   - never the private key or token
 - `git_operations`
-  - run ID, task ID, operation kind (`push` or `merge`)
-  - source and target branches, commit SHAs
+  - run ID, task ID, operation kind (`push`, `merge`, `pr_create`, `pr_update`, `pr_merge`)
+  - source and target branches, commit SHAs, PR number/URL
   - idempotency key, status, error, timestamps
 - `confirmations`
   - pending user approval for destructive actions
@@ -216,42 +229,46 @@ The database currently uses `CREATE TABLE IF NOT EXISTS` only. Add:
 Recommended model:
 
 - One **run integration branch** and integration worktree, created from the snapshotted base commit.
-- One **task worktree/branch** per task, based on the current integration commit.
-- Agent worktrees are isolated from each other.
+- One **task topic branch/worktree** per task, created from the current integration commit and owned by whichever agent executes that task. There is no persistent per-agent worktree; agent identity and conversation context persist independently.
+- Task worktrees are isolated from each other.
 - Successful task diffs are applied to the integration worktree by the deterministic orchestrator.
-- The final integration branch is then pushed and merged according to the approved integration policy.
+- Immediately after a successful task merge and evidence capture, the orchestrator removes the task worktree and deletes the **local** task branch; the merge commit preserves the work and commit SHA in evidence.
+- Failed or blocked task worktrees are preserved for inspection and cleanup requires explicit confirmation.
+- The final integration branch is then pushed and merged according to the approved integration policy, with PR creation and handling owned by the deterministic orchestrator.
 
 Integration policies:
 
-- `auto-merge` — after all tasks succeed, tests pass, and the reviewer signs off, merge the run branch into the base branch and push. This is the default when the PRD does not require review.
-- `review` — push the run branch and stop for user review. Merging into the base branch requires user action or explicit confirmation.
+- `auto-merge` — after all tasks succeed, tests pass, and the reviewer signs off, push the run branch, create/update a PR when required, merge the run branch into the base branch, and push. PR automation is orchestrator-owned using the project's fine-grained GitHub token.
+- `review` — push the run branch, create/update a PR for human review, and stop for user action. Merging into the base branch requires user action or explicit confirmation.
 - The planner records the policy in the plan artifact from the PRD. The user approves it with the design.
-- Force-push and branch deletion are always prohibited.
-- If the base branch is protected, the push or merge fails visibly and the run pauses for the user. Spec Lathe must not attempt to bypass branch protection.
+- Force-pushes, remote branch deletion, and deletion of the integration/base branches are always prohibited. Local task branch/worktree cleanup after successful merge is the only automatic deletion.
+- If the base branch is protected or PR checks/rules reject the operation, the push/PR/merge fails visibly and the run pauses for the user. Spec Lathe must not attempt to bypass branch protection.
+- Agents can request or report PR actions through structured tools/plan artifacts, but individual task agents do not push, merge, or create PRs directly.
 
 Required operations:
 
-- create/remove worktrees
-- create branches
+- create/remove task worktrees and topic branches
 - capture base/head commits
 - capture `git status`, `git diff`, and `git log`
 - commit task changes
 - merge task branches into the run branch
+- clean up merged task worktrees and delete local task branches after evidence capture
 - push the run branch
+- create, update, inspect checks/comments/reviews for, and merge PRs through the orchestrator
 - merge and push the base branch when the approved policy allows it
-- prevent rebase, reset-hard, force-push, and branch deletion
-- preserve worktrees after failure for inspection
-- clean up only after explicit confirmation
+- prevent rebase, reset-hard, force-push, remote branch deletion, and deletion of integration/base branches
+- preserve failed worktrees after failure for inspection
+- clean up failed/blocked worktrees only after explicit confirmation
 
 Also:
 
 - enforce file-scope conflicts in scheduling
 - detect overlapping task scopes and avoid running them concurrently
 - handle merge/patch conflicts by failing the task or creating remediation work
-- record push and merge intents and results so retries do not duplicate side effects
-- reconcile an interrupted push or merge on restart by checking remote and local commit state
+- record push, PR, and merge intents and results so retries do not duplicate side effects
+- reconcile an interrupted push, PR operation, or merge on restart by checking remote and local commit state
 
-**Done when:** two agents can work on separate branches in separate worktrees without interfering, and the approved integration policy is executed without duplicate commits or merges.
+**Done when:** two agents can work on separate per-task topic branches and worktrees without interfering, the approved integration policy and PR automation execute without duplicate commits/merges/PRs, and merged local task branches are cleaned up after evidence capture.
 
 ---
 
@@ -275,35 +292,40 @@ Each agent receives:
 
 ### Tools
 
-Minimum tool set:
+Minimum tool set (inference-safe underscore names; legacy dotted template names are normalized):
 
-- `repo.list`
-- `repo.read`
-- `repo.search`
-- `repo.write`
-- `repo.patch`
-- `shell.run`
-- `test.run`
-- `git.status`
-- `git.diff`
-- `git.log`
-- `git.commit`
-- `task.complete`
-- `task.request_help`
+- `repo_list`
+- `repo_read`
+- `repo_search`
+- `repo_write`
+- `repo_patch`
+- `shell`
+- `tests_run`
+- `git_status`
+- `git_diff`
+- `git_log`
+- `git_commit`
+- `task_complete`
+- `task_request_help`
 
 Orchestrator-only integration actions:
 
 - merge a successful task branch into the run integration branch
+- clean up the merged task worktree and delete its local task branch after evidence capture
 - push the run integration branch
+- create/update/inspect PRs and PR checks/comments/reviews through the GitHub API
 - merge and push the base branch when the approved policy allows it
 
-Individual task agents do not push or merge. Keeping integration in the deterministic orchestrator prevents concurrent merges, duplicate pushes, and retry side effects.
+Individual task agents do not push, merge, or create PRs directly. They request PR actions through structured tools/plan artifacts. Keeping integration and PR side effects in the deterministic orchestrator prevents concurrent merges, duplicate pushes/PRs, and retry side effects.
 
 Always prohibited:
 
 - force-push
-- branch deletion
+- remote branch deletion
+- deletion of the integration or base branch
 - rebase or reset-hard of shared branches
+
+Local cleanup of a merged task worktree and its local topic branch after successful integration is explicitly allowed and required.
 
 Require explicit confirmation:
 
@@ -323,7 +345,7 @@ Require explicit confirmation:
 - persist a checkpoint after every tool call
 - check the stop signal between turns
 - detect repeated identical failures
-- use template `maxTurns` plus wall-clock and token budgets
+- use template `maxTurns` and the provider request timeout as safety bounds; v1 has no per-run or per-task token/time budget enforcement
 - do not impose a low fixed tool-call cap
 - pause for user confirmation on risky actions outside the approved integration policy
 
@@ -364,7 +386,9 @@ Replace the in-memory scheduler usage with a persisted orchestrator.
 - validation/tool-policy errors: no blind retry
 - task failure: bounded retries, then `waiting_for_user`
 - dependent tasks become blocked after upstream failure
-- reviewer-requested changes: bounded remediation loop
+- reviewer-requested changes: bounded remediation loop of at most four remediation cycles (initial review plus up to four fail → remediation → re-review rounds)
+- after the fourth failed review, the planner either holds for human consultation or proceeds without auto-merge; a failed review can never be overridden for auto-merge without explicit human approval
+- if work cannot be implemented, the planner completes all independent tasks it can, records blocked requirements/unresolved issues, and stops the run at `waiting_for_user` for human consultation
 
 ### Stop and resume
 
@@ -380,14 +404,15 @@ Replace the in-memory scheduler usage with a persisted orchestrator.
 - all tasks succeeded
 - tests passed
 - reviewer signed off
-- final report generated
-- integration policy executed:
-  - `auto-merge`: merge the run branch into the base branch, push, and record the merge commit
-  - `review`: push the run branch, provide the comparison reference, and stop for user review
+- final report generated with implementation results, test evidence, reviewer verdict, outstanding issues, and PR/integration result
+- integration policy executed by the orchestrator:
+  - `auto-merge`: push the run branch, create/update a PR when required, merge the run branch into the base branch, push, and record the merge/PR outcome
+  - `review`: push the run branch, create/update a PR for human review, provide the comparison reference, and stop for user action
+- PR checks/comments/reviews are fetched and turned into structured remediation input; branch protection or failing PR rules pause the run instead of being bypassed
 - run enters `waiting_for_user` with the integration result
-- user explicitly completes the run
+- user explicitly completes the run; blocked/unresolved work stops at `waiting_for_user` for human consultation
 
-**Done when:** a run can be stopped mid-task, the server restarted, and execution resumed without duplicate commits or duplicate external Git writes.
+**Done when:** a run can be stopped mid-task, the server restarted, and execution resumed without duplicate commits, duplicate PRs, or duplicate external Git writes.
 
 ---
 
@@ -396,23 +421,26 @@ Replace the in-memory scheduler usage with a persisted orchestrator.
 - Tester tasks capture actual command output.
 - Reviewer tasks inspect diffs, tests, and acceptance criteria.
 - Reviewer returns structured pass/fail plus required changes.
-- Failed review creates a bounded remediation task or pauses for the user.
+- Failed review enters a bounded remediation loop of at most four remediation cycles (initial review plus up to four fail → remediation → re-review rounds).
+- After the fourth failed review, the planner either stops for human consultation or proceeds without auto-merge; the planner cannot override a failed review for auto-merge without explicit human approval.
+- If work cannot be implemented, the planner completes all independent tasks it can and stops for human consultation with blocked requirements/unresolved issues recorded.
 - A run cannot complete without reviewer evidence.
 - Auto-merge cannot proceed without reviewer sign-off.
 - Acceptance criteria must map to objective evidence.
-- Add validation that a plan includes reviewer coverage.
+- Plan validation requires at least one reviewer task before approval.
 
-**Done when:** an intentionally failing test prevents task completion and triggers a visible remediation path.
+**Done when:** an intentionally failing test prevents task completion and triggers a visible remediation path bounded by the four-round reviewer limit and human-consultation fallback.
 
 ---
 
 ## 6. Planner hardening
 
-- Decide and implement whether blocking questions transition the run to `awaiting_answers`.
-- Prevent plan drafting while a blocking question is unanswered, or make the override explicit.
+- Blocking planner questions transition the run to `awaiting_answers`; minimize and batch them by first using the PRD and repository inspection, asking only when an answer materially changes architecture, scope, or acceptance criteria, and recording non-blocking assumptions in the plan.
+- Prevent plan approval/execution while a blocking question is unanswered, or make the user override explicit.
+- Blocking question and assumption summaries must appear in the plan/design.
 - Add plan-version history and diff review.
 - Require re-approval after meaningful plan changes.
-- Add token-based context budgeting instead of character caps.
+- Use token-based context sizing/compaction rather than character caps (this is context management, not a per-task token budget).
 - Summarize old chat when context is large.
 - Show degraded-mode status when native structured output is unavailable.
 - Add progress/cancel handling for long plan synthesis.
@@ -434,24 +462,25 @@ Add endpoints for:
 - agent sessions and logs
 - worktrees and branches
 - diffs and evidence
-- usage and budgets
+- usage (no budget enforcement in v1)
 - pending confirmations
 - inference health
 - run completion
-- SSE or WebSocket event stream
+- PR status, checks, comments, and links
+- SSE event stream for server-to-browser live updates (REST for commands)
 
 ### UI
 
-- Project repository URL, base branch, access level, and credential status
+- Project repository URL, base branch, access level, and credential/PR permission status
 - Execution start/stop/resume controls
 - Live task board
 - Agent status and current task
 - Task logs and tool calls
 - Test/diff/evidence viewer
-- Token usage and budget
-- Waiting-for-user panel with required action
+- Token usage (observability only; no budgets in v1)
+- Waiting-for-user panel with required action and blocking questions
 - Plan history and diff
-- Integration policy and review branch
+- Integration policy, review branch, PR status/checks/comments, and merge result
 - Inference/degraded-mode status
 - Final run report and integration result
 - Confirmation dialogs for destructive actions
@@ -470,13 +499,13 @@ Add endpoints for:
 - Secret redaction in logs and events
 - Tool path confinement
 - Destructive-command detection
-- Policy-gated push and merge with idempotency records
-- Interrupted push/merge reconciliation against local and remote commit state
-- Clear failure and pause behavior when branch protection rejects a push or merge
+- Policy-gated push, PR creation/update/handling, and merge with idempotency records
+- Interrupted push/PR/merge reconciliation against local and remote commit state
+- Clear failure and pause behavior when branch protection or PR rules reject a push, PR operation, or merge
 - Explicit confirmation for destructive actions outside the approved policy
-- Usage budgets and pause thresholds
-- Worktree retention policy
-- No force-push, no automatic branch deletion
+- No token/time budgets or pause thresholds in v1; usage remains observable
+- Worktree retention: remove merged task worktrees and delete local task branches immediately after successful merge and evidence capture; preserve failed/blocked worktrees until explicit confirmation
+- No force-push, no remote branch deletion, no automatic deletion of integration/base branches; local merged-task cleanup is the only automatic branch deletion
 
 **Done when:** crash, outage, duplicate request, duplicate push/merge, and destructive-command tests pass.
 
@@ -502,7 +531,11 @@ Add:
 - retry/backoff tests
 - stop/resume/crash-recovery tests
 - idempotency tests
-- reviewer failure/remediation tests
+- reviewer failure/remediation tests, including four-round limit and human-consultation fallback
+- blocking-question `awaiting_answers` tests
+- immediate local task branch/worktree cleanup tests after successful merge
+- PR automation, PAT credential-redaction, and branch-protection rejection tests
+- SSE event-stream tests
 - API integration tests
 - UI execution tests
 - live TensorFold single-task smoke test
@@ -541,9 +574,9 @@ Final acceptance test:
   - tool choice `auto` only
   - permissions are advisory, not an inter-agent security boundary
   - single-user, no authentication
-  - GitHub credentials in the shared VM are readable by agents running there
-  - SSH deploy keys do not provide GitHub pull-request automation
-  - branch protection can reject an automatic push or merge; Spec Lathe pauses instead of bypassing it
+  - GitHub credentials, including fine-grained PATs, in the shared VM are readable by agents running there
+  - SSH deploy keys cannot create or manage pull requests; v1 uses fine-grained PATs for PR automation, with GitHub App support deferred
+  - branch protection or PR rules can reject an automatic push, PR operation, or merge; Spec Lathe pauses instead of bypassing them
 
 ---
 
@@ -551,12 +584,12 @@ Final acceptance test:
 
 1. **VM environment and repository access** — Tart executor, credentials, clone, run workspace
 2. **Repository and schema** — migrations, task/attempt/usage tables, integration policy
-3. **Worktree manager** — isolated branches and worktrees, policy-gated push/merge
+3. **Worktree manager** — per-task topic branches/worktrees, local cleanup after merge, policy-gated push/merge/PR automation
 4. **One-task agent runtime** — fake model first, then real TensorFold
 5. **Persisted orchestrator** — dispatch, retries, file-scope locks
-6. **Stop/resume/recovery** — crash-safe execution and Git side-effect reconciliation
-7. **Reviewer/tester gates** — evidence and completion
-8. **Execution UI and streaming** — task board, logs, diffs, usage
+6. **Stop/resume/recovery** — crash-safe execution and Git/PR side-effect reconciliation
+7. **Reviewer/tester gates** — evidence, bounded four-round remediation, human-consultation fallback, completion
+8. **Execution UI and SSE streaming** — task board, logs, diffs, usage, PR status
 9. **Hardening and live E2E** — security, outages, final acceptance
 10. **Deployment/docs** — Tailscale, launchd, runbooks
 
@@ -589,24 +622,28 @@ Completed in the current foundation pass:
 Next:
 
 1. Add tool-driven planner file inspection beyond the bounded snapshot.
-2. Add bounded automatic remediation tasks or a user-driven review remediation path.
-3. Add policy-gated push and merge integration plus Git side-effect recovery.
-4. Add the execution task board, integration status, evidence, usage, and logs UI.
-5. Run a live crash/restart recovery test on the Mac Studio.
-6. Harden stop semantics for in-flight inference and VM commands.
+2. Implement blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback.
+3. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
+4. Add the execution task board, integration/PR status, evidence, usage, and logs UI over SSE.
+5. Run a live crash/restart and inference-outage recovery test on the Mac Studio.
+6. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
+7. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 
-## Decisions needed before implementation
+## Resolved product decisions
 
-1. **Integration strategy:** merge task branches into the run integration branch internally. Recommended: yes, with deterministic orchestrator-owned merges.
-2. **Worktree granularity:** per task or per agent? Recommended: per task, with a run integration branch.
-3. **Review remediation:** automatic remediation tasks, or always pause for the user after a failed review?
-4. **Completion:** should the user explicitly mark the run complete after auto-merge or after reviewing the run branch? Recommended: yes.
-5. **Planner questions:** should blocking questions set `awaiting_answers`, or remain chat-only?
-6. **Budgets:** per-run and per-task token/time limits.
-7. **Worktree retention:** keep failed worktrees indefinitely, or require confirmation before cleanup?
-8. **GitHub PR automation:** deploy keys cover clone/push/merge but not pull requests. Add a fine-grained token or GitHub App later if Spec Lathe should create and manage PRs.
-9. **VM stop policy:** stop after each run, after an idle timeout, or only on server shutdown? Recommended: stop after execution is quiescent, using a configurable idle timeout; never stop while a VM command is in flight.
+1. **Integration strategy:** merge task branches into the run integration branch internally; integration, pushes, merges, and PR operations are owned by the deterministic orchestrator.
+2. **Worktree granularity:** one worktree/topic branch per task, plus one run integration branch/worktree. No persistent per-agent worktrees; agent identity and context persist independently.
+3. **Review remediation:** bounded to four remediation cycles after initial review. After the fourth failed review, the planner either stops for human consultation or proceeds without auto-merge; it cannot override a failed review for auto-merge. Unimplementable work is recorded, independent tasks continue, then the run stops for human consultation.
+4. **Completion:** the user explicitly marks the run complete after integration/merge or after reviewing the PR/review branch.
+5. **Planner questions:** blocking questions set `awaiting_answers`; plan approval/execution is blocked until resolved or explicitly overridden. The planner minimizes and batches questions and records non-blocking assumptions.
+6. **Budgets:** no per-run or per-task token/time budgets in v1. Usage is recorded for observability; template `maxTurns` and provider request timeout remain safety bounds.
+7. **Worktree retention/cleanup:** successful task merges remove the task worktree and delete the local task branch immediately after evidence capture; failed/blocked worktrees are preserved until explicit confirmation. Remote branch deletion, integration/base branch deletion, and force-push are prohibited.
+8. **Credentials:** fine-grained GitHub PAT stored in the VM and referenced by `credentialRef` (Metadata read, Contents read/write, Pull requests read/write); no secret in SQLite/logs/events/repo. Deploy keys may remain for Git-only access; GitHub App can replace PAT later.
+9. **GitHub PR automation:** required. Orchestrator creates/updates/handles PRs, checks, comments, reviews, and merges under the approved integration policy; individual task agents do not push/merge/create PRs directly.
+10. **VM snapshots/recovery:** no automatic per-run VM snapshots in v1; preserve VM disk/workspaces/worktrees and document manual `tart clone` snapshot/restore. Git state and startup reconciliation are the primary recovery mechanisms.
+11. **VM stop policy:** start programmatically before the first VM command; stop on server shutdown, explicit stop, or after a configurable idle timeout (default 15 minutes; `0` disables) once execution is quiescent; never stop while a VM command is in flight.
+12. **Real-time transport:** SSE for server-to-browser event streaming; REST for user commands. WebSocket is deferred unless bidirectional real-time needs emerge.
 
-The VM lifecycle is decided: Spec Lathe programmatically starts and stops Tart. The remaining VM contract is the VM name/image, SSH user and key, workspace root, and idle stop policy.
+The remaining VM contract details are the VM name/image, SSH user and key, workspace root, and idle timeout value; they are deployment configuration rather than open product decisions.
