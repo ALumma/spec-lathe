@@ -81,8 +81,15 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Failed review or missing tester/reviewer evidence pauses the run at `waiting_for_user` with `run.completion_blocked`; the bounded four-round remediation loop and planner human-consultation behavior are not implemented yet.
 - Explicit blocking-question handling (`awaiting_answers`) is not wired into planner plan-synthesis/approval yet.
 - Successful task merges do not yet remove the task worktree or delete the local task branch; all worktrees currently remain until manual cleanup.
-- The UI exposes execution start/stop/resume but has no task board, evidence, usage, or log views, and no SSE event stream yet.
+- The UI exposes execution start/stop/resume but has no task board, evidence, usage, log, PR-status, or agent-history views, and no SSE event stream yet.
 - VM idle-stop enforcement and manual snapshot/restore tooling are not implemented yet.
+- Agent-to-agent messaging and configured communication-topology enforcement are not implemented; the agent graph is not live.
+- Web template editing, roster/topology configuration, VM/environment/secrets configuration, and stop/edit/resume configuration-version migration semantics are not implemented.
+- Context summarization/compaction, persistent working notes, and retrieval of historical context are not implemented.
+- Complete LLM request/response histories, full conversation/tool-call logs, artifacts, checkpoints, and secret redaction are not yet persisted/exposed.
+- Explicit user run completion/acceptance and final run report UI/API are not implemented.
+- Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs are not implemented.
+- The current served `DeepSeek-V4.1-Flash-1214` model has a live smoke test but not a fresh full benchmark; the recorded 6/7 benchmark result predates this validation.
 - Native structured output remains unsupported by the served model; the prompt fallback is the normal path.
 
 ---
@@ -97,7 +104,7 @@ Spec Lathe v1 is complete when the user can:
 4. Run task DAGs in parallel with separate per-task topic branches and worktrees, cleaning up local task branches/worktrees after successful merge.
 5. Survive crashes, inference outages, and restarts without duplicate side effects.
 6. Stop and resume execution safely.
-7. Inspect task status, logs, diffs, tests, and token usage.
+7. Inspect task status, agent histories/messages, tool calls, logs, diffs, tests, token usage, errors, and PR status.
 8. Require tester/reviewer evidence before completion, with at most four reviewer remediation rounds before human consultation.
 9. Push and merge the approved integration result automatically, or push a review branch and open/update a PR when the PRD requires review before merging; PR creation and handling are orchestrator-owned.
 10. Complete a run only after explicit user acceptance.
@@ -307,6 +314,7 @@ Minimum tool set (inference-safe underscore names; legacy dotted template names 
 - `git_commit`
 - `task_complete`
 - `task_request_help`
+- `agent_message` (governed by configured communication topology)
 
 Orchestrator-only integration actions:
 
@@ -332,6 +340,20 @@ Require explicit confirmation:
 - destructive shell commands
 - deleting files outside the task worktree
 - any Git write that falls outside the approved integration policy
+
+### Agent communication
+
+- Enforce user-configured permitted communication edges between agent instances; messages that do not follow the topology are rejected.
+- Persist every agent-to-agent message, including sender, recipient, task context, and timestamp, and expose it in the graph/API/UI.
+- The planner is the only agent the user chats with directly; task agents do not message the user directly.
+- Agent graph distinguishes configured edges from actual message activity.
+
+### Context management
+
+- Support automatic summarization and compaction when working context grows large.
+- Persist original conversations, events, and tool results durably even after compaction.
+- Support persistent working notes and retrieval of relevant historical information.
+- Use token-based context sizing rather than character caps (context management, not a per-task token budget).
 
 ### Agent loop
 
@@ -398,6 +420,8 @@ Replace the in-memory scheduler usage with a persisted orchestrator.
 - preserve worktrees
 - on resume, reconcile running tasks and either continue or retry from a known commit
 - start recovery scan on server boot
+- configuration edits are allowed only while stopped; resuming records a new configuration version and snapshot, preserves unchanged agent identities/histories, and applies defined migration semantics for changed rosters/templates
+- direct file edits must not silently alter an active run
 
 ### Run completion
 
@@ -459,29 +483,35 @@ Replace the in-memory scheduler usage with a persisted orchestrator.
 Add endpoints for:
 
 - tasks and task attempts
-- agent sessions and logs
+- agent sessions, full agent histories, and persisted LLM request/response records
+- tool calls/results, terminal commands/outputs, file changes, execution logs, artifacts, and checkpoints
+- agent-to-agent messages and communication topology configuration
 - worktrees and branches
 - diffs and evidence
 - usage (no budget enforcement in v1)
 - pending confirmations
 - inference health
-- run completion
+- run completion/acceptance and final report
+- blocking questions and overrides
 - PR status, checks, comments, and links
+- agent template CRUD/config and environment/secrets configuration (secrets stored in VM/host env, never returned by API)
 - SSE event stream for server-to-browser live updates (REST for commands)
 
 ### UI
 
-- Project repository URL, base branch, access level, and credential/PR permission status
-- Execution start/stop/resume controls
+- Project repository URL, base branch, access level, and credential/PR permission status, including PAT setup/verification
+- Agent template editor (create/edit configurable templates; planner inspect-only) and roster counts
+- Editable communication topology and live agent graph with configured vs active edges/messages
+- VM lifecycle/health and environment/secrets configuration (no per-agent model/inference overrides)
+- Execution start/stop/resume and explicit run completion/acceptance controls
 - Live task board
-- Agent status and current task
-- Task logs and tool calls
+- Agent status, current task, conversation history, assigned tasks, tool calls, logs, and outputs
+- Task logs, tool calls/results, terminal outputs, file changes, artifacts, and checkpoints
 - Test/diff/evidence viewer
-- Token usage (observability only; no budgets in v1)
-- Waiting-for-user panel with required action and blocking questions
-- Plan history and diff
+- Token usage and inference performance (observability only; no budgets in v1)
+- Waiting-for-user panel with required action, blocking questions, and overrides
+- Plan history and diff; degraded-mode status
 - Integration policy, review branch, PR status/checks/comments, and merge result
-- Inference/degraded-mode status
 - Final run report and integration result
 - Confirmation dialogs for destructive actions
 
@@ -519,44 +549,42 @@ In place:
 - Vitest component tests with Testing Library and jsdom
 - Playwright browser E2E tests with a built UI, fake TensorFold server, and in-memory database
 - `npm run test:all` runs typecheck, unit/component tests, build, E2E, and formatting locally
+- migration, worktree manager (fake VM and real-git), worktree adoption, tool/path/command guardrail, fake runtime, tester/reviewer contract, and completion gate tests
+- scheduler dispatch/concurrency/file-scope/retry/stop tests, startup reconciliation tests, deterministic task-branch integration real-git tests, and idempotent re-merge tests
+- live TensorFold/Tart smoke for one small plan (planner inspection/synthesis + worker/tester/reviewer + evidence + integration + completion gate + usage)
 
 Add:
 
-- migration tests
-- worktree manager tests
-- tool validation tests
-- fake agent runtime tests
-- scheduler integration tests
-- file-scope conflict tests
-- retry/backoff tests
-- stop/resume/crash-recovery tests
-- idempotency tests
-- reviewer failure/remediation tests, including four-round limit and human-consultation fallback
-- blocking-question `awaiting_answers` tests
+- bounded four-round reviewer remediation and human-consultation tests
+- blocking-question `awaiting_answers` and override tests
 - immediate local task branch/worktree cleanup tests after successful merge
-- PR automation, PAT credential-redaction, and branch-protection rejection tests
+- PR automation, PAT credential redaction, duplicate PR/push/merge retry, and branch-protection/PR-rule rejection tests
 - SSE event-stream tests
-- API integration tests
-- UI execution tests
-- live TensorFold single-task smoke test
-- full end-to-end test with a temporary GitHub-backed remote and a local VM workspace
+- full conversation/LLM-request/tool-result persistence and context-compaction tests
+- template/topology/environment/secrets UI and API tests
+- agent-to-agent message/topology enforcement tests
+- user completion/final report tests
 - eight-session concurrency test
 - secret-leak and path-escape tests
-- read-only and read-write credential tests
-- auto-merge and review-branch integration tests
-- duplicate push/merge retry tests
+- read-only and read-write PAT/deploy-key verification and write tests
+- live crash/restart, inference-outage, and interrupted-push/PR recovery tests
+- full TensorFold benchmark for the current served model/engine configuration
+- full end-to-end test with a temporary GitHub-backed remote and a local VM workspace
+- auto-merge and review-branch/PR integration tests
 - protected-branch rejection tests
 
 Final acceptance test:
 
-1. Create a project from a temporary GitHub repository and grant write access.
+1. Create a project from a temporary GitHub repository and configure a fine-grained PAT with Contents and Pull Requests permissions.
 2. Generate and approve a plan with `auto-merge`.
 3. Run two workers, a tester, and a reviewer.
 4. Stop during execution.
 5. Restart the server.
 6. Resume and complete.
-7. Verify branches, commits, tests, evidence, and no duplicate pushes or merges.
-8. Repeat with a plan that selects `review`: verify the run stops at the review branch and does not merge until the user acts.
+7. Verify branches, commits, tests, evidence, PR/merge outcome, immediate local task cleanup, and no duplicate pushes, PRs, or merges.
+8. Repeat with a plan that selects `review`: verify the run pushes a review branch, opens/updates a PR, and does not merge until the user acts.
+9. Exercise a failing review through four remediation rounds and verify human-consultation fallback.
+10. Verify the user explicitly accepts/completes the run.
 
 ---
 
@@ -589,11 +617,12 @@ Final acceptance test:
 5. **Persisted orchestrator** — dispatch, retries, file-scope locks
 6. **Stop/resume/recovery** — crash-safe execution and Git/PR side-effect reconciliation
 7. **Reviewer/tester gates** — evidence, bounded four-round remediation, human-consultation fallback, completion
-8. **Execution UI and SSE streaming** — task board, logs, diffs, usage, PR status
-9. **Hardening and live E2E** — security, outages, final acceptance
-10. **Deployment/docs** — Tailscale, launchd, runbooks
+8. **Execution/observability UI and SSE streaming** — task board, agent histories/messages, logs, diffs, evidence, usage, PR status, final report, user completion
+9. **Configuration and collaboration** — template/roster/topology/env UI, stop/edit/resume config versioning, agent messaging/topology, context compaction, secret redaction
+10. **Hardening and live E2E** — security, outages, concurrency, current-model benchmark, final acceptance
+11. **Deployment/docs** — Tailscale, launchd, runbooks, architecture/security docs
 
-Critical path: **VM environment + repo access → schema → worktree manager → agent tool loop → orchestrator → recovery → review gates → UI**.
+Critical path: **VM environment + repo access → schema → worktree manager → agent tool loop → orchestrator → recovery → review gates → PR automation/cleanup → observability UI → configuration/collaboration → hardening/deployment**.
 
 ---
 
@@ -624,10 +653,15 @@ Next:
 1. Add tool-driven planner file inspection beyond the bounded snapshot.
 2. Implement blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback.
 3. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
-4. Add the execution task board, integration/PR status, evidence, usage, and logs UI over SSE.
-5. Run a live crash/restart and inference-outage recovery test on the Mac Studio.
-6. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
-7. Harden stop semantics for in-flight inference and VM commands.
+4. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
+5. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
+6. Add configuration management: web template editing, roster/topology configuration, VM/environment/secrets UI, stop/edit/resume config versioning/migration, and secret redaction.
+7. Implement agent-to-agent messaging and configured communication-topology enforcement with live graph activity/messages.
+8. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
+9. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
+10. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
+11. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
+12. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 
