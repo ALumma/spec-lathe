@@ -514,4 +514,37 @@ describe('RunService repository credential gate', () => {
     service.stopRun(runId);
     expect(service.resumeRun(runId).status).toBe('plan_review');
   });
+
+  it('uses the normal not-in-review error when awaiting_answers was already fully resolved', async () => {
+    const runId = await createPlanningRun();
+    const submitted = service.submitPlan(runId, planWithQuestions());
+    store.saveQuestionAnswer({
+      runId,
+      planVersion: submitted.plan!.version,
+      questionId: 'Q-1',
+      answer: 'SQLite',
+    });
+
+    expect(() => service.approvePlan(runId)).toThrow(
+      expect.objectContaining({ code: 'PLAN_NOT_IN_REVIEW' }),
+    );
+  });
+
+  it('keeps the original override timestamp when an override is updated', async () => {
+    const runId = await createPlanningRun();
+    const first = store.saveQuestionOverride({
+      runId,
+      planVersion: 1,
+      reason: 'First reason',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = store.saveQuestionOverride({
+      runId,
+      planVersion: 1,
+      reason: 'Updated reason',
+    });
+
+    expect(second.reason).toBe('Updated reason');
+    expect(second.createdAt).toBe(first.createdAt);
+  });
 });

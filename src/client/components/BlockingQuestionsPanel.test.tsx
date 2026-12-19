@@ -60,6 +60,26 @@ describe('BlockingQuestionsPanel', () => {
     expect(onAnswer).toHaveBeenCalledWith('Q-1', 'SQLite');
   });
 
+  it('preserves an unsaved draft when unrelated refreshes replace the answers array', async () => {
+    const user = userEvent.setup();
+    const props = {
+      plan,
+      override: null,
+      unresolvedQuestionIds: ['Q-1'],
+      canAnswer: true,
+      canOverride: true,
+      busy: false,
+      onAnswer: vi.fn().mockResolvedValue(undefined),
+      onOverride: vi.fn().mockResolvedValue(undefined),
+    };
+    const { rerender } = render(<BlockingQuestionsPanel {...props} answers={[]} />);
+
+    await user.type(screen.getByLabelText('Answer Q-1'), 'SQLite draft');
+    rerender(<BlockingQuestionsPanel {...props} answers={[]} />);
+
+    expect(screen.getByLabelText('Answer Q-1')).toHaveValue('SQLite draft');
+  });
+
   it('records an explicit override with an optional reason', async () => {
     const onOverride = vi.fn().mockResolvedValue(undefined);
     const user = userEvent.setup();

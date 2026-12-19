@@ -324,16 +324,7 @@ export class RunService {
 
   approvePlan(runId: string): RunDetail {
     const run = this.requireRun(runId);
-    if (run.status === 'awaiting_answers') {
-      const plan = this.store.getPlan(runId);
-      const unresolved = plan ? this.questionState(runId, plan).unresolvedQuestionIds : [];
-      throw conflict(
-        'BLOCKING_QUESTIONS_UNRESOLVED',
-        'Answer or explicitly override blocking planner questions before approving the plan',
-        { questionIds: unresolved },
-      );
-    }
-    if (run.status !== 'plan_review') {
+    if (run.status !== 'plan_review' && run.status !== 'awaiting_answers') {
       throw conflict('PLAN_NOT_IN_REVIEW', `Run ${runId} is not awaiting plan approval`);
     }
     if (run.planVersion < 1) {
@@ -348,6 +339,9 @@ export class RunService {
         'Answer or explicitly override blocking planner questions before approving the plan',
         { questionIds: unresolved },
       );
+    }
+    if (run.status !== 'plan_review') {
+      throw conflict('PLAN_NOT_IN_REVIEW', `Run ${runId} is not awaiting plan approval`);
     }
     const issues = validatePlanAgainstRoster(plan, this.store.listRunAgents(runId));
     if (issues.length > 0) {

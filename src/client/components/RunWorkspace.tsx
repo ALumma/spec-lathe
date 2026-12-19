@@ -68,7 +68,8 @@ export function RunWorkspace({
   const canImportPlan = canGeneratePlan;
   const canAnswerQuestions = ['awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
   const canOverrideQuestions =
-    ['awaiting_answers', 'stopped'].includes(run.status) && unresolvedQuestionIds.length > 0;
+    ['awaiting_answers', 'plan_review', 'stopped'].includes(run.status) &&
+    unresolvedQuestionIds.length > 0;
   const plannerDisabledReason =
     run.status === 'draft'
       ? 'Start planning to open the planner chat.'
@@ -192,6 +193,7 @@ export function RunWorkspace({
 
       {plan && plan.blockingQuestions.length > 0 ? (
         <BlockingQuestionsPanel
+          key={plan.version}
           plan={plan}
           answers={questionAnswers}
           override={questionOverride}

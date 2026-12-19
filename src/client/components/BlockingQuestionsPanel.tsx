@@ -29,15 +29,26 @@ export function BlockingQuestionsPanel({
     Object.fromEntries(answers.map((entry) => [entry.questionId, entry.answer])),
   );
   const [overrideReason, setOverrideReason] = useState('');
+  const answersKey = answers
+    .map((entry) => `${entry.questionId}:${entry.updatedAt}:${entry.answer}`)
+    .join('|');
 
   useEffect(() => {
-    setDrafts(Object.fromEntries(answers.map((entry) => [entry.questionId, entry.answer])));
-  }, [answers]);
+    setDrafts((current) => {
+      const next = { ...current };
+      for (const entry of answers) {
+        if (!next[entry.questionId]) next[entry.questionId] = entry.answer;
+      }
+      return next;
+    });
+    // Only refresh drafts when the persisted answer content changes, not on
+    // every unrelated RunDetail refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [answersKey]);
 
   if (plan.blockingQuestions.length === 0) return null;
 
   const answersById = new Map(answers.map((entry) => [entry.questionId, entry.answer]));
-  const unresolved = new Set(unresolvedQuestionIds);
 
   return (
     <section className="panel blocking-questions" aria-labelledby="blocking-questions-title">
@@ -68,13 +79,7 @@ export function BlockingQuestionsPanel({
       <ol className="blocking-questions__list">
         {plan.blockingQuestions.map((question) => {
           const answer = answersById.get(question.id);
-          const status = answer
-            ? 'answered'
-            : override
-              ? 'overridden'
-              : unresolved.has(question.id)
-                ? 'unresolved'
-                : 'pending';
+          const status = answer ? 'answered' : override ? 'overridden' : 'unresolved';
           return (
             <li key={question.id} className="blocking-questions__item">
               <div className="task-list__heading">
