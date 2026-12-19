@@ -816,8 +816,7 @@ export class Store {
         `INSERT INTO question_overrides (run_id, plan_version, reason, created_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(run_id, plan_version) DO UPDATE SET
-           reason = excluded.reason,
-           created_at = excluded.created_at`,
+           reason = excluded.reason`,
       )
       .run(input.runId, input.planVersion, input.reason, timestamp);
     const override = this.getQuestionOverride(input.runId, input.planVersion);
