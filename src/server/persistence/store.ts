@@ -24,6 +24,7 @@ import type {
   TaskAttempt,
   TaskAttemptStatus,
   TaskEvidence,
+  TaskKind,
   TaskUsage,
   UsageLedgerEntry,
 } from '../../shared/types';
@@ -206,6 +207,9 @@ interface TaskRow {
   run_id: string;
   plan_version: number;
   plan_task_id: string;
+  task_kind: TaskKind;
+  remediation_round: number;
+  supersedes_task_id: string | null;
   title: string;
   description: string;
   role: string;
@@ -223,6 +227,22 @@ interface TaskRow {
   created_at: string;
   updated_at: string;
   error: string | null;
+}
+
+export interface SyntheticTaskInput {
+  runId: string;
+  planVersion: number;
+  planTaskId: string;
+  taskKind: Exclude<TaskKind, 'plan'>;
+  remediationRound: number;
+  supersedesTaskId: string | null;
+  title: string;
+  description: string;
+  role: string;
+  dependsOn: string[];
+  requirementIds: string[];
+  acceptanceCriteria: string[];
+  fileScopes: string[];
 }
 
 const DEFAULT_TASK_MAX_ATTEMPTS = 3;
@@ -357,6 +377,9 @@ function mapRunTask(row: TaskRow): RunTask {
     runId: row.run_id,
     planVersion: row.plan_version,
     planTaskId: row.plan_task_id,
+    taskKind: row.task_kind ?? 'plan',
+    remediationRound: row.remediation_round ?? 0,
+    supersedesTaskId: row.supersedes_task_id ?? null,
     title: row.title,
     description: row.description,
     role: row.role,
@@ -811,6 +834,57 @@ export class Store {
   getTask(id: string): RunTask | null {
     const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
     return row ? mapRunTask(row) : null;
+  }
+
+  /**
+   * Atomically inserts orchestrator-owned follow-up tasks such as a
+   * remediation task and its re-review task. Either all rows are persisted or
+   * none are, so a crash cannot leave a half-created remediation round.
+   */
+  createSyntheticTasks(inputs: SyntheticTaskInput[]): RunTask[] {
+    if (inputs.length === 0) return [];
+    const timestamp = now();
+    const ids: string[] = [];
+    const insert = this.db.prepare(
+      `INSERT INTO tasks (
+        id, run_id, plan_version, plan_task_id, task_kind, remediation_round,
+        supersedes_task_id, title, description, role, status, depends_on_json,
+        requirement_ids_json, acceptance_criteria_json, file_scopes_json,
+        attempt_count, max_attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)`,
+    );
+
+    this.db.transaction(() => {
+      for (const input of inputs) {
+        const id = randomUUID();
+        insert.run(
+          id,
+          input.runId,
+          input.planVersion,
+          input.planTaskId,
+          input.taskKind,
+          input.remediationRound,
+          input.supersedesTaskId,
+          input.title,
+          input.description,
+          input.role,
+          JSON.stringify(input.dependsOn),
+          JSON.stringify(input.requirementIds),
+          JSON.stringify(input.acceptanceCriteria),
+          JSON.stringify(input.fileScopes),
+          DEFAULT_TASK_MAX_ATTEMPTS,
+          timestamp,
+          timestamp,
+        );
+        ids.push(id);
+      }
+    })();
+
+    return ids.map((id) => {
+      const task = this.getTask(id);
+      if (!task) throw new Error(`Task not found after synthetic creation: ${id}`);
+      return task;
+    });
   }
 
   listRunWorktrees(runId: string): RunWorktree[] {

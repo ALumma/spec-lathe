@@ -19,6 +19,7 @@ class FakeRuntime implements SchedulerRuntime {
   readonly stopTaskIds = new Set<string>();
   readonly reviewVerdicts = new Map<string, 'pass' | 'fail'>();
   readonly reviewChanges = new Map<string, string[]>();
+  defaultReviewVerdict: 'pass' | 'fail' = 'pass';
   readonly gates = new Map<string, Promise<void>>();
   readonly releases = new Map<string, () => void>();
   active = 0;
@@ -109,7 +110,7 @@ class FakeRuntime implements SchedulerRuntime {
         });
       }
       if (task.role === 'reviewer') {
-        const verdict = this.reviewVerdicts.get(taskId) ?? 'pass';
+        const verdict = this.reviewVerdicts.get(taskId) ?? this.defaultReviewVerdict;
         const requiredChanges =
           this.reviewChanges.get(taskId) ?? (verdict === 'fail' ? ['Fix the issue'] : []);
         this.store.appendTaskEvidence({
@@ -457,7 +458,7 @@ describe('ExecutionScheduler', () => {
     );
   });
 
-  it('blocks completion when the reviewer returns a fail verdict', async () => {
+  it('creates remediation and re-review tasks after a failed review and completes on pass', async () => {
     const { runId, taskIds } = createRun(
       [
         task('T-1', 'worker', { fileScopes: ['src/a'] }),
@@ -479,17 +480,189 @@ describe('ExecutionScheduler', () => {
 
     await scheduler.run(runId);
 
+    const tasks = store.listRunTasks(runId);
+    const remediation = tasks.find((entry) => entry.planTaskId === 'REMEDIATION-R1-T-2');
+    const reReview = tasks.find((entry) => entry.planTaskId === 'REVIEW-R1-T-2');
+    expect(remediation).toMatchObject({
+      taskKind: 'remediation',
+      remediationRound: 1,
+      role: 'worker',
+      status: 'succeeded',
+      dependsOn: ['T-2'],
+    });
+    expect(remediation?.description).toContain('Fix the failing acceptance test');
+    expect(remediation?.acceptanceCriteria).toContain(
+      'Required change addressed: Fix the failing acceptance test',
+    );
+    expect(reReview).toMatchObject({
+      taskKind: 're_review',
+      remediationRound: 1,
+      role: 'reviewer',
+      status: 'succeeded',
+      supersedesTaskId: reviewerTaskId,
+      dependsOn: ['REMEDIATION-R1-T-2'],
+    });
+    expect(runtime.calls).toEqual([
+      taskIds.get('T-1'),
+      reviewerTaskId,
+      remediation?.id,
+      reReview?.id,
+    ]);
+
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
-    expect(store.getRun(runId)?.error).toContain('Completion blocked');
+    expect(store.getRun(runId)?.error).toBeNull();
+    expect(store.listEvents(runId).some((event) => event.type === 'run.execution_completed')).toBe(
+      true,
+    );
+    expect(store.listEvents(runId).some((event) => event.type === 'run.completion_blocked')).toBe(
+      false,
+    );
+    const started = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.remediation.started');
+    expect(started?.payload).toMatchObject({
+      round: 1,
+      reviewerPlanTaskId: 'T-2',
+      remediationPlanTaskId: 'REMEDIATION-R1-T-2',
+      reReviewPlanTaskId: 'REVIEW-R1-T-2',
+      requiredChanges: ['Fix the failing acceptance test'],
+    });
+  });
+
+  it('stops for human consultation after four failed-review remediation rounds', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/a'] }),
+        task('T-2', 'reviewer', { dependsOn: ['T-1'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('reviewer', 1)],
+    );
+    const runtime = new FakeRuntime(store);
+    runtime.defaultReviewVerdict = 'fail';
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    const tasks = store.listRunTasks(runId);
+    const remediationPlans = tasks
+      .filter((entry) => entry.taskKind === 'remediation')
+      .map((entry) => entry.planTaskId);
+    const reReviewPlans = tasks
+      .filter((entry) => entry.taskKind === 're_review')
+      .map((entry) => entry.planTaskId);
+    expect(remediationPlans).toEqual([
+      'REMEDIATION-R1-T-2',
+      'REMEDIATION-R2-T-2',
+      'REMEDIATION-R3-T-2',
+      'REMEDIATION-R4-T-2',
+    ]);
+    expect(reReviewPlans).toEqual([
+      'REVIEW-R1-T-2',
+      'REVIEW-R2-T-2',
+      'REVIEW-R3-T-2',
+      'REVIEW-R4-T-2',
+    ]);
+    expect(tasks.filter((entry) => entry.role === 'reviewer')).toHaveLength(5);
+    expect(tasks.filter((entry) => entry.taskKind === 'remediation')).toHaveLength(4);
+    expect(runtime.calls).toHaveLength(10);
+
+    const run = store.getRun(runId);
+    expect(run?.status).toBe('waiting_for_user');
+    expect(run?.error).toContain('Human consultation required');
+    expect(run?.error).toContain('4-round limit');
     expect(store.listEvents(runId).some((event) => event.type === 'run.execution_completed')).toBe(
       false,
     );
+    const exhausted = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.remediation.exhausted');
+    expect(exhausted?.payload).toMatchObject({
+      remediationRounds: 4,
+      maxRemediationRounds: 4,
+      humanConsultationRequired: true,
+      autoMergeAllowed: false,
+      requiredChanges: ['Fix the issue'],
+    });
     const blocked = store
       .listEvents(runId)
       .find((event) => event.type === 'run.completion_blocked');
     expect(blocked?.payload).toMatchObject({
-      requiredChanges: ['Fix the failing acceptance test'],
+      humanConsultationRequired: true,
+      autoMergeAllowed: false,
     });
+  });
+
+  it('escalates for human consultation when no remediation role can write', async () => {
+    const researcher = {
+      ...agentSnapshot('researcher', 1),
+      tools: ['repo_read', 'shell'],
+    };
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'researcher', { fileScopes: ['src/a'] }),
+        task('T-2', 'reviewer', { dependsOn: ['T-1'] }),
+      ],
+      [researcher, agentSnapshot('reviewer', 1)],
+    );
+    const runtime = new FakeRuntime(store);
+    runtime.reviewVerdicts.set(taskIds.get('T-2')!, 'fail');
+    runtime.reviewChanges.set(taskIds.get('T-2')!, ['Implement the missing feature']);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.getRun(runId)?.error).toContain('Human consultation required');
+    expect(store.listRunTasks(runId)).toHaveLength(2);
+    const required = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.human_consultation_required');
+    expect(required?.payload).toMatchObject({
+      humanConsultationRequired: true,
+      autoMergeAllowed: false,
+      requiredChanges: ['Implement the missing feature'],
+    });
+  });
+
+  it('uses the tester only as a last-resort remediation role', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'tester', { fileScopes: ['src/a'] }),
+        task('T-2', 'reviewer', { dependsOn: ['T-1'] }),
+      ],
+      [agentSnapshot('tester', 1), agentSnapshot('reviewer', 1)],
+    );
+    const runtime = new FakeRuntime(store);
+    runtime.reviewVerdicts.set(taskIds.get('T-2')!, 'fail');
+    runtime.reviewChanges.set(taskIds.get('T-2')!, ['Add the missing regression test']);
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    const remediation = store
+      .listRunTasks(runId)
+      .find((entry) => entry.planTaskId === 'REMEDIATION-R1-T-2');
+    expect(remediation).toMatchObject({ role: 'tester', status: 'succeeded' });
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.getRun(runId)?.error).toBeNull();
   });
 
   it('honors max concurrency and file-scope conflicts', async () => {

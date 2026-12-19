@@ -40,6 +40,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Persisted execution scheduler with dependency dispatch, eight-agent concurrency, conservative file-scope conflict checks (unscoped tasks serialize against any running task), role availability, bounded retries, compare-and-set run status transitions, and `waiting_for_user` completion/pause states
 - Deterministic task-branch integration with per-run serialized `--no-ff` merges into the integration worktree, clean-worktree enforcement, idempotent re-merge, evidence/events, bounded retries for transient merge failures, and conflict/dirty-worktree abort/block handling; dependents wait while an upstream task is still integrating
 - Role-aware tester/reviewer completion contracts and a run completion gate: plan validation requires at least one reviewer task before approval, tester tasks require passing recorded test evidence, reviewer tasks require a structured pass/fail verdict, and `run.completion_blocked` pauses on missing or failed evidence
+- Bounded reviewer remediation: failed reviews create persisted remediation and re-review tasks with their own task worktrees branched from the current integration branch head, carrying required changes/findings forward; remediation is capped at four cycles after initial review, passing re-reviews supersede earlier failed reviews, and exhaustion escalates to `waiting_for_user` for human consultation with `run.remediation.exhausted` / `run.completion_blocked` events and `autoMergeAllowed: false`
 - Live TensorFold/Tart validation with `DeepSeek-V4.1-Flash-1214`: planner repository inspection and plan synthesis, then worker/tester/reviewer execution through persisted dispatch, evidence, reviewer pass, integration merge, completion gate, and usage accounting; inference tool names use underscore form because TensorFold rejects dotted function names
 - Startup reconciliation that resets interrupted tasks/attempts/sessions/agents and returns interrupted runs to `approved` without auto-resuming paid inference
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
@@ -74,12 +75,12 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the runtime; live TensorFold execution is validated for one small plan, but real-model edge cases, larger plans, and UI observability remain.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, and reviewer/tester completion gates exist; bounded reviewer remediation rounds and base-branch merge/push integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, reviewer/tester completion gates, and bounded reviewer remediation exist; base-branch merge/push integration and the planner's explicit post-exhaustion choice to proceed without auto-merge remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - Planner repository tools are read-only (`repo_list`, `repo_read`, `repo_search`); the planner has no shell or write access.
 - There is no push/merge or PR automation path yet; `repo_credentials` currently stores deploy-key metadata only, not fine-grained GitHub tokens.
-- Failed review or missing tester/reviewer evidence pauses the run at `waiting_for_user` with `run.completion_blocked`; the bounded four-round remediation loop and planner human-consultation behavior are not implemented yet.
+- Failed reviews trigger up to four remediation and re-review cycles, then pause at `waiting_for_user` for human consultation; missing tester/reviewer evidence still pauses with `run.completion_blocked`, and there is no explicit human override to proceed without auto-merge yet.
 - Explicit blocking-question handling (`awaiting_answers`) is not wired into planner plan-synthesis/approval yet.
 - Successful task merges do not yet remove the task worktree or delete the local task branch; all worktrees currently remain until manual cleanup.
 - The UI exposes execution start/stop/resume but has no task board, evidence, usage, log, PR-status, or agent-history views, and no SSE event stream yet.
@@ -649,10 +650,11 @@ Completed in the current foundation pass:
 - Role-aware tester/reviewer completion contracts and a run completion gate with persisted evidence and `run.completion_blocked` pauses.
 - Live TensorFold/Tart smoke with planner inspection, plan synthesis, worker/tester/reviewer dispatch, evidence, review gate, integration, and usage; fixed inference tool names to underscore form for TensorFold compatibility.
 - Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools for planner chat and plan synthesis, including workspace path confinement, `.git` exclusion, bounded line ranges/output, persisted tool events, and planner turn limits.
+- Bounded four-round reviewer remediation loop with persisted remediation/re-review tasks, required-change propagation, passing re-review supersession, and human-consultation fallback after exhaustion (`run.remediation.exhausted`, `autoMergeAllowed: false`).
 
 Next:
 
-1. Implement blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback.
+1. Implement blocking-question `awaiting_answers` handling and explicit planner/human choices after remediation exhaustion.
 2. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
 3. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
 4. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
