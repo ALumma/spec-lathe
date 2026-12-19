@@ -332,7 +332,53 @@ export default function App() {
       setRunDetail(detail);
       replaceRun(detail.run);
       setSelectedAgentId((current) => current ?? plannerAgentId(detail));
-      setNotice('Plan drafted. Review the summary, traceability, and tasks before approving.');
+      setNotice(
+        detail.run.status === 'awaiting_answers'
+          ? 'Plan drafted with blocking questions. Answer or override them before approval.'
+          : 'Plan drafted. Review the summary, traceability, and tasks before approving.',
+      );
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAnswerQuestion = async (questionId: string, answer: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('answer-question');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.answerBlockingQuestion(runId, questionId, answer);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setNotice(
+        detail.unresolvedQuestionIds.length === 0
+          ? 'All blocking questions are answered. The plan is ready for review.'
+          : `Answer saved. ${detail.unresolvedQuestionIds.length} blocking question(s) still unresolved.`,
+      );
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleOverrideQuestions = async (reason: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('override-questions');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.overrideBlockingQuestions(runId, reason);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setNotice('Blocking questions explicitly overridden. The plan is ready for review.');
     } catch (caught) {
       setError(formatError(caught));
       await refreshRun(runId).catch(() => undefined);
@@ -535,6 +581,8 @@ export default function App() {
                   onSendMessage={handleSendPlannerMessage}
                   onGeneratePlan={handleGeneratePlan}
                   onImportPlan={handlePlan}
+                  onAnswerQuestion={handleAnswerQuestion}
+                  onOverrideQuestions={handleOverrideQuestions}
                 />
               ) : projectDetail ? (
                 <section className="panel run-setup">

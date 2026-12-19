@@ -102,6 +102,8 @@ function plan(role = 'worker'): Plan {
       summary: 'Implement and verify a small change.',
       designMarkdown: '# Design',
       integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
       requirements: [
         { id: 'R-1', title: 'Implement the change', source: 'PRD §1', disposition: 'planned' },
         { id: 'R-2', title: 'Verify the change', source: 'PRD §2', disposition: 'planned' },

@@ -36,6 +36,8 @@ function plan(): Plan {
       summary: 'Build a project intake flow.',
       designMarkdown: '# Design',
       integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
       requirements: [
         {
           id: 'R-1',

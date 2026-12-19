@@ -10,6 +10,8 @@ import type {
   PlannerMessage,
   PlannerMessageRole,
   Project,
+  QuestionAnswer,
+  QuestionOverride,
   RepoCredential,
   Run,
   RunAgent,
@@ -86,6 +88,24 @@ interface PlannerMessageRow {
   run_id: string;
   role: PlannerMessageRole;
   content: string;
+  created_at: string;
+}
+
+interface QuestionAnswerRow {
+  id: number;
+  run_id: string;
+  plan_version: number;
+  question_id: string;
+  answer: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface QuestionOverrideRow {
+  id: number;
+  run_id: string;
+  plan_version: number;
+  reason: string | null;
   created_at: string;
 }
 
@@ -308,6 +328,22 @@ function mapPlannerMessage(row: PlannerMessageRow): PlannerMessage {
     runId: row.run_id,
     role: row.role,
     content: row.content,
+    createdAt: row.created_at,
+  };
+}
+
+function mapQuestionAnswer(row: QuestionAnswerRow): QuestionAnswer {
+  return {
+    questionId: row.question_id,
+    answer: row.answer,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapQuestionOverride(row: QuestionOverrideRow): QuestionOverride {
+  return {
+    reason: row.reason,
     createdAt: row.created_at,
   };
 }
@@ -699,7 +735,7 @@ export class Store {
     return planSchema.parse(JSON.parse(row.plan_json) as unknown);
   }
 
-  savePlan(runId: string, plan: Plan): Run {
+  savePlan(runId: string, plan: Plan, status: RunStatus = 'plan_review'): Run {
     const timestamp = now();
     const planJson = JSON.stringify(plan);
     this.db.transaction(() => {
@@ -707,10 +743,10 @@ export class Store {
         .prepare(
           `UPDATE runs
            SET plan_json = ?, plan_version = ?, approved_plan_version = NULL,
-               design_approved_at = NULL, status = 'plan_review', updated_at = ?
+               design_approved_at = NULL, status = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(planJson, plan.version, timestamp, runId);
+        .run(planJson, plan.version, status, timestamp, runId);
       this.db
         .prepare(
           `INSERT INTO plan_versions (run_id, version, plan_json, created_at)
@@ -722,6 +758,71 @@ export class Store {
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after plan save');
     return run;
+  }
+
+  listQuestionAnswers(runId: string, planVersion: number): QuestionAnswer[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM question_answers
+         WHERE run_id = ? AND plan_version = ?
+         ORDER BY id ASC`,
+      )
+      .all(runId, planVersion) as QuestionAnswerRow[];
+    return rows.map(mapQuestionAnswer);
+  }
+
+  saveQuestionAnswer(input: {
+    runId: string;
+    planVersion: number;
+    questionId: string;
+    answer: string;
+  }): QuestionAnswer {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO question_answers (
+          run_id, plan_version, question_id, answer, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, plan_version, question_id) DO UPDATE SET
+          answer = excluded.answer,
+          updated_at = excluded.updated_at`,
+      )
+      .run(input.runId, input.planVersion, input.questionId, input.answer, timestamp, timestamp);
+    const row = this.db
+      .prepare(
+        `SELECT * FROM question_answers
+         WHERE run_id = ? AND plan_version = ? AND question_id = ?`,
+      )
+      .get(input.runId, input.planVersion, input.questionId) as QuestionAnswerRow | undefined;
+    if (!row) throw new Error('Question answer not found after save');
+    return mapQuestionAnswer(row);
+  }
+
+  getQuestionOverride(runId: string, planVersion: number): QuestionOverride | null {
+    const row = this.db
+      .prepare('SELECT * FROM question_overrides WHERE run_id = ? AND plan_version = ?')
+      .get(runId, planVersion) as QuestionOverrideRow | undefined;
+    return row ? mapQuestionOverride(row) : null;
+  }
+
+  saveQuestionOverride(input: {
+    runId: string;
+    planVersion: number;
+    reason: string | null;
+  }): QuestionOverride {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO question_overrides (run_id, plan_version, reason, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id, plan_version) DO UPDATE SET
+           reason = excluded.reason,
+           created_at = excluded.created_at`,
+      )
+      .run(input.runId, input.planVersion, input.reason, timestamp);
+    const override = this.getQuestionOverride(input.runId, input.planVersion);
+    if (!override) throw new Error('Question override not found after save');
+    return override;
   }
 
   approvePlan(runId: string, version: number): Run {

@@ -9,6 +9,8 @@ const plan: Plan = {
   summary: 'Add the import pipeline and keep the existing API stable.',
   designMarkdown: '# Design\n\nPersist the plan and validate role availability.',
   integrationPolicy: 'review',
+  assumptions: [],
+  blockingQuestions: [],
   requirements: [
     {
       id: 'R-1',
@@ -49,6 +51,33 @@ describe('PlanReview', () => {
     expect(screen.getByText('Deferred until the next milestone')).toBeInTheDocument();
     expect(screen.getByText(/Implement plan storage/)).toBeInTheDocument();
     expect(screen.getByText(/Integration policy: Review branch/)).toBeInTheDocument();
+  });
+
+  it('shows assumptions and blocking question summaries', () => {
+    render(
+      <PlanReview
+        plan={{
+          ...plan,
+          assumptions: ['Use SQLite for local persistence.'],
+          blockingQuestions: [
+            {
+              id: 'Q-1',
+              question: 'Which persistence engine should be used?',
+              reason: 'The choice changes the migration strategy.',
+              options: ['SQLite', 'Postgres'],
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('region', { name: 'Plan assumptions' })).toHaveTextContent(
+      'Use SQLite for local persistence.',
+    );
+    expect(screen.getByRole('region', { name: 'Plan blocking questions' })).toHaveTextContent(
+      'Which persistence engine should be used?',
+    );
+    expect(screen.getByText(/The choice changes the migration strategy/)).toBeInTheDocument();
   });
 
   it('only exposes the approval gate when requested', async () => {

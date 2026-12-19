@@ -181,6 +181,8 @@ function planContent(options: { tasks: PlanContent['tasks'] }): PlanContent {
     summary: 'Scheduler test plan',
     designMarkdown: '# Design',
     integrationPolicy: 'auto-merge',
+    assumptions: [],
+    blockingQuestions: [],
     requirements: [
       { id: 'R-1', title: 'First requirement', source: 'PRD §1', disposition: 'planned' },
       { id: 'R-2', title: 'Second requirement', source: 'PRD §2', disposition: 'planned' },

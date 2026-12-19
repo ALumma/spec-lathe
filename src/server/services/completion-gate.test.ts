@@ -82,6 +82,8 @@ describe('CompletionGate', () => {
         summary: 'Gate plan',
         designMarkdown: '# Design',
         integrationPolicy: 'auto-merge',
+        assumptions: [],
+        blockingQuestions: [],
         requirements: [
           { id: 'R-1', title: 'Requirement', source: 'PRD §1', disposition: 'planned' },
         ],

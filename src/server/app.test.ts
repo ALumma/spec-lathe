@@ -37,6 +37,8 @@ function plan(): PlanContent {
     summary: 'Build a project intake flow with an approval gate.',
     designMarkdown: '# Design\n\nUse SQLite for state and validate plans before approval.',
     integrationPolicy: 'auto-merge',
+    assumptions: [],
+    blockingQuestions: [],
     requirements: [
       {
         id: 'R-1',

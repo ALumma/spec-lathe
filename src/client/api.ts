@@ -2,6 +2,7 @@ import type { PlanContent } from '../shared/plan';
 import type {
   AgentTemplateSummary,
   ApiErrorBody,
+  BlockingQuestionState,
   CreateProjectInput,
   CreateRunInput,
   HealthResponse,
@@ -131,6 +132,24 @@ export const api = {
   generatePlan(runId: string): Promise<RunDetail> {
     return request(`/runs/${runId}/planner/plan`, {
       method: 'POST',
+    });
+  },
+
+  getBlockingQuestions(runId: string): Promise<BlockingQuestionState> {
+    return request(`/runs/${runId}/questions`);
+  },
+
+  answerBlockingQuestion(runId: string, questionId: string, answer: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: 'POST',
+      body: jsonBody({ answer }),
+    });
+  },
+
+  overrideBlockingQuestions(runId: string, reason?: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/questions/override`, {
+      method: 'POST',
+      body: jsonBody(reason ? { reason } : {}),
     });
   },
 

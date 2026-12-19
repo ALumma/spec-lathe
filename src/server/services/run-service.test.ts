@@ -91,6 +91,8 @@ function plan(): PlanContent {
     summary: 'Build the intake flow.',
     designMarkdown: '# Design',
     integrationPolicy: 'auto-merge',
+    assumptions: [],
+    blockingQuestions: [],
     requirements: [
       { id: 'R-1', title: 'Persist a project', source: 'PRD §1', disposition: 'planned' },
       { id: 'R-2', title: 'Verify the flow', source: 'PRD §2', disposition: 'planned' },
@@ -115,6 +117,21 @@ function plan(): PlanContent {
         dependsOn: ['T-1'],
         acceptanceCriteria: ['The flow is verified'],
         fileScopes: [],
+      },
+    ],
+  };
+}
+
+function planWithQuestions(): PlanContent {
+  return {
+    ...plan(),
+    assumptions: ['The initial release can use SQLite.'],
+    blockingQuestions: [
+      {
+        id: 'Q-1',
+        question: 'Which persistence engine should be used?',
+        reason: 'The choice changes the architecture and migration strategy.',
+        options: ['SQLite', 'Postgres'],
       },
     ],
   };
@@ -180,6 +197,19 @@ describe('RunService repository credential gate', () => {
     await target.startRun(created.run.id);
     target.submitPlan(created.run.id, plan());
     target.approvePlan(created.run.id);
+    return created.run.id;
+  }
+
+  async function createPlanningRun(target: RunService = service): Promise<string> {
+    const project = target.createProject({
+      name: 'Question gate project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await target.createRun(project.id, { worker: 1, reviewer: 1 });
+    await target.startRun(created.run.id);
     return created.run.id;
   }
 
@@ -392,5 +422,96 @@ describe('RunService repository credential gate', () => {
 
     expect(store.getRun(runId)?.status).toBe('executing');
     expect(store.listRunTasks(runId)).toHaveLength(2);
+  });
+
+  it('moves to awaiting_answers and blocks approval until blocking questions are answered', async () => {
+    const runId = await createPlanningRun();
+
+    const submitted = service.submitPlan(runId, planWithQuestions());
+
+    expect(submitted.run.status).toBe('awaiting_answers');
+    expect(submitted.plan?.assumptions).toEqual(['The initial release can use SQLite.']);
+    expect(submitted.plan?.blockingQuestions).toHaveLength(1);
+    expect(submitted.unresolvedQuestionIds).toEqual(['Q-1']);
+    expect(store.listEvents(runId).some((event) => event.type === 'run.awaiting_answers')).toBe(
+      true,
+    );
+    expect(() => service.approvePlan(runId)).toThrow(
+      expect.objectContaining({ code: 'BLOCKING_QUESTIONS_UNRESOLVED' }),
+    );
+
+    const answered = service.answerBlockingQuestion(runId, 'Q-1', 'SQLite');
+
+    expect(answered.run.status).toBe('plan_review');
+    expect(answered.unresolvedQuestionIds).toEqual([]);
+    expect(answered.questionAnswers).toMatchObject([{ questionId: 'Q-1', answer: 'SQLite' }]);
+    expect(store.listEvents(runId).some((event) => event.type === 'run.answers_resolved')).toBe(
+      true,
+    );
+
+    const approved = service.approvePlan(runId);
+    expect(approved.run.status).toBe('approved');
+  });
+
+  it('requires a new answer when a redraft has the same blocking question', async () => {
+    const runId = await createPlanningRun();
+    service.submitPlan(runId, planWithQuestions());
+    service.answerBlockingQuestion(runId, 'Q-1', 'SQLite');
+
+    const redrafted = service.submitPlan(runId, planWithQuestions());
+
+    expect(redrafted.plan?.version).toBe(2);
+    expect(redrafted.run.status).toBe('awaiting_answers');
+    expect(redrafted.unresolvedQuestionIds).toEqual(['Q-1']);
+    expect(redrafted.questionAnswers).toEqual([]);
+  });
+
+  it('allows an explicit override to move blocking questions to plan review', async () => {
+    const runId = await createPlanningRun();
+    service.submitPlan(runId, planWithQuestions());
+
+    const overridden = service.overrideBlockingQuestions(runId, 'Proceed with SQLite first');
+
+    expect(overridden.run.status).toBe('plan_review');
+    expect(overridden.unresolvedQuestionIds).toEqual([]);
+    expect(overridden.questionOverride).toMatchObject({ reason: 'Proceed with SQLite first' });
+    const event = store
+      .listEvents(runId)
+      .find((entry) => entry.type === 'run.blocking_questions_overridden');
+    expect(event?.payload).toMatchObject({
+      planVersion: 1,
+      questionIds: ['Q-1'],
+      reason: 'Proceed with SQLite first',
+    });
+    expect(service.approvePlan(runId).run.status).toBe('approved');
+  });
+
+  it('blocks execution if an approved run still carries unresolved questions', async () => {
+    const worktrees = new FakeWorktrees();
+    const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);
+    const runId = await createPlanningRun(withWorktrees);
+    withWorktrees.submitPlan(runId, planWithQuestions());
+    const plan = store.getPlan(runId)!;
+    store.approvePlan(runId, plan.version);
+
+    await expect(withWorktrees.startExecution(runId)).rejects.toMatchObject({
+      code: 'BLOCKING_QUESTIONS_UNRESOLVED',
+    });
+    expect(worktrees.provisioned).toEqual([]);
+    expect(store.getRun(runId)?.status).toBe('approved');
+  });
+
+  it('restores awaiting_answers on resume when questions remain unresolved', async () => {
+    const runId = await createPlanningRun();
+    service.submitPlan(runId, planWithQuestions());
+    service.stopRun(runId);
+
+    const resumed = service.resumeRun(runId);
+
+    expect(resumed.status).toBe('awaiting_answers');
+
+    service.answerBlockingQuestion(runId, 'Q-1', 'SQLite');
+    service.stopRun(runId);
+    expect(service.resumeRun(runId).status).toBe('plan_review');
   });
 });

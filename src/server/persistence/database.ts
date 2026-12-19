@@ -303,11 +303,37 @@ ALTER TABLE tasks ADD COLUMN remediation_round INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN supersedes_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
 `;
 
+const BLOCKING_QUESTIONS_MIGRATION = `
+CREATE TABLE IF NOT EXISTS question_answers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  plan_version INTEGER NOT NULL,
+  question_id TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id, plan_version, question_id)
+);
+
+CREATE INDEX IF NOT EXISTS question_answers_run_idx
+  ON question_answers(run_id, plan_version);
+
+CREATE TABLE IF NOT EXISTS question_overrides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  plan_version INTEGER NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(run_id, plan_version)
+);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
   { version: 3, name: 'durable_execution_schema', sql: EXECUTION_SCHEMA_MIGRATION },
   { version: 4, name: 'review_remediation_tasks', sql: REVIEW_REMEDIATION_MIGRATION },
+  { version: 5, name: 'blocking_question_state', sql: BLOCKING_QUESTIONS_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

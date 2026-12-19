@@ -2,6 +2,7 @@ import type { PlanContent } from '../../shared/plan';
 import { AGENT_STATUS_LABELS, RUN_STATUS_LABELS } from '../../shared/status';
 import type { RunDetail } from '../../shared/types';
 import { AgentGraph } from './AgentGraph';
+import { BlockingQuestionsPanel } from './BlockingQuestionsPanel';
 import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
@@ -20,6 +21,8 @@ interface RunWorkspaceProps {
   onSendMessage: (message: string) => Promise<void>;
   onGeneratePlan: () => Promise<void>;
   onImportPlan: (plan: PlanContent) => Promise<void> | void;
+  onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
+  onOverrideQuestions: (reason: string) => Promise<void>;
 }
 
 const ACTIVE_STATUSES = new Set([
@@ -44,13 +47,28 @@ export function RunWorkspace({
   onSendMessage,
   onGeneratePlan,
   onImportPlan,
+  onAnswerQuestion,
+  onOverrideQuestions,
 }: RunWorkspaceProps) {
-  const { run, roster, plan, workspace, messages, events } = detail;
+  const {
+    run,
+    roster,
+    plan,
+    workspace,
+    messages,
+    events,
+    questionAnswers,
+    questionOverride,
+    unresolvedQuestionIds,
+  } = detail;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
   const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
   const canGeneratePlan = ['planning', 'awaiting_answers', 'plan_review'].includes(run.status);
   const canImportPlan = canGeneratePlan;
+  const canAnswerQuestions = ['awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
+  const canOverrideQuestions =
+    ['awaiting_answers', 'stopped'].includes(run.status) && unresolvedQuestionIds.length > 0;
   const plannerDisabledReason =
     run.status === 'draft'
       ? 'Start planning to open the planner chat.'
@@ -171,6 +189,20 @@ export function RunWorkspace({
         onSend={onSendMessage}
         onGeneratePlan={onGeneratePlan}
       />
+
+      {plan && plan.blockingQuestions.length > 0 ? (
+        <BlockingQuestionsPanel
+          plan={plan}
+          answers={questionAnswers}
+          override={questionOverride}
+          unresolvedQuestionIds={unresolvedQuestionIds}
+          canAnswer={canAnswerQuestions}
+          canOverride={canOverrideQuestions}
+          busy={busy !== null}
+          onAnswer={onAnswerQuestion}
+          onOverride={onOverrideQuestions}
+        />
+      ) : null}
 
       <div className="workspace-grid">
         <section className="panel graph-panel" aria-labelledby="graph-title">

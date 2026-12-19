@@ -37,6 +37,11 @@ const runIdParamsSchema = z.object({
   id: z.string().uuid(),
 });
 
+const questionParamsSchema = z.object({
+  id: z.string().uuid(),
+  questionId: z.string().trim().min(1).max(64),
+});
+
 const projectIdParamsSchema = z.object({
   id: z.string().uuid(),
 });
@@ -47,6 +52,14 @@ const eventsQuerySchema = z.object({
 
 const plannerMessageSchema = z.object({
   message: z.string().trim().min(1).max(20_000),
+});
+
+const questionAnswerSchema = z.object({
+  answer: z.string().trim().min(1).max(20_000),
+});
+
+const questionOverrideSchema = z.object({
+  reason: z.string().trim().max(20_000).optional(),
 });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
@@ -163,6 +176,23 @@ export async function registerApi(
   app.post('/runs/:id/planner/plan', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return planner.generatePlan(id);
+  });
+
+  app.get('/runs/:id/questions', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    return service.getQuestionState(id);
+  });
+
+  app.post('/runs/:id/questions/override', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const body = parse(questionOverrideSchema, request.body ?? {}, 'question override');
+    return service.overrideBlockingQuestions(id, body.reason);
+  });
+
+  app.post('/runs/:id/questions/:questionId/answer', async (request) => {
+    const { id, questionId } = parse(questionParamsSchema, request.params, 'question answer');
+    const body = parse(questionAnswerSchema, request.body, 'question answer');
+    return service.answerBlockingQuestion(id, questionId, body.answer);
   });
 
   app.put('/runs/:id/plan', async (request) => {
