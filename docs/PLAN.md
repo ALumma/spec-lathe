@@ -47,6 +47,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Repository URL, base branch, and access-level editing after project creation, with credential re-verification
 - Run workspace provisioning with target-repository cloning, base-commit capture, idempotent reuse, and preserved failures
 - Read-only planner repository inspection with branch, status, log, diff stat, bounded file list, tests, manifests, and README in planner context
+- Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools in planner chat and plan synthesis, with workspace path confinement, `.git` exclusion, bounded line ranges/output, and planner turn limits; native structured-output plan attempts omit tools and tool-driven inspection runs on the prompt-fallback path
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
 - Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
@@ -73,10 +74,10 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the runtime; live TensorFold execution is validated for one small plan, but real-model edge cases, larger plans, and UI observability remain.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, and reviewer/tester completion gates exist; tool-driven inspection, bounded reviewer remediation rounds, and base-branch merge/push integration remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, and reviewer/tester completion gates exist; bounded reviewer remediation rounds and base-branch merge/push integration remain.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
-- Planner inspection remains bounded/read-only; there is no tool-driven planner inspection loop yet.
+- Planner repository tools are read-only (`repo_list`, `repo_read`, `repo_search`); the planner has no shell or write access.
 - There is no push/merge or PR automation path yet; `repo_credentials` currently stores deploy-key metadata only, not fine-grained GitHub tokens.
 - Failed review or missing tester/reviewer evidence pauses the run at `waiting_for_user` with `run.completion_blocked`; the bounded four-round remediation loop and planner human-consultation behavior are not implemented yet.
 - Explicit blocking-question handling (`awaiting_answers`) is not wired into planner plan-synthesis/approval yet.
@@ -647,21 +648,21 @@ Completed in the current foundation pass:
 - Deterministic task-branch integration with serialized merges, idempotent re-merge, real-git tests, and conflict abort/block handling.
 - Role-aware tester/reviewer completion contracts and a run completion gate with persisted evidence and `run.completion_blocked` pauses.
 - Live TensorFold/Tart smoke with planner inspection, plan synthesis, worker/tester/reviewer dispatch, evidence, review gate, integration, and usage; fixed inference tool names to underscore form for TensorFold compatibility.
+- Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools for planner chat and plan synthesis, including workspace path confinement, `.git` exclusion, bounded line ranges/output, persisted tool events, and planner turn limits.
 
 Next:
 
-1. Add tool-driven planner file inspection beyond the bounded snapshot.
-2. Implement blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback.
-3. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
-4. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
-5. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
-6. Add configuration management: web template editing, roster/topology configuration, VM/environment/secrets UI, stop/edit/resume config versioning/migration, and secret redaction.
-7. Implement agent-to-agent messaging and configured communication-topology enforcement with live graph activity/messages.
-8. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
-9. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
-10. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
-11. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
-12. Harden stop semantics for in-flight inference and VM commands.
+1. Implement blocking-question `awaiting_answers` handling and the bounded four-round reviewer remediation loop with planner human-consultation fallback.
+2. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
+3. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
+4. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
+5. Add configuration management: web template editing, roster/topology configuration, VM/environment/secrets UI, stop/edit/resume config versioning/migration, and secret redaction.
+6. Implement agent-to-agent messaging and configured communication-topology enforcement with live graph activity/messages.
+7. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
+8. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
+9. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
+10. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
+11. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 

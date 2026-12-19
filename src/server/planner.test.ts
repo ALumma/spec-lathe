@@ -101,6 +101,30 @@ function chatResponse(
   };
 }
 
+function toolCallResponse(
+  calls: Array<{ id: string; name: string; args: Record<string, unknown> }>,
+): InferenceChatResponse {
+  return {
+    id: 'tool-call-response',
+    model: 'fake-model',
+    content: '',
+    reasoning: null,
+    toolCalls: calls.map((call) => ({
+      id: call.id,
+      name: call.name,
+      argumentsText: JSON.stringify(call.args),
+      arguments: call.args,
+      argumentsError: null,
+    })),
+    finishReason: 'tool_calls',
+    usage: {
+      inputTokens: 12,
+      outputTokens: 4,
+      totalTokens: 16,
+    },
+  };
+}
+
 class FakeInferenceClient implements InferenceClient {
   readonly baseUrl = 'http://fake.local/v1';
   readonly defaultModel = 'fake-model';
@@ -172,8 +196,8 @@ describe('planner chat and plan synthesis', () => {
     await app.close();
   });
 
-  async function startRun() {
-    const projectResponse = await app.inject({
+  async function startRun(targetApp: FastifyInstance = app) {
+    const projectResponse = await targetApp.inject({
       method: 'POST',
       url: '/api/projects',
       payload: {
@@ -185,7 +209,7 @@ describe('planner chat and plan synthesis', () => {
     expect(projectResponse.statusCode).toBe(201);
     const project = projectResponse.json().project as { id: string };
 
-    const runResponse = await app.inject({
+    const runResponse = await targetApp.inject({
       method: 'POST',
       url: `/api/projects/${project.id}/runs`,
       payload: { agentCounts: { worker: 1, reviewer: 1 } },
@@ -193,12 +217,29 @@ describe('planner chat and plan synthesis', () => {
     expect(runResponse.statusCode).toBe(201);
     const run = runResponse.json().run as { id: string };
 
-    const startResponse = await app.inject({
+    const startResponse = await targetApp.inject({
       method: 'POST',
       url: `/api/runs/${run.id}/start`,
     });
     expect(startResponse.statusCode).toBe(200);
     return run.id;
+  }
+
+  async function buildAppWithToolInspector(
+    runTool: RepositoryInspector['runTool'],
+  ): Promise<FastifyInstance> {
+    const inspectedApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      inferenceClient: inference,
+      repositoryInspector: {
+        inspect: vi.fn().mockResolvedValue({ snapshot: null, error: 'inspection unavailable' }),
+        runTool,
+      },
+    });
+    await inspectedApp.ready();
+    return inspectedApp;
   }
 
   it('keeps planner chat freeform and includes the PRD and roster in context', async () => {
@@ -294,6 +335,150 @@ describe('planner chat and plan synthesis', () => {
       expect(request?.messages[0]?.content).toContain('## Repository inspection');
       expect(request?.messages[0]?.content).toContain('src/app.ts');
       expect(inspect).toHaveBeenCalledWith(run.id);
+    } finally {
+      await inspectedApp.close();
+    }
+  });
+
+  it('lets the planner inspect repository files with read-only tools during chat', async () => {
+    const runTool = vi.fn().mockResolvedValue({
+      ok: true,
+      output: 'export const answer = 42;',
+    });
+    const inspectedApp = await buildAppWithToolInspector(runTool);
+
+    try {
+      const runId = await startRun(inspectedApp);
+      inference.responses.push(
+        toolCallResponse([
+          { id: 'call-1', name: 'repo_read', args: { path: 'src/app.ts' } },
+          { id: 'call-2', name: 'repo_search', args: { query: 'answer', path: 'src' } },
+        ]),
+        chatResponse('The app exports answer 42.'),
+      );
+
+      const response = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'What does src/app.ts export?' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(runTool).toHaveBeenNthCalledWith(1, runId, 'repo_read', { path: 'src/app.ts' });
+      expect(runTool).toHaveBeenNthCalledWith(2, runId, 'repo_search', {
+        query: 'answer',
+        path: 'src',
+      });
+      expect(inference.requests).toHaveLength(2);
+
+      const first = inference.requests[0];
+      expect(first?.tools?.map((tool) => tool.function.name)).toEqual([
+        'repo_list',
+        'repo_read',
+        'repo_search',
+      ]);
+      expect(first?.toolChoice).toBe('auto');
+
+      const second = inference.requests[1];
+      const toolMessages = second?.messages.filter((message) => message.role === 'tool') ?? [];
+      expect(toolMessages).toHaveLength(2);
+      expect(toolMessages[0]).toMatchObject({ name: 'repo_read', toolCallId: 'call-1' });
+      expect(JSON.parse(toolMessages[0]?.content ?? '{}')).toMatchObject({
+        ok: true,
+        output: 'export const answer = 42;',
+      });
+
+      const body = response.json();
+      expect(body.messages.at(-1).content).toContain('answer 42');
+      const eventTypes = body.events.map((event: { type: string }) => event.type);
+      expect(eventTypes).toContain('planner.repository.tool');
+      expect(eventTypes).toContain('planner.chat.tool_round');
+      expect(eventTypes).toContain('planner.chat.completed');
+    } finally {
+      await inspectedApp.close();
+    }
+  });
+
+  it('lets the planner inspect repository files before returning the plan artifact', async () => {
+    const runTool = vi.fn().mockResolvedValue({
+      ok: true,
+      output: 'src/app.ts\nsrc/lib/util.ts',
+    });
+    const inspectedApp = await buildAppWithToolInspector(runTool);
+
+    try {
+      const runId = await startRun(inspectedApp);
+      inference.responses.push(
+        toolCallResponse([{ id: 'call-1', name: 'repo_list', args: { path: 'src' } }]),
+        chatResponse(JSON.stringify(plan())),
+      );
+
+      const response = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/plan`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json().plan.version).toBe(1);
+      expect(runTool).toHaveBeenCalledWith(runId, 'repo_list', { path: 'src' });
+      expect(inference.requests).toHaveLength(2);
+      expect(inference.requests[0]?.tools?.map((tool) => tool.function.name)).toEqual([
+        'repo_list',
+        'repo_read',
+        'repo_search',
+      ]);
+
+      const toolMessage = inference.requests[1]?.messages.at(-1);
+      expect(toolMessage).toMatchObject({
+        role: 'tool',
+        name: 'repo_list',
+        toolCallId: 'call-1',
+      });
+      expect(JSON.parse(toolMessage?.content ?? '{}')).toMatchObject({
+        ok: true,
+        output: 'src/app.ts\nsrc/lib/util.ts',
+      });
+
+      const eventTypes = response.json().events.map((event: { type: string }) => event.type);
+      expect(eventTypes).toContain('planner.repository.tool');
+      expect(eventTypes).toContain('planner.plan.tool_round');
+      expect(eventTypes).toContain('planner.plan.generated');
+    } finally {
+      await inspectedApp.close();
+    }
+  });
+
+  it('returns planner repository tool failures to the model without crashing', async () => {
+    const runTool = vi.fn().mockResolvedValue({
+      ok: false,
+      error: 'The run workspace is not ready for repository inspection.',
+    });
+    const inspectedApp = await buildAppWithToolInspector(runTool);
+
+    try {
+      const runId = await startRun(inspectedApp);
+      inference.responses.push(
+        toolCallResponse([{ id: 'call-1', name: 'repo_list', args: {} }]),
+        chatResponse('The repository inspection is unavailable.'),
+      );
+
+      const response = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'List the files.' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const toolMessage = inference.requests[1]?.messages.at(-1);
+      expect(toolMessage?.role).toBe('tool');
+      expect(JSON.parse(toolMessage?.content ?? '{}')).toMatchObject({
+        ok: false,
+        error: 'The run workspace is not ready for repository inspection.',
+      });
+      const toolEvent = response
+        .json()
+        .events.find((event: { type: string }) => event.type === 'planner.repository.tool');
+      expect(toolEvent.payload).toMatchObject({ tool: 'repo_list', ok: false });
     } finally {
       await inspectedApp.close();
     }
@@ -444,5 +629,50 @@ describe('planner chat and plan synthesis', () => {
 
     const eventTypes = response.json().events.map((event: { type: string }) => event.type);
     expect(eventTypes).toContain('planner.plan.native_output_unsupported');
+  });
+
+  it('omits tools for native structured output and enables them on the prompt fallback', async () => {
+    const runTool = vi.fn().mockResolvedValue({ ok: true, output: 'export const answer = 42;' });
+    const inspectedApp = await buildAppWithToolInspector(runTool);
+
+    try {
+      const runId = await startRun(inspectedApp);
+      inference.models = [
+        {
+          id: 'fake-model',
+          capabilities: { structures: true },
+        },
+      ];
+      inference.responses.push(
+        new InferenceError('structured output is not supported by this engine', {
+          code: 'TENSORFOLD_HTTP_ERROR',
+          status: 400,
+        }),
+        toolCallResponse([{ id: 'call-1', name: 'repo_read', args: { path: 'src/app.ts' } }]),
+        chatResponse(JSON.stringify(plan())),
+      );
+
+      const response = await inspectedApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/plan`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(inference.requests).toHaveLength(3);
+      expect(inference.requests[0]?.responseFormat).toBeDefined();
+      expect(inference.requests[0]?.tools).toBeUndefined();
+      expect(inference.requests[0]?.toolChoice).toBeUndefined();
+      expect(inference.requests[1]?.responseFormat).toBeUndefined();
+      expect(inference.requests[1]?.tools?.map((tool) => tool.function.name)).toEqual([
+        'repo_list',
+        'repo_read',
+        'repo_search',
+      ]);
+      expect(inference.requests[1]?.toolChoice).toBe('auto');
+      expect(runTool).toHaveBeenCalledWith(runId, 'repo_read', { path: 'src/app.ts' });
+      expect(response.json().plan.version).toBe(1);
+    } finally {
+      await inspectedApp.close();
+    }
   });
 });

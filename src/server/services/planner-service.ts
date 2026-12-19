@@ -3,9 +3,21 @@ import { planContentSchema, type Plan, type PlanContent, type PlanIssue } from '
 import type { PlannerMessage, Project, Run, RunAgent, RunDetail } from '../../shared/types';
 import { conflict, notFound, unprocessable, AppError } from '../errors';
 import { InferenceError } from '../inference/errors';
-import type { InferenceChatResponse, InferenceClient, InferenceMessage } from '../inference/types';
+import type {
+  InferenceChatRequest,
+  InferenceChatResponse,
+  InferenceClient,
+  InferenceFunctionTool,
+  InferenceMessage,
+  InferenceToolCall,
+} from '../inference/types';
 import type { Store } from '../persistence/store';
-import { formatRepositorySnapshot, type RepositoryInspector } from './repository-inspector';
+import {
+  formatRepositorySnapshot,
+  plannerRepositoryToolDefinitions,
+  type RepositoryInspector,
+  type RepositoryToolOutcome,
+} from './repository-inspector';
 import type { RunService } from './run-service';
 
 const CHAT_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review', 'stopped']);
@@ -15,11 +27,23 @@ const MAX_CHAT_MESSAGES = 40;
 const MAX_CHAT_HISTORY_CHARS = 60_000;
 const MAX_CURRENT_PLAN_CHARS = 80_000;
 const MAX_PRD_CHARS = 400_000;
+const MAX_PLANNER_TOOL_OUTPUT = 20_000;
+const DEFAULT_PLANNER_MAX_TURNS = 30;
 const PLAN_JSON_SCHEMA = z.toJSONSchema(planContentSchema);
 
 function truncate(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   return `${value.slice(0, maxChars)}\n[truncated]`;
+}
+
+function serializePlannerToolOutcome(outcome: RepositoryToolOutcome): string {
+  return JSON.stringify({
+    ok: outcome.ok,
+    output:
+      outcome.output === undefined ? undefined : truncate(outcome.output, MAX_PLANNER_TOOL_OUTPUT),
+    error:
+      outcome.error === undefined ? undefined : truncate(outcome.error, MAX_PLANNER_TOOL_OUTPUT),
+  });
 }
 
 function formatRoster(roster: RunAgent[]): string {
@@ -201,9 +225,17 @@ export class PlannerService {
 
     try {
       const repositoryContext = await this.repositoryContext(runId);
-      const response = await this.inference.chat({
-        messages: this.buildChatMessages(run, project, planner, repositoryContext),
+      const messages = this.buildChatMessages(run, project, planner, repositoryContext);
+      const response = await this.requestWithPlannerTools({
+        runId,
+        agentId: planner.agent.id,
+        messages,
+        tools: this.plannerRepositoryTools(),
+        turns: { count: 0 },
+        maxTurns: this.plannerMaxTurns(runId, planner.agent.id),
         temperature: 0.2,
+        toolRoundEventType: 'planner.chat.tool_round',
+        maxTurnsMessage: 'The planner exceeded the configured turn limit during chat',
       });
       let answer = response.content.trim();
       if (!answer) {
@@ -222,7 +254,12 @@ export class PlannerService {
         type: 'planner.chat.failed',
         agentId: planner.agent.id,
         payload: {
-          code: error instanceof InferenceError ? error.code : 'PLANNER_CHAT_FAILED',
+          code:
+            error instanceof InferenceError
+              ? error.code
+              : error instanceof AppError
+                ? error.code
+                : 'PLANNER_CHAT_FAILED',
         },
       });
       throw inferenceErrorToAppError(error);
@@ -254,6 +291,9 @@ export class PlannerService {
 
     const repositoryContext = await this.repositoryContext(runId);
     const messages = this.buildPlanMessages(run, project, planner, repositoryContext);
+    const tools = this.plannerRepositoryTools();
+    const turns = { count: 0 };
+    const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
     let nativeStructuredOutput = await this.detectNativeStructuredOutput();
     let attempt = 0;
     let lastIssues: PlanIssue[] = [];
@@ -262,15 +302,27 @@ export class PlannerService {
       runId,
       type: 'planner.plan.started',
       agentId: planner.agent.id,
-      payload: { nativeStructuredOutput },
+      payload: {
+        nativeStructuredOutput,
+        toolDrivenInspection: tools.length > 0 && !nativeStructuredOutput,
+      },
     });
 
     while (attempt < MAX_PLAN_ATTEMPTS) {
       let response: InferenceChatResponse;
 
       try {
-        response = await this.inference.chat({
+        response = await this.requestWithPlannerTools({
+          runId,
+          agentId: planner.agent.id,
           messages,
+          // Some OpenAI-compatible servers reject tools alongside a strict
+          // response_format, and models bound to a fixed JSON schema may never
+          // emit tool calls. Tool-driven inspection runs on the prompt-fallback
+          // path, which is the normal path for the currently served model.
+          tools: nativeStructuredOutput ? [] : tools,
+          turns,
+          maxTurns,
           temperature: 0,
           ...(nativeStructuredOutput
             ? {
@@ -282,6 +334,8 @@ export class PlannerService {
                 },
               }
             : {}),
+          toolRoundEventType: 'planner.plan.tool_round',
+          maxTurnsMessage: 'The planner exceeded the configured turn limit while drafting a plan',
         });
       } catch (error) {
         if (nativeStructuredOutput && isStructuredOutputUnsupported(error)) {
@@ -301,7 +355,12 @@ export class PlannerService {
           agentId: planner.agent.id,
           payload: {
             attempts: attempt,
-            code: error instanceof InferenceError ? error.code : 'INFERENCE_FAILED',
+            code:
+              error instanceof InferenceError
+                ? error.code
+                : error instanceof AppError
+                  ? error.code
+                  : 'INFERENCE_FAILED',
           },
         });
         throw inferenceErrorToAppError(error);
@@ -404,7 +463,8 @@ export class PlannerService {
       'Do not emit a plan JSON object in chat. A separate "Draft plan" action generates the plan artifact from this conversation.',
       'If the user asks for a plan, briefly summarize the intended shape and tell them to use Draft plan.',
       'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
-      'The repository inspection below is read-only and bounded. Use it to ground answers in the current repository; do not claim to have inspected files outside it.',
+      'You can call the read-only repository tools repo_list, repo_read, and repo_search when they are provided to inspect files beyond the bounded snapshot.',
+      'The repository inspection below is read-only and bounded. Use it and the tools to ground answers in the current repository; do not claim to have inspected files you did not read.',
       '',
       `Project: ${project.name}`,
       formatProjectRepository(project),
@@ -445,8 +505,9 @@ export class PlannerService {
       'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria. Include at least one task with role "reviewer" for independent sign-off; plans without a reviewer task are rejected.',
       'Set integrationPolicy to "review" when the PRD requires human review before merging; otherwise use "auto-merge". Never propose force-push or automatic branch deletion.',
       'Use the conversation and repository inspection as design context, but produce a complete plan, not a patch or a description of a plan.',
-      'The repository inspection is read-only and bounded. Do not claim to have inspected files outside it.',
-      'For existing repositories, use the inspection to avoid re-planning functionality that already exists and to map new work to the actual structure.',
+      'You can call the read-only repository tools repo_list, repo_read, and repo_search when they are provided to inspect files beyond the bounded snapshot before returning the plan.',
+      'The repository inspection is read-only and bounded. Do not claim to have inspected files you did not read.',
+      'For existing repositories, use the inspection and tools to avoid re-planning functionality that already exists and to map new work to the actual structure.',
       'Keep the design concise (aim for under 1,500 words) and use the minimum number of tasks that satisfies the PRD. Do not repeat the PRD verbatim inside designMarkdown.',
       '',
       'Plan JSON Schema:',
@@ -479,6 +540,116 @@ export class PlannerService {
       { role: 'system', content: system },
       { role: 'user', content: user },
     ];
+  }
+
+  private plannerRepositoryTools(): InferenceFunctionTool[] {
+    return typeof this.repositoryInspector?.runTool === 'function'
+      ? plannerRepositoryToolDefinitions()
+      : [];
+  }
+
+  private plannerMaxTurns(runId: string, agentId: string): number {
+    const config = this.store.getRunAgentConfig(runId, agentId);
+    return Math.max(1, config?.maxTurns ?? DEFAULT_PLANNER_MAX_TURNS);
+  }
+
+  private async executePlannerTool(
+    runId: string,
+    agentId: string,
+    call: InferenceToolCall,
+  ): Promise<RepositoryToolOutcome> {
+    const tools = this.plannerRepositoryTools();
+    let outcome: RepositoryToolOutcome;
+
+    if (!tools.some((tool) => tool.function.name === call.name)) {
+      outcome = { ok: false, error: `Tool not available: ${call.name}` };
+    } else if (call.argumentsError) {
+      outcome = { ok: false, error: `Invalid tool arguments: ${call.argumentsError}` };
+    } else {
+      try {
+        outcome = await this.repositoryInspector!.runTool!(runId, call.name, call.arguments);
+      } catch (error) {
+        outcome = {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    this.store.appendEvent({
+      runId,
+      type: 'planner.repository.tool',
+      agentId,
+      payload: {
+        tool: call.name,
+        arguments: outcome.ok ? call.arguments : null,
+        ok: outcome.ok,
+        error: outcome.error ?? null,
+      },
+    });
+    return outcome;
+  }
+
+  private async requestWithPlannerTools(input: {
+    runId: string;
+    agentId: string;
+    messages: InferenceMessage[];
+    tools: InferenceFunctionTool[];
+    turns: { count: number };
+    maxTurns: number;
+    temperature: number;
+    responseFormat?: InferenceChatRequest['responseFormat'];
+    toolRoundEventType: string;
+    maxTurnsMessage: string;
+  }): Promise<InferenceChatResponse> {
+    while (true) {
+      if (input.turns.count >= input.maxTurns) {
+        throw new AppError(
+          422,
+          'PLANNER_MAX_TURNS',
+          `${input.maxTurnsMessage} (limit: ${input.maxTurns} turns)`,
+        );
+      }
+
+      const response = await this.inference.chat({
+        messages: input.messages,
+        temperature: input.temperature,
+        ...(input.tools.length > 0 ? { tools: input.tools, toolChoice: 'auto' as const } : {}),
+        ...(input.responseFormat ? { responseFormat: input.responseFormat } : {}),
+      });
+      input.turns.count += 1;
+
+      if (response.toolCalls.length === 0) return response;
+
+      input.messages.push({
+        role: 'assistant',
+        content: response.content,
+        toolCalls: response.toolCalls,
+      });
+
+      const toolResults: { name: string; ok: boolean; error: string | null }[] = [];
+      for (const call of response.toolCalls) {
+        const outcome = await this.executePlannerTool(input.runId, input.agentId, call);
+        toolResults.push({ name: call.name, ok: outcome.ok, error: outcome.error ?? null });
+        input.messages.push({
+          role: 'tool',
+          name: call.name,
+          toolCallId: call.id,
+          content: serializePlannerToolOutcome(outcome),
+        });
+      }
+
+      this.store.appendEvent({
+        runId: input.runId,
+        type: input.toolRoundEventType,
+        agentId: input.agentId,
+        payload: {
+          turn: input.turns.count,
+          toolCalls: toolResults,
+          usage: response.usage,
+        },
+      });
+    }
   }
 
   private async detectNativeStructuredOutput(): Promise<boolean> {
