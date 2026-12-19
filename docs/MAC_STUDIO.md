@@ -183,6 +183,8 @@ Send a planner chat message or draft a plan. Before inference, Spec Lathe runs a
 
 Successful inspection emits `planner.repository.inspected`. Failures emit `planner.repository.inspection_failed`, and planner chat continues with an explicit “inspection unavailable” note.
 
+During chat and plan synthesis the planner can also call the read-only workspace tools `repo_list`, `repo_read` (with bounded line ranges), and `repo_search` (fixed-string search). Tool calls and results are confined to the run workspace, reject `.git` and symlink escapes, and emit `planner.repository.tool` and `planner.chat.tool_round` or `planner.plan.tool_round` events. Plan synthesis omits planner tools while trying native structured output because some OpenAI-compatible servers reject tools together with a strict `response_format`; tool-driven inspection is enabled on the prompt-fallback path used by the served model.
+
 ## 9. Run the server
 
 ```bash
