@@ -1285,3 +1285,29 @@ td strong {
     display: none;
   }
 }
+
+.blocking-questions__list {
+  display: grid;
+  gap: 1rem;
+  margin: 1rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.blocking-questions__item {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.blocking-questions__answer {
+  color: var(--text-muted);
+}
+
+.blocking-questions__form {
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+}
+
+.blocking-questions__override {
+  margin-top: 1rem;
+}

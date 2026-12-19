@@ -43,6 +43,8 @@ function plan(): PlanContent {
     summary: 'Build a project intake flow with an approval gate.',
     designMarkdown: '# Design\n\nUse SQLite for state and validate plans before approval.',
     integrationPolicy: 'auto-merge',
+    assumptions: [],
+    blockingQuestions: [],
     requirements: [
       {
         id: 'R-1',
@@ -77,6 +79,21 @@ function plan(): PlanContent {
         dependsOn: ['T-1'],
         acceptanceCriteria: ['Execution cannot begin before approval'],
         fileScopes: [],
+      },
+    ],
+  };
+}
+
+function planWithBlockingQuestions(): PlanContent {
+  return {
+    ...plan(),
+    assumptions: ['Use SQLite for local persistence.'],
+    blockingQuestions: [
+      {
+        id: 'Q-1',
+        question: 'Which persistence engine should be used?',
+        reason: 'The choice changes the architecture and migration plan.',
+        options: ['SQLite', 'Postgres'],
       },
     ],
   };
@@ -674,5 +691,114 @@ describe('planner chat and plan synthesis', () => {
     } finally {
       await inspectedApp.close();
     }
+  });
+
+  it('moves a run to awaiting_answers when the plan has blocking questions', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse(JSON.stringify(planWithBlockingQuestions())));
+
+    const drafted = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/plan`,
+    });
+
+    expect(drafted.statusCode).toBe(200);
+    const draftedBody = drafted.json();
+    expect(draftedBody.run.status).toBe('awaiting_answers');
+    expect(draftedBody.plan.assumptions).toEqual(['Use SQLite for local persistence.']);
+    expect(draftedBody.plan.blockingQuestions).toHaveLength(1);
+    expect(draftedBody.unresolvedQuestionIds).toEqual(['Q-1']);
+    expect(draftedBody.messages.at(-1).content).toContain('blocking question');
+    expect(draftedBody.events.map((event: { type: string }) => event.type)).toContain(
+      'run.awaiting_answers',
+    );
+    const systemPrompt = inference.requests[0]?.messages[0]?.content ?? '';
+    expect(systemPrompt).toContain('blockingQuestions');
+    expect(systemPrompt).toContain('assumptions');
+
+    const blocked = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/approve`,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().error.code).toBe('BLOCKING_QUESTIONS_UNRESOLVED');
+    expect(blocked.json().error.details.questionIds).toEqual(['Q-1']);
+  });
+
+  it('records blocking-question answers and includes them in the next plan redraft', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse(JSON.stringify(planWithBlockingQuestions())));
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/planner/plan` });
+
+    const answered = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/questions/Q-1/answer`,
+      payload: { answer: 'Use SQLite' },
+    });
+
+    expect(answered.statusCode).toBe(200);
+    expect(answered.json().run.status).toBe('plan_review');
+    expect(answered.json().unresolvedQuestionIds).toEqual([]);
+    expect(answered.json().questionAnswers[0]).toMatchObject({
+      questionId: 'Q-1',
+      answer: 'Use SQLite',
+    });
+
+    const questions = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/questions`,
+    });
+    expect(questions.statusCode).toBe(200);
+    expect(questions.json()).toMatchObject({
+      planVersion: 1,
+      unresolvedQuestionIds: [],
+    });
+
+    inference.responses.push(chatResponse(JSON.stringify(plan())));
+    const redrafted = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/plan`,
+    });
+
+    expect(redrafted.statusCode).toBe(200);
+    expect(redrafted.json().plan.version).toBe(2);
+    expect(redrafted.json().run.status).toBe('plan_review');
+    const secondRequest = inference.requests.at(-1);
+    const userPrompt =
+      secondRequest?.messages.find((message) => message.role === 'user')?.content ?? '';
+    expect(userPrompt).toContain('User answer: Use SQLite');
+  });
+
+  it('allows an explicit override of unresolved blocking questions before approval', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse(JSON.stringify(planWithBlockingQuestions())));
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/planner/plan` });
+
+    const overridden = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/questions/override`,
+      payload: { reason: 'Proceed with SQLite first' },
+    });
+
+    expect(overridden.statusCode).toBe(200);
+    expect(overridden.json().run.status).toBe('plan_review');
+    expect(overridden.json().unresolvedQuestionIds).toEqual([]);
+    expect(overridden.json().questionOverride).toMatchObject({
+      reason: 'Proceed with SQLite first',
+    });
+    expect(
+      overridden
+        .json()
+        .events.some(
+          (event: { type: string }) => event.type === 'run.blocking_questions_overridden',
+        ),
+    ).toBe(true);
+
+    const approved = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/approve`,
+    });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json().run.status).toBe('approved');
   });
 });

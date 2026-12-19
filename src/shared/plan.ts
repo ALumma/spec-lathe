@@ -34,12 +34,21 @@ export const planTaskSchema = z.object({
   fileScopes: z.array(z.string().trim().min(1)).default([]),
 });
 
+export const blockingQuestionSchema = z.object({
+  id: idSchema,
+  question: z.string().trim().min(1),
+  reason: z.string().trim().min(1).optional(),
+  options: z.array(z.string().trim().min(1)).default([]),
+});
+
 export const planContentSchema = z.object({
   summary: z.string().trim().min(1),
   designMarkdown: z.string().trim().min(1),
   integrationPolicy: integrationPolicySchema,
   requirements: z.array(requirementSchema).min(1),
   tasks: z.array(planTaskSchema).min(1),
+  assumptions: z.array(z.string().trim().min(1)).default([]),
+  blockingQuestions: z.array(blockingQuestionSchema).default([]),
 });
 
 export const planSchema = planContentSchema.extend({
@@ -50,6 +59,7 @@ export type RequirementDisposition = z.infer<typeof requirementDispositionSchema
 export type IntegrationPolicy = z.infer<typeof integrationPolicySchema>;
 export type PlanRequirement = z.infer<typeof requirementSchema>;
 export type PlanTask = z.infer<typeof planTaskSchema>;
+export type PlanQuestion = z.infer<typeof blockingQuestionSchema>;
 export type PlanContent = z.infer<typeof planContentSchema>;
 export type Plan = z.infer<typeof planSchema>;
 
@@ -149,6 +159,9 @@ export function validatePlanContent(raw: unknown): PlanValidationResult {
   }
   for (const duplicate of duplicateIds(plan.tasks)) {
     issues.push(issue('DUPLICATE_TASK_ID', `Duplicate task id: ${duplicate}`));
+  }
+  for (const duplicate of duplicateIds(plan.blockingQuestions)) {
+    issues.push(issue('DUPLICATE_QUESTION_ID', `Duplicate blocking question id: ${duplicate}`));
   }
 
   const requirementIds = new Set(plan.requirements.map((requirement) => requirement.id));

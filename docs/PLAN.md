@@ -50,6 +50,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Read-only planner repository inspection with branch, status, log, diff stat, bounded file list, tests, manifests, and README in planner context
 - Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools in planner chat and plan synthesis, with workspace path confinement, `.git` exclusion, bounded line ranges/output, and planner turn limits; native structured-output plan attempts omit tools and tool-driven inspection runs on the prompt-fallback path
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
+- Structured planner blocking questions and assumptions: plan synthesis records `blockingQuestions`/`assumptions`, moves runs to `awaiting_answers`, blocks approval/execution until every question is answered or explicitly overridden, persists per-version answers/overrides with events, feeds recorded answers into redrafts, and exposes answer/override controls plus question/assumption summaries in the UI
 - Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
 - Plan validation, traceability, dependency checks, and approval gate
@@ -81,7 +82,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Planner repository tools are read-only (`repo_list`, `repo_read`, `repo_search`); the planner has no shell or write access.
 - There is no push/merge or PR automation path yet; `repo_credentials` currently stores deploy-key metadata only, not fine-grained GitHub tokens.
 - Failed reviews trigger up to four remediation and re-review cycles, then pause at `waiting_for_user` for human consultation; missing tester/reviewer evidence still pauses with `run.completion_blocked`, and there is no explicit human override to proceed without auto-merge yet.
-- Explicit blocking-question handling (`awaiting_answers`) is not wired into planner plan-synthesis/approval yet.
+- Plan-version history and diff review are not implemented yet; answers and overrides are stored per plan version, so a redrafted plan requires fresh answers or a new override for its blocking questions.
 - Successful task merges do not yet remove the task worktree or delete the local task branch; all worktrees currently remain until manual cleanup.
 - The UI exposes execution start/stop/resume but has no task board, evidence, usage, log, PR-status, or agent-history views, and no SSE event stream yet.
 - VM idle-stop enforcement and manual snapshot/restore tooling are not implemented yet.
@@ -651,10 +652,11 @@ Completed in the current foundation pass:
 - Live TensorFold/Tart smoke with planner inspection, plan synthesis, worker/tester/reviewer dispatch, evidence, review gate, integration, and usage; fixed inference tool names to underscore form for TensorFold compatibility.
 - Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools for planner chat and plan synthesis, including workspace path confinement, `.git` exclusion, bounded line ranges/output, persisted tool events, and planner turn limits.
 - Bounded four-round reviewer remediation loop with persisted remediation/re-review tasks, required-change propagation, passing re-review supersession, and human-consultation fallback after exhaustion (`run.remediation.exhausted`, `autoMergeAllowed: false`).
+- Blocking-question `awaiting_answers` handling with structured plan questions/assumptions, per-version answer and override persistence, approval/execution gating, redraft context, API endpoints, and plan/workspace UI controls.
 
 Next:
 
-1. Implement blocking-question `awaiting_answers` handling and explicit planner/human choices after remediation exhaustion.
+1. Implement explicit planner/human choices to proceed without auto-merge after review remediation exhaustion.
 2. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
 3. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
 4. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.

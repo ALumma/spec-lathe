@@ -1,5 +1,5 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
-import type { Plan } from './plan';
+import type { Plan, PlanQuestion } from './plan';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
 
 export type TaskKind = 'plan' | 'remediation' | 're_review';
@@ -224,6 +224,26 @@ export interface RunTask {
   updatedAt: string;
 }
 
+export interface QuestionAnswer {
+  questionId: string;
+  answer: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QuestionOverride {
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface BlockingQuestionState {
+  planVersion: number;
+  questions: PlanQuestion[];
+  answers: QuestionAnswer[];
+  override: QuestionOverride | null;
+  unresolvedQuestionIds: string[];
+}
+
 export interface RunDetail {
   run: Run;
   roster: RunAgent[];
@@ -233,6 +253,9 @@ export interface RunDetail {
   worktrees: RunWorktree[];
   messages: PlannerMessage[];
   events: RunEvent[];
+  questionAnswers: QuestionAnswer[];
+  questionOverride: QuestionOverride | null;
+  unresolvedQuestionIds: string[];
 }
 
 export interface RunEvent {

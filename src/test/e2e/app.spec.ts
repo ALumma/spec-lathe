@@ -145,6 +145,74 @@ test('manual plan import, approval, and stop flow', async ({ page }) => {
   await expect(page.locator('.run-header h2')).toHaveText('Stopped');
 });
 
+test('blocking questions must be answered before plan approval', async ({ page }) => {
+  const name = uniqueName('E2E blocking questions');
+  await createProject(page, { name });
+
+  await page.getByRole('button', { name: 'Create run' }).click();
+  await page.getByRole('button', { name: 'Start planning' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Planning');
+
+  await page.locator('.plan-import summary').click();
+  await page.getByLabel('Plan JSON').fill(
+    JSON.stringify({
+      summary: 'Plan with a blocking question.',
+      designMarkdown: '# Design\n\nAsk about persistence before approval.',
+      integrationPolicy: 'auto-merge',
+      assumptions: ['Use SQLite locally.'],
+      blockingQuestions: [
+        {
+          id: 'Q-1',
+          question: 'Which persistence engine should be used?',
+          reason: 'The choice changes the architecture.',
+          options: ['SQLite', 'Postgres'],
+        },
+      ],
+      requirements: [{ id: 'R-1', title: 'Persist data', source: 'E2E', disposition: 'planned' }],
+      tasks: [
+        {
+          id: 'T-1',
+          title: 'Implement persistence',
+          description: 'Persist data.',
+          role: 'worker',
+          requirementIds: ['R-1'],
+          dependsOn: [],
+          acceptanceCriteria: ['Data is persisted'],
+          fileScopes: ['src'],
+        },
+        {
+          id: 'T-2',
+          title: 'Review persistence',
+          description: 'Review persistence.',
+          role: 'reviewer',
+          requirementIds: ['R-1'],
+          dependsOn: ['T-1'],
+          acceptanceCriteria: ['Review evidence is recorded'],
+          fileScopes: [],
+        },
+      ],
+    }),
+  );
+  await page.getByRole('button', { name: 'Submit plan' }).click();
+
+  await expect(page.locator('.run-header h2')).toHaveText('Awaiting answers');
+  await expect(page.locator('#blocking-questions-title')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Plan blocking questions' })).toContainText(
+    'Which persistence engine should be used?',
+  );
+  await expect(page.getByRole('button', { name: 'Approve design' })).toHaveCount(0);
+
+  await page.getByLabel('Answer Q-1').fill('SQLite');
+  await page.getByRole('button', { name: 'Save answer Q-1' }).click();
+
+  await expect(page.locator('.run-header h2')).toHaveText('Plan review');
+  await page.getByRole('button', { name: 'Approve design' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Approved');
+
+  await page.getByRole('button', { name: 'Stop run' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Stopped');
+});
+
 test('planner chat, plan drafting, and approval flow', async ({ page }) => {
   const name = uniqueName('E2E planner flow');
   await createProject(page, { name });

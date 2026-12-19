@@ -4,9 +4,12 @@ import { materializePlan, validatePlanContent } from '../../shared/plan';
 import { isActiveRunStatus, type RunStatus } from '../../shared/status';
 import type {
   AgentTemplateSummary,
+  BlockingQuestionState,
   CreateProjectInput,
   Project,
   ProjectDetail,
+  QuestionAnswer,
+  QuestionOverride,
   RepoCredential,
   Run,
   RunAgent,
@@ -199,15 +202,42 @@ export class RunService {
 
   getRunDetail(runId: string): RunDetail {
     const run = this.requireRun(runId);
+    const plan = this.store.getPlan(runId);
+    const questionState = this.questionState(runId, plan);
     return {
       run,
       roster: this.store.listRunAgents(runId),
-      plan: this.store.getPlan(runId),
+      plan,
       workspace: this.store.getRunWorkspace(runId),
       tasks: this.store.listRunTasks(runId),
       worktrees: this.store.listRunWorktrees(runId),
       messages: this.store.listPlannerMessages(runId),
       events: this.store.listEvents(runId),
+      questionAnswers: questionState.answers,
+      questionOverride: questionState.override,
+      unresolvedQuestionIds: questionState.unresolvedQuestionIds,
+    };
+  }
+
+  getQuestionState(runId: string): BlockingQuestionState {
+    this.requireRun(runId);
+    const plan = this.store.getPlan(runId);
+    if (!plan) {
+      return {
+        planVersion: 0,
+        questions: [],
+        answers: [],
+        override: null,
+        unresolvedQuestionIds: [],
+      };
+    }
+    const state = this.questionState(runId, plan);
+    return {
+      planVersion: plan.version,
+      questions: plan.blockingQuestions,
+      answers: state.answers,
+      override: state.override,
+      unresolvedQuestionIds: state.unresolvedQuestionIds,
     };
   }
 
@@ -263,22 +293,46 @@ export class RunService {
 
     const version = run.planVersion + 1;
     const plan = materializePlan(validation.plan, version);
-    this.store.savePlan(runId, plan);
+    const status: RunStatus =
+      plan.blockingQuestions.length > 0 ? 'awaiting_answers' : 'plan_review';
+    this.store.savePlan(runId, plan, status);
     this.store.appendEvent({
       runId,
       type: 'plan.submitted',
       payload: {
         version,
+        status,
         requirementCount: plan.requirements.length,
         taskCount: plan.tasks.length,
+        assumptionCount: plan.assumptions.length,
+        blockingQuestionCount: plan.blockingQuestions.length,
       },
     });
+    if (status === 'awaiting_answers') {
+      this.store.appendEvent({
+        runId,
+        type: 'run.awaiting_answers',
+        payload: {
+          planVersion: version,
+          questionIds: plan.blockingQuestions.map((question) => question.id),
+        },
+      });
+    }
 
     return this.getRunDetail(runId);
   }
 
   approvePlan(runId: string): RunDetail {
     const run = this.requireRun(runId);
+    if (run.status === 'awaiting_answers') {
+      const plan = this.store.getPlan(runId);
+      const unresolved = plan ? this.questionState(runId, plan).unresolvedQuestionIds : [];
+      throw conflict(
+        'BLOCKING_QUESTIONS_UNRESOLVED',
+        'Answer or explicitly override blocking planner questions before approving the plan',
+        { questionIds: unresolved },
+      );
+    }
     if (run.status !== 'plan_review') {
       throw conflict('PLAN_NOT_IN_REVIEW', `Run ${runId} is not awaiting plan approval`);
     }
@@ -287,6 +341,14 @@ export class RunService {
     }
     const plan = this.store.getPlan(runId);
     if (!plan) throw conflict('PLAN_MISSING', `Run ${runId} has no plan to approve`);
+    const unresolved = this.questionState(runId, plan).unresolvedQuestionIds;
+    if (unresolved.length > 0) {
+      throw conflict(
+        'BLOCKING_QUESTIONS_UNRESOLVED',
+        'Answer or explicitly override blocking planner questions before approving the plan',
+        { questionIds: unresolved },
+      );
+    }
     const issues = validatePlanAgainstRoster(plan, this.store.listRunAgents(runId));
     if (issues.length > 0) {
       throw unprocessable('PLAN_INVALID', 'The plan cannot be approved', { issues });
@@ -298,6 +360,105 @@ export class RunService {
       type: 'plan.approved',
       payload: { version: run.planVersion },
     });
+    return this.getRunDetail(runId);
+  }
+
+  answerBlockingQuestion(runId: string, questionId: string, rawAnswer: string): RunDetail {
+    const run = this.requireRun(runId);
+    const plan = this.store.getPlan(runId);
+    if (!plan) throw conflict('PLAN_MISSING', `Run ${runId} has no plan with blocking questions`);
+    if (!['awaiting_answers', 'plan_review', 'stopped'].includes(run.status)) {
+      throw conflict(
+        'RUN_NOT_AWAITING_ANSWERS',
+        `Run ${runId} cannot accept question answers from status ${run.status}`,
+      );
+    }
+    if (plan.blockingQuestions.length === 0) {
+      throw conflict(
+        'NO_BLOCKING_QUESTIONS',
+        `Plan v${plan.version} has no blocking questions to answer`,
+      );
+    }
+    if (!plan.blockingQuestions.some((question) => question.id === questionId)) {
+      throw notFound(
+        'QUESTION_NOT_FOUND',
+        `Blocking question ${questionId} was not found in plan v${plan.version}`,
+      );
+    }
+    const answer = rawAnswer.trim();
+    if (!answer) {
+      throw unprocessable('EMPTY_ANSWER', 'The answer to a blocking question cannot be empty');
+    }
+
+    this.store.saveQuestionAnswer({
+      runId,
+      planVersion: plan.version,
+      questionId,
+      answer,
+    });
+    this.store.appendEvent({
+      runId,
+      type: 'plan.question.answered',
+      payload: { planVersion: plan.version, questionId },
+    });
+
+    const unresolved = this.questionState(runId, plan).unresolvedQuestionIds;
+    if (unresolved.length === 0 && run.status === 'awaiting_answers') {
+      const updated = this.store.setRunStatus(runId, 'plan_review', {
+        fromStatus: 'awaiting_answers',
+      });
+      if (updated) {
+        this.store.appendEvent({
+          runId,
+          type: 'run.answers_resolved',
+          payload: { planVersion: plan.version },
+        });
+      }
+    }
+    return this.getRunDetail(runId);
+  }
+
+  overrideBlockingQuestions(runId: string, rawReason?: string): RunDetail {
+    const run = this.requireRun(runId);
+    const plan = this.store.getPlan(runId);
+    if (!plan) throw conflict('PLAN_MISSING', `Run ${runId} has no plan with blocking questions`);
+    if (!['awaiting_answers', 'plan_review', 'stopped'].includes(run.status)) {
+      throw conflict(
+        'RUN_NOT_AWAITING_ANSWERS',
+        `Run ${runId} cannot override questions from status ${run.status}`,
+      );
+    }
+    if (plan.blockingQuestions.length === 0) {
+      throw conflict(
+        'NO_BLOCKING_QUESTIONS',
+        `Plan v${plan.version} has no blocking questions to override`,
+      );
+    }
+    const state = this.questionState(runId, plan);
+    if (state.unresolvedQuestionIds.length === 0) {
+      throw conflict(
+        'NO_UNRESOLVED_QUESTIONS',
+        `Plan v${plan.version} has no unresolved blocking questions to override`,
+      );
+    }
+    const reason = rawReason?.trim() || null;
+    this.store.saveQuestionOverride({
+      runId,
+      planVersion: plan.version,
+      reason,
+    });
+    this.store.appendEvent({
+      runId,
+      type: 'run.blocking_questions_overridden',
+      payload: {
+        planVersion: plan.version,
+        questionIds: state.unresolvedQuestionIds,
+        reason,
+      },
+    });
+    if (run.status === 'awaiting_answers') {
+      this.store.setRunStatus(runId, 'plan_review', { fromStatus: 'awaiting_answers' });
+    }
     return this.getRunDetail(runId);
   }
 
@@ -332,12 +493,18 @@ export class RunService {
     }
     this.assertNoOtherActiveRun(runId);
 
-    const nextStatus: RunStatus =
-      run.approvedPlanVersion === run.planVersion && run.planVersion > 0
-        ? 'approved'
-        : run.planVersion > 0
-          ? 'plan_review'
-          : 'planning';
+    let nextStatus: RunStatus;
+    if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
+      nextStatus = 'approved';
+    } else if (run.planVersion > 0) {
+      const plan = this.store.getPlan(runId);
+      const hasUnresolved = plan
+        ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
+        : false;
+      nextStatus = hasUnresolved ? 'awaiting_answers' : 'plan_review';
+    } else {
+      nextStatus = 'planning';
+    }
     const updated = this.store.resumeRun(runId, nextStatus);
     this.store.appendEvent({
       runId,
@@ -360,6 +527,14 @@ export class RunService {
       throw conflict(
         'PLAN_NOT_APPROVED',
         `Run ${runId} has not approved plan version ${plan.version}`,
+      );
+    }
+    const unresolved = this.questionState(runId, plan).unresolvedQuestionIds;
+    if (unresolved.length > 0) {
+      throw conflict(
+        'BLOCKING_QUESTIONS_UNRESOLVED',
+        'Answer or explicitly override blocking planner questions before execution',
+        { questionIds: unresolved },
       );
     }
 
@@ -405,6 +580,29 @@ export class RunService {
 
   getActiveRun(): Run | null {
     return this.store.findActiveRun();
+  }
+
+  private questionState(
+    runId: string,
+    plan: Plan | null,
+  ): {
+    answers: QuestionAnswer[];
+    override: QuestionOverride | null;
+    unresolvedQuestionIds: string[];
+  } {
+    if (!plan) {
+      return { answers: [], override: null, unresolvedQuestionIds: [] };
+    }
+    const answers = this.store.listQuestionAnswers(runId, plan.version);
+    const override = this.store.getQuestionOverride(runId, plan.version);
+    if (override) {
+      return { answers, override, unresolvedQuestionIds: [] };
+    }
+    const answered = new Set(answers.map((entry) => entry.questionId));
+    const unresolvedQuestionIds = plan.blockingQuestions
+      .map((question) => question.id)
+      .filter((id) => !answered.has(id));
+    return { answers, override, unresolvedQuestionIds };
   }
 
   private requireRun(runId: string): Run {

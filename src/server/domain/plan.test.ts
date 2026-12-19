@@ -11,6 +11,8 @@ function validPlan(): PlanContent {
     summary: 'Add a small but complete project intake flow.',
     designMarkdown: '# Design\n\nStore the PRD, validate it, and expose a traceable plan.',
     integrationPolicy: 'auto-merge',
+    assumptions: [],
+    blockingQuestions: [],
     requirements: [
       {
         id: 'R-1',
@@ -66,6 +68,31 @@ describe('plan validation', () => {
 
     expect(result.valid).toBe(true);
     expect(result.plan?.integrationPolicy).toBe('auto-merge');
+  });
+
+  it('defaults assumptions and blocking questions for older plan payloads', () => {
+    const { assumptions: _assumptions, blockingQuestions: _questions, ...legacyPlan } = validPlan();
+
+    const result = validatePlanContent(legacyPlan);
+
+    expect(result.valid).toBe(true);
+    expect(result.plan?.assumptions).toEqual([]);
+    expect(result.plan?.blockingQuestions).toEqual([]);
+  });
+
+  it('rejects duplicate blocking question identifiers', () => {
+    const plan = {
+      ...validPlan(),
+      blockingQuestions: [
+        { id: 'Q-1', question: 'First question?', options: [] },
+        { id: 'Q-1', question: 'Duplicate question?', options: [] },
+      ],
+    };
+
+    const result = validatePlanContent(plan);
+
+    expect(result.valid).toBe(false);
+    expect(result.issues.map((issue) => issue.code)).toContain('DUPLICATE_QUESTION_ID');
   });
 
   it('accepts a review integration policy', () => {

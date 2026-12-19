@@ -45,6 +45,8 @@ function plan(tasks: PlanContent['tasks']): Plan {
       summary: 'Integration test plan',
       designMarkdown: '# Design',
       integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
       requirements: [
         { id: 'R-1', title: 'First requirement', source: 'PRD §1', disposition: 'planned' },
       ],

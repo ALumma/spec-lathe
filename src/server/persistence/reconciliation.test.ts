@@ -11,6 +11,8 @@ function plan(): Plan {
       summary: 'Recovery plan',
       designMarkdown: '# Design',
       integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
       requirements: [{ id: 'R-1', title: 'Do the work', source: 'PRD §1', disposition: 'planned' }],
       tasks: [
         {

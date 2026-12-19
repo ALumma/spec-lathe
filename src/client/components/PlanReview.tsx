@@ -36,6 +36,33 @@ export function PlanReview({ plan, canApprove = false, busy = false, onApprove }
         Force-push and automatic branch deletion are prohibited.
       </p>
 
+      {plan.assumptions.length > 0 ? (
+        <section className="plan-review__assumptions" aria-label="Plan assumptions">
+          <h3>Assumptions</h3>
+          <ul>
+            {plan.assumptions.map((assumption) => (
+              <li key={assumption}>{assumption}</li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {plan.blockingQuestions.length > 0 ? (
+        <section className="plan-review__questions" aria-label="Plan blocking questions">
+          <h3>Blocking questions</h3>
+          <ul>
+            {plan.blockingQuestions.map((question) => (
+              <li key={question.id}>
+                <strong>{question.id}</strong>: {question.question}
+                {question.reason ? (
+                  <span className="table-subtitle"> — {question.reason}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       <div className="metric-grid">
         <div className="metric">
           <span className="metric__value">{plan.requirements.length}</span>

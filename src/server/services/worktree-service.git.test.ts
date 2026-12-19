@@ -50,6 +50,8 @@ function plan(): Plan {
       summary: 'Build two isolated tasks.',
       designMarkdown: '# Design',
       integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
       requirements: [
         {
           id: 'R-1',

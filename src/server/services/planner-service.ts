@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { planContentSchema, type Plan, type PlanContent, type PlanIssue } from '../../shared/plan';
-import type { PlannerMessage, Project, Run, RunAgent, RunDetail } from '../../shared/types';
+import type {
+  PlannerMessage,
+  Project,
+  QuestionAnswer,
+  QuestionOverride,
+  Run,
+  RunAgent,
+  RunDetail,
+} from '../../shared/types';
 import { conflict, notFound, unprocessable, AppError } from '../errors';
 import { InferenceError } from '../inference/errors';
 import type {
@@ -27,6 +35,7 @@ const MAX_CHAT_MESSAGES = 40;
 const MAX_CHAT_HISTORY_CHARS = 60_000;
 const MAX_CURRENT_PLAN_CHARS = 80_000;
 const MAX_PRD_CHARS = 400_000;
+const MAX_QUESTION_CONTEXT_CHARS = 40_000;
 const MAX_PLANNER_TOOL_OUTPUT = 20_000;
 const DEFAULT_PLANNER_MAX_TURNS = 30;
 const PLAN_JSON_SCHEMA = z.toJSONSchema(planContentSchema);
@@ -69,6 +78,33 @@ function formatCurrentPlan(plan: Plan | null): string {
     'Current plan JSON:',
     truncate(JSON.stringify(plan, null, 2), MAX_CURRENT_PLAN_CHARS),
   ].join('\n');
+}
+
+function formatQuestionContext(
+  plan: Plan | null,
+  answers: QuestionAnswer[],
+  override: QuestionOverride | null,
+): string {
+  if (!plan || plan.blockingQuestions.length === 0) {
+    return 'Blocking questions: none.';
+  }
+  const answersById = new Map(answers.map((entry) => [entry.questionId, entry.answer]));
+  const lines = [`Blocking questions for plan v${plan.version}:`];
+  for (const question of plan.blockingQuestions) {
+    const answer = answersById.get(question.id);
+    const options = question.options.length > 0 ? ` Options: ${question.options.join(' | ')}` : '';
+    const reason = question.reason ? ` Why it is blocking: ${question.reason}` : '';
+    lines.push(
+      `- ${question.id}: ${question.question}${reason}${options}`,
+      `  ${answer ? `User answer: ${answer}` : 'Status: unresolved'}`,
+    );
+  }
+  if (override) {
+    lines.push(
+      `User explicitly overrode unresolved blocking questions${override.reason ? `: ${override.reason}` : '.'}`,
+    );
+  }
+  return truncate(lines.join('\n'), MAX_QUESTION_CONTEXT_CHARS);
 }
 
 function selectRecentMessages(messages: PlannerMessage[]): PlannerMessage[] {
@@ -407,10 +443,14 @@ export class PlannerService {
       if (validation.plan && issues.length === 0) {
         const detail = this.runService.submitPlan(runId, validation.plan);
         const version = detail.run.planVersion;
+        const blockingCount = validation.plan.blockingQuestions.length;
         this.store.appendPlannerMessage({
           runId,
           role: 'assistant',
-          content: `I drafted plan v${version} for review. ${validation.plan.summary}`,
+          content:
+            detail.run.status === 'awaiting_answers'
+              ? `I drafted plan v${version} with ${blockingCount} blocking question${blockingCount === 1 ? '' : 's'} that need answers before approval. ${validation.plan.summary}`
+              : `I drafted plan v${version} for review. ${validation.plan.summary}`,
         });
         this.store.appendEvent({
           runId,
@@ -418,8 +458,11 @@ export class PlannerService {
           agentId: planner.agent.id,
           payload: {
             version,
+            status: detail.run.status,
             attempt,
             nativeStructuredOutput,
+            blockingQuestionCount: blockingCount,
+            assumptionCount: validation.plan.assumptions.length,
             usage: response.usage,
           },
         });
@@ -463,6 +506,8 @@ export class PlannerService {
       'Do not emit a plan JSON object in chat. A separate "Draft plan" action generates the plan artifact from this conversation.',
       'If the user asks for a plan, briefly summarize the intended shape and tell them to use Draft plan.',
       'Ask only questions that materially change scope, architecture, acceptance criteria, credentials, or the definition of done.',
+      'Batch blocking questions and avoid asking anything answerable from the PRD, repository inspection, or tools. Record non-blocking assumptions instead of asking.',
+      'Structured blocking questions and assumptions live in the plan artifact; use Draft plan to capture them and to redraft after answers.',
       'You can call the read-only repository tools repo_list, repo_read, and repo_search when they are provided to inspect files beyond the bounded snapshot.',
       'The repository inspection below is read-only and bounded. Use it and the tools to ground answers in the current repository; do not claim to have inspected files you did not read.',
       '',
@@ -480,6 +525,12 @@ export class PlannerService {
       formatRoster(this.store.listRunAgents(run.id)),
       '',
       formatCurrentPlan(plan),
+      '',
+      formatQuestionContext(
+        plan,
+        plan ? this.store.listQuestionAnswers(run.id, plan.version) : [],
+        plan ? this.store.getQuestionOverride(run.id, plan.version) : null,
+      ),
     ].join('\n');
 
     const messages: InferenceMessage[] = [{ role: 'system', content: system }];
@@ -496,6 +547,7 @@ export class PlannerService {
     repositoryContext: string,
   ): InferenceMessage[] {
     const history = selectRecentMessages(this.store.listPlannerMessages(run.id));
+    const plan = this.store.getPlan(run.id);
     const system = [
       planner.prompt,
       '',
@@ -504,7 +556,9 @@ export class PlannerService {
       'Do not include Markdown fences, prose, or commentary. Put the design document inside designMarkdown as a Markdown string.',
       'Every requirement needs a stable ID and each non-deferred requirement must map to at least one task. Every task needs a role that exists in the configured roster, a dependency list, and objective acceptance criteria. Include at least one task with role "reviewer" for independent sign-off; plans without a reviewer task are rejected.',
       'Set integrationPolicy to "review" when the PRD requires human review before merging; otherwise use "auto-merge". Never propose force-push or automatic branch deletion.',
-      'Use the conversation and repository inspection as design context, but produce a complete plan, not a patch or a description of a plan.',
+      'Use blockingQuestions only for questions whose answers materially change architecture, scope, acceptance criteria, credentials, or the definition of done. Minimize and batch them; first use the PRD, conversation, repository inspection, and tools to resolve what you can. Each blocking question needs a stable id, question, optional reason, and optional options. If blockingQuestions is non-empty the run moves to awaiting_answers and approval/execution are blocked until every question is answered or explicitly overridden, so still return the best complete tentative plan and design.',
+      'Record non-blocking assumptions in assumptions. Summarize key assumptions and any open blocking questions in designMarkdown as well.',
+      'Use the conversation and repository inspection as design context, and incorporate any recorded question answers or override, but produce a complete plan, not a patch or a description of a plan.',
       'You can call the read-only repository tools repo_list, repo_read, and repo_search when they are provided to inspect files beyond the bounded snapshot before returning the plan.',
       'The repository inspection is read-only and bounded. Do not claim to have inspected files you did not read.',
       'For existing repositories, use the inspection and tools to avoid re-planning functionality that already exists and to map new work to the actual structure.',
@@ -528,7 +582,13 @@ export class PlannerService {
       'Configured roster:',
       formatRoster(this.store.listRunAgents(run.id)),
       '',
-      formatCurrentPlan(this.store.getPlan(run.id)),
+      formatCurrentPlan(plan),
+      '',
+      formatQuestionContext(
+        plan,
+        plan ? this.store.listQuestionAnswers(run.id, plan.version) : [],
+        plan ? this.store.getQuestionOverride(run.id, plan.version) : null,
+      ),
       '',
       'Planner conversation:',
       formatTranscript(history),
