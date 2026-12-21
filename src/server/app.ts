@@ -126,6 +126,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           vm: vmCommandExecutor,
           workspaceRoot: options.vmConfig.workspaceRoot,
           worktreeCleaner: worktreeCleaner ?? undefined,
+          integrator: integrationService ?? undefined,
         })
       : null);
   const executionScheduler =

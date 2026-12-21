@@ -440,7 +440,11 @@ export class RepoCredentialService {
     const canPush = repoBody?.permissions?.push === true && repoOutput.status === 200;
     const prEndpointOk = pullsOutput.status === 200 && Array.isArray(pullsOutput.body);
     const pullRequestAccess: RepoPullRequestAccess =
-      prEndpointOk && canPush ? 'verified' : 'unavailable';
+      project.repoAccess === 'write'
+        ? prEndpointOk && canPush
+          ? 'verified'
+          : 'unavailable'
+        : 'not_applicable';
     const accessOk = project.repoAccess === 'write' ? canPush : canPull;
 
     if (!accessOk) {

@@ -123,8 +123,12 @@ export function RepositoryCredentialPanel({
     setPatError(null);
     setSavingPat(true);
     try {
-      await onConfigurePat(token);
-      setPatToken('');
+      const saved = await onConfigurePat(token);
+      if (saved) {
+        setPatToken('');
+      } else {
+        setPatError('The GitHub token was not saved. Check the error details and try again.');
+      }
     } finally {
       setSavingPat(false);
     }

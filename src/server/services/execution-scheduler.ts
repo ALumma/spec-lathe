@@ -191,6 +191,10 @@ export class ExecutionScheduler {
   }
 
   async run(runId: string): Promise<void> {
+    const initial = this.options.store.getRun(runId);
+    if (!initial || initial.status !== 'executing') return;
+    await this.reconcileSucceededTaskIntegrations(runId);
+
     while (true) {
       const run = this.options.store.getRun(runId);
       if (!run || run.status !== 'executing') return;
@@ -257,6 +261,53 @@ export class ExecutionScheduler {
     }
 
     return launched;
+  }
+
+  /**
+   * On resume/restart, a task may already be marked succeeded with a ready
+   * worktree whose branch was never integrated (server stopped between those
+   * steps). Re-run the idempotent integration before dispatching dependents.
+   */
+  private async reconcileSucceededTaskIntegrations(runId: string): Promise<void> {
+    const integrator = this.options.integrator;
+    if (!integrator) return;
+    const readyTaskIds = new Set(
+      this.options.store
+        .listRunWorktrees(runId)
+        .filter((worktree) => worktree.status === 'ready' && worktree.taskId)
+        .map((worktree) => worktree.taskId!),
+    );
+    if (readyTaskIds.size === 0) return;
+
+    for (const task of this.options.store.listRunTasks(runId)) {
+      if (task.status !== 'succeeded' || !readyTaskIds.has(task.id)) continue;
+      if (this.options.store.getRun(runId)?.status !== 'executing') return;
+      for (let attempt = 1; attempt <= this.maxIntegrationAttempts; attempt += 1) {
+        try {
+          await integrator.integrateTask(runId, task.id);
+          break;
+        } catch (error) {
+          const code = error instanceof AppError ? error.code : null;
+          const terminal = code !== null && TERMINAL_INTEGRATION_CODES.has(code);
+          if (!code || !INTEGRATION_CODES.has(code)) {
+            this.options.store.appendEvent({
+              runId,
+              taskId: task.id,
+              type: 'run.task.integration_failed',
+              payload: { error: errorMessage(error), conflict: false, attempt, recovery: true },
+            });
+          }
+          if (terminal || attempt >= this.maxIntegrationAttempts) {
+            const latest = this.options.store.getTask(task.id);
+            if (latest && latest.status !== 'blocked') {
+              this.options.store.setTaskStatus(task.id, 'blocked', errorMessage(error));
+            }
+            break;
+          }
+          if (this.retryDelayMs > 0) await sleep(this.retryDelayMs);
+        }
+      }
+    }
   }
 
   private launch(runId: string, task: RunTask): void {

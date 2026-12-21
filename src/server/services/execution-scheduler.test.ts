@@ -379,6 +379,51 @@ describe('ExecutionScheduler', () => {
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
   });
 
+  it('re-integrates a succeeded task with a ready worktree before dispatching dependents', async () => {
+    const { runId, taskIds } = createRun(
+      [task('T-1', 'worker'), task('T-2', 'worker', { dependsOn: ['T-1'] })],
+      [agentSnapshot('worker', 1)],
+    );
+    const first = taskIds.get('T-1')!;
+    const second = taskIds.get('T-2')!;
+    const workspace = store.upsertRunWorkspace({
+      runId,
+      vmInstanceId: null,
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      baseCommit: 'a'.repeat(40),
+      vmWorkspacePath: `/vm/runs/${runId}/repo`,
+      cloneStatus: 'ready',
+    });
+    store.setTaskStatus(first, 'succeeded');
+    store.upsertRunWorktree({
+      runId,
+      runWorkspaceId: workspace.id,
+      taskId: first,
+      branch: 'task-1',
+      path: `/vm/runs/${runId}/tasks/task-1`,
+      baseCommit: 'a'.repeat(40),
+      status: 'ready',
+    });
+    const runtime = new FakeRuntime(store);
+    const integrator = new FakeIntegrator();
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      integrator,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(integrator.calls[0]).toBe(first);
+    expect(runtime.calls).toEqual([second]);
+    expect(integrator.calls).toContain(second);
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
   it('blocks a task and its dependents when integration conflicts', async () => {
     const { runId, taskIds } = createRun(
       [task('T-1', 'worker'), task('T-2', 'worker', { dependsOn: ['T-1'] })],

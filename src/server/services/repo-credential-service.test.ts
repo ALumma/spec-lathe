@@ -334,6 +334,31 @@ describe('RepoCredentialService', () => {
     expect(result.credential).toMatchObject({ id: configured.id, status: 'pending' });
   });
 
+  it('does not advertise PR write access as verified for a read-only project PAT', async () => {
+    createProject('read');
+    vm.results.push(
+      ok('PAT_CONFIGURED\n'),
+      ok('abc123\trefs/heads/main\n'),
+      apiResponse(200, { permissions: { pull: true, push: true } }),
+      apiResponse(200, []),
+    );
+    const configured = await service.configurePat('project-1', PAT);
+
+    const result = await service.verifyPat('project-1');
+
+    expect(result.verification).toMatchObject({
+      ok: true,
+      code: 'REPOSITORY_ACCESS_OK',
+      pullRequestAccess: 'not_applicable',
+    });
+    expect(result.credential).toMatchObject({
+      id: configured.id,
+      accessLevel: 'read',
+      status: 'verified',
+      pullRequestAccess: 'not_applicable',
+    });
+  });
+
   it('requires a configured PAT before PAT verification', async () => {
     createProject('write');
 

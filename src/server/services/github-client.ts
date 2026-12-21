@@ -22,6 +22,8 @@ export interface GitHubPullRequestInfo {
   mergeable: boolean | null;
   mergeableState: string | null;
   headSha: string;
+  headRef?: string | null;
+  baseRef?: string | null;
   mergeCommitSha: string | null;
   title: string;
   body: string | null;
@@ -104,6 +106,8 @@ function mapPullRequest(raw: RawPullRequest): GitHubPullRequestInfo {
     mergeable: typeof raw.mergeable === 'boolean' ? raw.mergeable : null,
     mergeableState: typeof raw.mergeable_state === 'string' ? raw.mergeable_state : null,
     headSha: typeof raw.head?.sha === 'string' ? raw.head.sha : '',
+    headRef: typeof raw.head?.ref === 'string' ? raw.head.ref : null,
+    baseRef: typeof raw.base?.ref === 'string' ? raw.base.ref : null,
     mergeCommitSha: typeof raw.merge_commit_sha === 'string' ? raw.merge_commit_sha : null,
     title: typeof raw.title === 'string' ? raw.title : '',
     body: typeof raw.body === 'string' ? raw.body : null,

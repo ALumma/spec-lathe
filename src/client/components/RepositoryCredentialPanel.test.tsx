@@ -149,6 +149,25 @@ describe('RepositoryCredentialPanel', () => {
     });
   });
 
+  it('keeps the PAT in the field when saving fails so the user can retry', async () => {
+    const onConfigurePat = vi.fn().mockResolvedValue(false);
+    const user = userEvent.setup();
+    renderPanel({ onConfigurePat });
+
+    const input = screen.getByLabelText(/GitHub fine-grained PAT/) as HTMLInputElement;
+    const token = 'github_pat_test_token_123456';
+    await user.type(input, token);
+    await user.click(screen.getByRole('button', { name: 'Save GitHub token' }));
+
+    await waitFor(() => {
+      expect(onConfigurePat).toHaveBeenCalledWith(token);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('was not saved');
+    });
+    expect(input.value).toBe(token);
+  });
+
   it('shows PAT status, PR permission status, and verifies a PAT', async () => {
     const onVerifyPat = vi.fn();
     const user = userEvent.setup();

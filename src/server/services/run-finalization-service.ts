@@ -20,6 +20,7 @@ import {
   type GitHubClient,
   type GitHubPullRequestInfo,
 } from './github-client';
+import type { TaskIntegrator } from './integration-service';
 import {
   integrationBranchName,
   taskBranchName,
@@ -42,6 +43,7 @@ export interface RunFinalizationServiceOptions {
   workspaceRoot: string;
   githubClientFactory?: (input: GitHubClientFactoryInput) => GitHubClient;
   worktreeCleaner?: TaskWorktreeCleaner;
+  integrator?: TaskIntegrator;
 }
 
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
@@ -166,26 +168,12 @@ export class RunFinalizationService implements RunFinalizer {
         return block('Run integration worktree is not ready for integration');
       }
 
-      // Reconcile cleanup if the server stopped after a task merged but before
-      // its worktree/branch cleanup finished.
-      if (this.options.worktreeCleaner) {
-        for (const task of this.options.store.listRunTasks(runId)) {
-          if (task.status !== 'succeeded') continue;
-          const worktree = this.options.store.getRunWorktree(runId, taskBranchName(runId, task));
-          if (worktree?.status !== 'ready') continue;
-          try {
-            await this.options.worktreeCleaner.cleanupTaskWorktree(runId, task.id);
-          } catch (error) {
-            const message = `Could not clean up merged task worktree for ${task.planTaskId}: ${errorMessage(error)}`;
-            this.options.store.appendEvent({
-              runId,
-              taskId: task.id,
-              type: 'run.task.worktree_cleanup_failed',
-              payload: { error: redactSecrets(message) },
-            });
-            return block(message);
-          }
-        }
+      const project = this.options.store.getProject(run.projectId);
+      const repoAccess = run.repository?.repoAccess ?? project?.repoAccess ?? null;
+      if (repoAccess !== 'write') {
+        return block(
+          'Repository access for this run is read-only. Write access is required before the orchestrator can push branches, create pull requests, or merge.',
+        );
       }
 
       const repoUrl = run.repository?.repoUrl ?? workspace.repoUrl;
@@ -195,21 +183,33 @@ export class RunFinalizationService implements RunFinalizer {
         return block('Run repository URL is not a supported GitHub remote');
       }
 
-      const project = this.options.store.getProject(run.projectId);
-      const credentialRef = run.repository?.credentialRef ?? project?.credentialRef ?? null;
-      const credential = credentialRef
-        ? this.options.store.getRepoCredentialById(credentialRef)
+      // Prefer a PAT captured in the run snapshot, but allow a project PAT
+      // configured after a deploy-key-snapshotted run was created.
+      const snapshottedCredential = run.repository?.credentialRef
+        ? this.options.store.getRepoCredentialById(run.repository.credentialRef)
         : null;
-      if (
-        !credential ||
-        credential.kind !== 'pat' ||
-        credential.status !== 'verified' ||
-        !credential.vmKeyPath
-      ) {
+      const credential =
+        snapshottedCredential?.kind === 'pat' && snapshottedCredential.projectId === run.projectId
+          ? snapshottedCredential
+          : this.options.store.getRepoCredential(run.projectId, 'pat');
+      if (!credential || credential.kind !== 'pat') {
         return block(
           'PR integration requires a verified fine-grained GitHub PAT. Configure and verify one for the project, then retry execution.',
         );
       }
+      if (credential.status !== 'verified' || !credential.vmKeyPath) {
+        return block(
+          'The project GitHub PAT must be verified before push, pull request, and merge operations. Verify the PAT, then retry execution.',
+        );
+      }
+      if (credential.accessLevel !== 'write') {
+        return block(
+          'The verified GitHub PAT is not authorized for write access. Verify a write-capable PAT, then retry execution.',
+        );
+      }
+
+      const recoveryError = await this.reconcileSucceededTaskWorktrees(runId);
+      if (recoveryError) return block(recoveryError);
 
       const paths = credentialPathsFor(this.options.workspaceRoot, credential.projectId);
       const patEnvironment = buildGitPatEnvironment(paths.gitAskPassPath);
@@ -402,6 +402,39 @@ export class RunFinalizationService implements RunFinalizer {
           }
         }
       }
+      const mismatch = this.pullRequestMismatch(pr, headCommit, integrationBranch, baseBranch);
+      if (mismatch) {
+        const blockedFields = {
+          headCommit,
+          prNumber: pr.number,
+          prUrl: pr.htmlUrl,
+          prState: pr.merged ? ('merged' as const) : pr.state,
+        };
+        if (!prOperation) {
+          prOperation = this.options.store.beginGitOperation({
+            runId,
+            kind: 'pr_create',
+            sourceBranch: integrationBranch,
+            targetBranch: baseBranch,
+            sourceCommit: headCommit,
+            idempotencyKey: prCreateKey,
+            status: 'failed',
+            prNumber: pr.number,
+            prUrl: pr.htmlUrl,
+            error: redactSecrets(mismatch),
+            metadata: { recovered: true, mismatch: true },
+          });
+        } else {
+          prOperation = this.options.store.updateGitOperation(prOperation.id, {
+            status: 'failed',
+            prNumber: pr.number,
+            prUrl: pr.htmlUrl,
+            error: redactSecrets(mismatch),
+            metadata: { ...prOperation.metadata, mismatch: true },
+          });
+        }
+        return block(mismatch, blockedFields);
+      }
       if (!prOperation) {
         prOperation = this.options.store.beginGitOperation({
           runId,
@@ -421,7 +454,7 @@ export class RunFinalizationService implements RunFinalizer {
         sourceBranch: integrationBranch,
         targetBranch: baseBranch,
         sourceCommit: headCommit,
-        targetCommit: pr.headSha || headCommit,
+        targetCommit: headCommit,
         prNumber: pr.number,
         prUrl: pr.htmlUrl,
         error: null,
@@ -492,9 +525,28 @@ export class RunFinalizationService implements RunFinalizer {
               body,
             });
             pr = { ...pr, ...updated, number: updated.number || pr.number };
+            const updatedMismatch = this.pullRequestMismatch(
+              pr,
+              headCommit,
+              integrationBranch,
+              baseBranch,
+            );
+            if (updatedMismatch) {
+              this.options.store.updateGitOperation(updateOperation.id, {
+                status: 'failed',
+                error: redactSecrets(updatedMismatch),
+                targetCommit: pr.headSha || null,
+              });
+              return block(updatedMismatch, {
+                headCommit,
+                prNumber: pr.number,
+                prUrl: pr.htmlUrl,
+                prState: pr.merged ? 'merged' : pr.state,
+              });
+            }
             updateOperation = this.options.store.updateGitOperation(updateOperation.id, {
               status: 'succeeded',
-              targetCommit: pr.headSha || headCommit,
+              targetCommit: headCommit,
               error: null,
             });
           } catch (error) {
@@ -519,7 +571,7 @@ export class RunFinalizationService implements RunFinalizer {
           owner: parsedRepository.owner,
           repo: parsedRepository.repo,
           number: pr.number,
-          headSha: pr.headSha || headCommit,
+          headSha: headCommit,
         });
       } catch {
         feedback = null;
@@ -581,6 +633,19 @@ export class RunFinalizationService implements RunFinalizer {
         } catch {
           // Fall through and retry the idempotent merge call.
         }
+        const refreshedMismatch = this.pullRequestMismatch(
+          pr,
+          headCommit,
+          integrationBranch,
+          baseBranch,
+        );
+        if (refreshedMismatch) {
+          this.options.store.updateGitOperation(mergeOperation.id, {
+            status: 'failed',
+            error: redactSecrets(refreshedMismatch),
+          });
+          return block(refreshedMismatch, prFields);
+        }
         if (pr.merged) {
           return complete({
             ...baseResult,
@@ -621,7 +686,7 @@ export class RunFinalizationService implements RunFinalizer {
           owner: parsedRepository.owner,
           repo: parsedRepository.repo,
           number: pr.number,
-          sha: pr.headSha || headCommit,
+          sha: headCommit,
         });
         if (!merged.merged) {
           const message = merged.message ?? 'GitHub declined to merge the pull request';
@@ -661,6 +726,73 @@ export class RunFinalizationService implements RunFinalizer {
     } catch (error) {
       return block(errorMessage(error));
     }
+  }
+
+  private pullRequestMismatch(
+    pr: GitHubPullRequestInfo,
+    headCommit: string,
+    headBranch: string,
+    baseBranch: string,
+  ): string | null {
+    if (pr.headSha !== headCommit) {
+      return `Pull request #${pr.number} head commit ${pr.headSha || 'unknown'} does not match integration head ${headCommit}; refusing to update or merge it.`;
+    }
+    if (pr.headRef && pr.headRef !== headBranch) {
+      return `Pull request #${pr.number} head branch ${pr.headRef} does not match integration branch ${headBranch}; refusing to update or merge it.`;
+    }
+    if (pr.baseRef && pr.baseRef !== baseBranch) {
+      return `Pull request #${pr.number} base branch ${pr.baseRef} does not match ${baseBranch}; refusing to update or merge it.`;
+    }
+    return null;
+  }
+
+  /**
+   * Reconciles succeeded tasks whose worktree/branch cleanup was interrupted,
+   * or that succeeded before their branch was integrated when the server
+   * stopped. The task integration step is idempotent; only after it succeeds
+   * (or confirms ancestry) is cleanup attempted.
+   */
+  private async reconcileSucceededTaskWorktrees(runId: string): Promise<string | null> {
+    const tasks = this.options.store.listRunTasks(runId);
+    for (const task of tasks) {
+      if (task.status !== 'succeeded') continue;
+      const branch = taskBranchName(runId, task);
+      const worktree = this.options.store.getRunWorktree(runId, branch);
+      if (worktree?.status !== 'ready') continue;
+
+      if (this.options.integrator) {
+        try {
+          await this.options.integrator.integrateTask(runId, task.id);
+        } catch (error) {
+          const message = `Could not recover integration for succeeded task ${task.planTaskId}: ${errorMessage(error)}`;
+          this.options.store.appendEvent({
+            runId,
+            taskId: task.id,
+            type: 'run.task.integration_failed',
+            payload: { error: redactSecrets(message), recovery: true },
+          });
+          return message;
+        }
+        const afterIntegration = this.options.store.getRunWorktree(runId, branch);
+        if (afterIntegration?.status !== 'ready') continue;
+      }
+
+      if (this.options.worktreeCleaner) {
+        try {
+          await this.options.worktreeCleaner.cleanupTaskWorktree(runId, task.id);
+        } catch (error) {
+          const message = `Could not clean up merged task worktree for ${task.planTaskId}: ${errorMessage(error)}`;
+          this.options.store.appendEvent({
+            runId,
+            taskId: task.id,
+            type: 'run.task.worktree_cleanup_failed',
+            payload: { error: redactSecrets(message), recovery: true },
+          });
+          return message;
+        }
+      }
+    }
+    return null;
   }
 
   private clientFor(credential: RepoCredential): GitHubClient {
