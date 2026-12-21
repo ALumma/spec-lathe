@@ -135,7 +135,12 @@ export class RunService {
     const project = this.store.updateProjectRepository(projectId, next);
     let credential = this.store.getRepoCredential(projectId, 'ssh_deploy_key');
     if (credential) {
-      credential = this.store.updateRepoCredentialStatus(credential.id, 'pending');
+      credential = this.store.updateRepoCredentialStatus(
+        credential.id,
+        'pending',
+        undefined,
+        project.repoAccess,
+      );
     }
     let patCredential = this.store.getRepoCredential(projectId, 'pat');
     if (patCredential) {
@@ -143,6 +148,7 @@ export class RunService {
         patCredential.id,
         'pending',
         'unchecked',
+        project.repoAccess,
       );
     }
     return { project, credential, patCredential };

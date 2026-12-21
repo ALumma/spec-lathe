@@ -1647,14 +1647,16 @@ export class Store {
     id: string,
     status: RepoCredentialStatus,
     pullRequestAccess?: RepoPullRequestAccess,
+    accessLevel?: RepoAccess,
   ): RepoCredential {
     this.db
       .prepare(
         `UPDATE repo_credentials
-         SET status = ?, pull_request_access = COALESCE(?, pull_request_access), updated_at = ?
+         SET status = ?, pull_request_access = COALESCE(?, pull_request_access),
+             access_level = COALESCE(?, access_level), updated_at = ?
          WHERE id = ?`,
       )
-      .run(status, pullRequestAccess ?? null, now(), id);
+      .run(status, pullRequestAccess ?? null, accessLevel ?? null, now(), id);
     const credential = this.getRepoCredentialById(id);
     if (!credential) throw new Error('Repository credential not found');
     return credential;

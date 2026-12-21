@@ -270,6 +270,8 @@ export class RepoCredentialService {
       updatedCredential = this.options.store.updateRepoCredentialStatus(
         credential.id,
         ok ? 'verified' : 'error',
+        undefined,
+        project.repoAccess,
       );
     }
     // Do not silently switch an active PAT credential back to the deploy key
@@ -373,6 +375,7 @@ export class RepoCredentialService {
           credential.id,
           'error',
           'unavailable',
+          project.repoAccess,
         );
         return {
           credential: updated,
@@ -452,6 +455,7 @@ export class RepoCredentialService {
         credential.id,
         'error',
         pullRequestAccess,
+        project.repoAccess,
       );
       return {
         credential: updated,
@@ -479,6 +483,7 @@ export class RepoCredentialService {
         credential.id,
         'error',
         'unavailable',
+        project.repoAccess,
       );
       return {
         credential: updated,
@@ -498,6 +503,7 @@ export class RepoCredentialService {
       credential.id,
       'verified',
       pullRequestAccess,
+      project.repoAccess,
     );
     if (project.credentialRef !== updated.id) {
       this.options.store.setProjectCredentialRef(projectId, updated.id);

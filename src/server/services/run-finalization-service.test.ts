@@ -8,7 +8,9 @@ import type { VmCommandExecutor } from '../vm/command-executor';
 import { credentialPathsFor } from './credential-paths';
 import { GitHubApiError, type GitHubClient, type GitHubPullRequestInfo } from './github-client';
 import type { TaskIntegrator } from './integration-service';
+import { RepoCredentialService } from './repo-credential-service';
 import { RunFinalizationService } from './run-finalization-service';
+import { RunService } from './run-service';
 import {
   integrationBranchName,
   integrationWorktreePath,
@@ -33,12 +35,25 @@ class FakeGitVm implements VmCommandExecutor {
     options: { timeoutMs?: number; input?: string } = {},
   ): Promise<CommandResult> {
     this.calls.push({ command, timeoutMs: options.timeoutMs, input: options.input });
+    if (command.includes('echo PAT_CONFIGURED')) {
+      return { stdout: 'PAT_CONFIGURED\n', stderr: '', exitCode: 0 };
+    }
+    if (command.includes('/pulls?state=all&per_page=1')) {
+      return { stdout: `${JSON.stringify([])}\nHTTP_STATUS:200\n`, stderr: '', exitCode: 0 };
+    }
+    if (command.includes("GET '/repos/example/spec-lathe'")) {
+      return {
+        stdout: `${JSON.stringify({ permissions: { pull: true, push: true } })}\nHTTP_STATUS:200\n`,
+        stderr: '',
+        exitCode: 0,
+      };
+    }
     if (command.includes('rev-parse HEAD')) {
       return { stdout: `${this.head}\n`, stderr: '', exitCode: 0 };
     }
     if (command.includes('git ls-remote')) {
       return {
-        stdout: this.remoteSha ? `${this.remoteSha}\trefs/heads/branch\n` : '',
+        stdout: this.remoteSha ? `${this.remoteSha}\trefs/heads/main\n` : '',
         stderr: '',
         exitCode: 0,
       };
@@ -487,6 +502,96 @@ describe('RunFinalizationService', () => {
     expect(github.createCalls).toEqual([]);
     expect(github.mergeCalls).toEqual([]);
     expect(store.listGitOperations(run.id)).toEqual([]);
+  });
+
+  it('updates PAT access level after changing a project from read to write and re-verifying', async () => {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'Access level project',
+      prdMarkdown: '# PRD',
+      prdHash: 'hash',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
+    vm.remoteSha = HEAD;
+    const credentials = new RepoCredentialService({
+      store,
+      vm,
+      workspaceRoot: WORKSPACE_ROOT,
+    });
+    const configured = await credentials.configurePat(project.id, PAT);
+    const readVerified = await credentials.verifyPat(project.id);
+    expect(readVerified.credential).toMatchObject({
+      id: configured.id,
+      accessLevel: 'read',
+      status: 'verified',
+      pullRequestAccess: 'not_applicable',
+    });
+
+    const runService = new RunService(store, 'agents', 8);
+    runService.updateRepository(project.id, { repoAccess: 'write' });
+    expect(store.getRepoCredentialById(configured.id)).toMatchObject({
+      accessLevel: 'write',
+      status: 'pending',
+      pullRequestAccess: 'unchecked',
+    });
+
+    const writeVerified = await credentials.verifyPat(project.id);
+    expect(writeVerified.credential).toMatchObject({
+      id: configured.id,
+      accessLevel: 'write',
+      status: 'verified',
+      pullRequestAccess: 'verified',
+    });
+
+    const updatedProject = store.getProject(project.id)!;
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: {
+        repository: {
+          repoUrl: updatedProject.repoUrl,
+          baseBranch: updatedProject.baseBranch,
+          repoAccess: 'write',
+          credentialRef: configured.id,
+        },
+      },
+      roster: [],
+    });
+    const plan = materializePlan(planContent('auto-merge'), 1);
+    store.savePlan(run.id, plan);
+    store.approvePlan(run.id, 1);
+    const workspace = store.upsertRunWorkspace({
+      runId: run.id,
+      vmInstanceId: null,
+      repoUrl: updatedProject.repoUrl!,
+      baseBranch: updatedProject.baseBranch,
+      baseCommit: BASE,
+      vmWorkspacePath: `${WORKSPACE_ROOT}/runs/${run.id}/repo`,
+      cloneStatus: 'ready',
+    });
+    store.startExecution(run.id, plan);
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: null,
+      branch: integrationBranchName(run.id),
+      path: integrationWorktreePath(WORKSPACE_ROOT, run.id),
+      baseCommit: BASE,
+      status: 'ready',
+    });
+    const service = new RunFinalizationService({
+      store,
+      vm,
+      workspaceRoot: WORKSPACE_ROOT,
+      githubClientFactory: () => github,
+    });
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({ status: 'merged', prNumber: 42, mergeCommit: MERGE });
   });
 
   it('reconciles lingering merged task worktrees before finalizing', async () => {
