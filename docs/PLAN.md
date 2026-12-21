@@ -41,6 +41,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Deterministic task-branch integration with per-run serialized `--no-ff` merges into the integration worktree, clean-worktree enforcement, idempotent re-merge, evidence/events, bounded retries for transient merge failures, and conflict/dirty-worktree abort/block handling; dependents wait while an upstream task is still integrating
 - Role-aware tester/reviewer completion contracts and a run completion gate: plan validation requires at least one reviewer task before approval, tester tasks require passing recorded test evidence, reviewer tasks require a structured pass/fail verdict, and `run.completion_blocked` pauses on missing or failed evidence
 - Bounded reviewer remediation: failed reviews create persisted remediation and re-review tasks with their own task worktrees branched from the current integration branch head, carrying required changes/findings forward; remediation is capped at four cycles after initial review, passing re-reviews supersede earlier failed reviews, and exhaustion escalates to `waiting_for_user` for human consultation with `run.remediation.exhausted` / `run.completion_blocked` events and `autoMergeAllowed: false`
+- Explicit post-exhaustion choice: a human can record a durable decision to proceed without auto-merge (`POST /api/runs/:id/remediation/proceed-without-auto-merge`, optional reason, idempotent); the decision, row-status-conditional `waiting_for_user` → `approved` transition (a concurrent stop stays stopped), and `run.remediation.proceeded_without_auto_merge` audit event recording the actual statuses are committed atomically. It clears the consultation block, exposes the effective integration policy (`review`, `autoMergeAllowed: false`) on `RunDetail` and in plan review regardless of the approved plan policy, keeps failed reviews/outstanding issues on record, uses a dedicated latest-exhaustion query instead of the paginated event feed, and lets starting execution complete without remediation re-entry or escalation
 - Live TensorFold/Tart validation with `DeepSeek-V4.1-Flash-1214`: planner repository inspection and plan synthesis, then worker/tester/reviewer execution through persisted dispatch, evidence, reviewer pass, integration merge, completion gate, and usage accounting; inference tool names use underscore form because TensorFold rejects dotted function names
 - Startup reconciliation that resets interrupted tasks/attempts/sessions/agents and returns interrupted runs to `approved` without auto-resuming paid inference
 - Project repository metadata (`repoUrl`, `baseBranch`, `repoAccess`, `credentialRef`) with GitHub remote validation and per-run snapshots
@@ -76,12 +77,12 @@ This is the working roadmap from the current planner-ready foundation to a compl
 
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the runtime; live TensorFold execution is validated for one small plan, but real-model edge cases, larger plans, and UI observability remain.
-- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, reviewer/tester completion gates, and bounded reviewer remediation exist; base-branch merge/push integration and the planner's explicit post-exhaustion choice to proceed without auto-merge remain.
+- Repository metadata, deploy-key provisioning, access verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, reviewer/tester completion gates, bounded reviewer remediation, and the explicit post-exhaustion human choice to proceed without auto-merge exist; base-branch merge/push integration remains.
 - The Tart VM lifecycle, SSH path, repository credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; startup reconciliation is unit-tested, but no live crash/restart test has been run.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - Planner repository tools are read-only (`repo_list`, `repo_read`, `repo_search`); the planner has no shell or write access.
 - There is no push/merge or PR automation path yet; `repo_credentials` currently stores deploy-key metadata only, not fine-grained GitHub tokens.
-- Failed reviews trigger up to four remediation and re-review cycles, then pause at `waiting_for_user` for human consultation; missing tester/reviewer evidence still pauses with `run.completion_blocked`, and there is no explicit human override to proceed without auto-merge yet.
+- Failed reviews trigger up to four remediation and re-review cycles, then pause at `waiting_for_user` for human consultation; missing tester/reviewer evidence still pauses with `run.completion_blocked`. After exhaustion, an explicit human decision can proceed without auto-merge, which forces the review policy and permanently disables auto-merge for that run, but the review-branch/push/PR integration path itself is not implemented yet.
 - Plan-version history and diff review are not implemented yet; answers and overrides are stored per plan version, so a redrafted plan requires fresh answers or a new override for its blocking questions.
 - Successful task merges do not yet remove the task worktree or delete the local task branch; all worktrees currently remain until manual cleanup.
 - The UI exposes execution start/stop/resume but has no task board, evidence, usage, log, PR-status, or agent-history views, and no SSE event stream yet.
@@ -652,21 +653,21 @@ Completed in the current foundation pass:
 - Live TensorFold/Tart smoke with planner inspection, plan synthesis, worker/tester/reviewer dispatch, evidence, review gate, integration, and usage; fixed inference tool names to underscore form for TensorFold compatibility.
 - Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools for planner chat and plan synthesis, including workspace path confinement, `.git` exclusion, bounded line ranges/output, persisted tool events, and planner turn limits.
 - Bounded four-round reviewer remediation loop with persisted remediation/re-review tasks, required-change propagation, passing re-review supersession, and human-consultation fallback after exhaustion (`run.remediation.exhausted`, `autoMergeAllowed: false`).
+- Explicit post-exhaustion human decision to proceed without auto-merge: atomic durable decision + audit event + row-status-conditional `waiting_for_user` → `approved` transition (concurrent stops remain stopped), consultation error cleared, effective integration policy exposed as `review` on the run detail and plan review, failed reviews and outstanding changes preserved, non-paginated exhaustion lookup, scheduling completes without remediation re-entry, API/UI controls with visible next-step controls, and tests.
 - Blocking-question `awaiting_answers` handling with structured plan questions/assumptions, per-version answer and override persistence, approval/execution gating, redraft context, API endpoints, and plan/workspace UI controls.
 
 Next:
 
-1. Implement explicit planner/human choices to proceed without auto-merge after review remediation exhaustion.
-2. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
-3. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
-4. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
-5. Add configuration management: web template editing, roster/topology configuration, VM/environment/secrets UI, stop/edit/resume config versioning/migration, and secret redaction.
-6. Implement agent-to-agent messaging and configured communication-topology enforcement with live graph activity/messages.
-7. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
-8. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
-9. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
-10. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
-11. Harden stop semantics for in-flight inference and VM commands.
+1. Implement fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated push/merge, Git/PR side-effect recovery, and immediate local task branch/worktree cleanup after successful merge.
+2. Persist and expose complete LLM request/response histories, agent conversations, tool calls/results, terminal outputs, artifacts, and checkpoints; add SSE event streaming.
+3. Add the execution task board, agent history/messages, integration/PR status, evidence, usage, logs, final report, and explicit user completion UI/API.
+4. Add configuration management: web template editing, roster/topology configuration, VM/environment/secrets UI, stop/edit/resume config versioning/migration, and secret redaction.
+5. Implement agent-to-agent messaging and configured communication-topology enforcement with live graph activity/messages.
+6. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
+7. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
+8. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
+9. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
+10. Harden stop semantics for in-flight inference and VM commands.
 
 ---
 

@@ -1,13 +1,20 @@
-import { buildTraceability, type Plan } from '../../shared/plan';
+import { buildTraceability, type IntegrationPolicy, type Plan } from '../../shared/plan';
 
 interface PlanReviewProps {
   plan: Plan;
+  effectiveIntegrationPolicy: IntegrationPolicy;
   canApprove?: boolean;
   busy?: boolean;
   onApprove?: () => void;
 }
 
-export function PlanReview({ plan, canApprove = false, busy = false, onApprove }: PlanReviewProps) {
+export function PlanReview({
+  plan,
+  effectiveIntegrationPolicy,
+  canApprove = false,
+  busy = false,
+  onApprove,
+}: PlanReviewProps) {
   const traceability = buildTraceability(plan);
   const deferred = plan.requirements.filter(
     (requirement) => requirement.disposition === 'deferred',
@@ -27,12 +34,15 @@ export function PlanReview({ plan, canApprove = false, busy = false, onApprove }
 
       <p className="plan-review__policy">
         <strong>
-          Integration policy: {plan.integrationPolicy === 'review' ? 'Review branch' : 'Auto-merge'}
-          .
+          Integration policy:{' '}
+          {effectiveIntegrationPolicy === 'review' ? 'Review branch' : 'Auto-merge'}.
         </strong>{' '}
-        {plan.integrationPolicy === 'review'
+        {effectiveIntegrationPolicy === 'review'
           ? 'The orchestrator pushes the run branch and stops for your review before merging into the base branch.'
-          : 'After tests and reviewer sign-off, the orchestrator merges the run branch into the base branch and pushes.'}{' '}
+          : 'After tests and reviewer sign-off, the orchestrator merges the run branch into the base branch and pushes.'}
+        {plan.integrationPolicy !== effectiveIntegrationPolicy
+          ? ' Overridden after review remediation exhaustion; auto-merge is disabled for this run.'
+          : ''}{' '}
         Force-push and automatic branch deletion are prohibited.
       </p>
 

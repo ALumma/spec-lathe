@@ -52,7 +52,7 @@ describe('database migrations', () => {
   it('creates the complete schema from an empty database', () => {
     const db = openDatabase(':memory:');
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(db.pragma('user_version', { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
     expect(tableNames(db)).toEqual(
       expect.arrayContaining([
@@ -80,6 +80,7 @@ describe('database migrations', () => {
     expect(columnNames(db, 'tasks')).toEqual(
       expect.arrayContaining(['task_kind', 'remediation_round', 'supersedes_task_id']),
     );
+    expect(columnNames(db, 'runs')).toEqual(expect.arrayContaining(['remediation_decision_json']));
 
     db.close();
   });
@@ -98,7 +99,7 @@ describe('database migrations', () => {
 
     const db = openDatabase(path);
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(tableNames(db)).toEqual(expect.arrayContaining(['tasks', 'vm_instances', 'runs']));
     expect(
       db
@@ -124,7 +125,7 @@ describe('database migrations', () => {
     first.close();
     const second = openDatabase(path);
 
-    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5]);
+    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(tableNames(second)).toContain('schema_migrations');
     second.close();
   });

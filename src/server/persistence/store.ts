@@ -34,6 +34,7 @@ import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../..
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 import { conflict } from '../errors';
+import type { RemediationDecision } from '../../shared/remediation';
 
 interface ProjectRow {
   id: string;
@@ -57,6 +58,7 @@ interface RunRow {
   plan_version: number;
   approved_plan_version: number | null;
   design_approved_at: string | null;
+  remediation_decision_json: string | null;
   created_at: string;
   updated_at: string;
   started_at: string | null;
@@ -291,6 +293,28 @@ function repositoryFromConfig(configJson: string): RunRepositorySnapshot | null 
   return config.repository ?? null;
 }
 
+function remediationDecisionFromJson(value: string | null): RemediationDecision | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<RemediationDecision>;
+    if (
+      parsed.kind !== 'proceed_without_auto_merge' ||
+      parsed.decidedBy !== 'human' ||
+      typeof parsed.decidedAt !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      kind: parsed.kind,
+      decidedBy: 'human',
+      reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      decidedAt: parsed.decidedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function mapRun(row: RunRow): Run {
   return {
     id: row.id,
@@ -300,6 +324,7 @@ function mapRun(row: RunRow): Run {
     planVersion: row.plan_version,
     approvedPlanVersion: row.approved_plan_version,
     designApprovedAt: row.design_approved_at,
+    remediationDecision: remediationDecisionFromJson(row.remediation_decision_json ?? null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
@@ -871,6 +896,56 @@ export class Store {
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after stop');
     return run;
+  }
+
+  /**
+   * Records a durable human decision for a run stopped for human consultation
+   * after remediation exhaustion. The decision, conditional status transition,
+   * and audit event are committed atomically. The transition is evaluated
+   * against the row's current status so a concurrent stop is never revived,
+   * and the audit event records the actual statuses in the same transaction.
+   */
+  recordRemediationDecision(input: {
+    runId: string;
+    decision: RemediationDecision;
+    event: {
+      type: string;
+      payload: Record<string, unknown>;
+    };
+  }): { run: Run; event: RunEvent } | null {
+    const timestamp = now();
+    const recorded = this.db.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE runs
+           SET remediation_decision_json = ?,
+               status = CASE WHEN status = 'waiting_for_user' THEN 'approved' ELSE status END,
+               error = NULL, updated_at = ?
+           WHERE id = ? AND remediation_decision_json IS NULL
+             AND status IN ('waiting_for_user', 'stopped')`,
+        )
+        .run(JSON.stringify(input.decision), timestamp, input.runId);
+      if (result.changes === 0) return null;
+      const row = this.db.prepare('SELECT status FROM runs WHERE id = ?').get(input.runId) as
+        { status: RunStatus } | undefined;
+      if (!row) throw new Error('Run not found after remediation decision');
+      const nextStatus = row.status;
+      const previousStatus: RunStatus = nextStatus === 'approved' ? 'waiting_for_user' : nextStatus;
+      const event = this.appendEvent({
+        runId: input.runId,
+        type: input.event.type,
+        payload: {
+          ...input.event.payload,
+          previousStatus,
+          nextStatus,
+        },
+      });
+      return { event };
+    })();
+    if (!recorded) return null;
+    const run = this.getRun(input.runId);
+    if (!run) throw new Error('Run not found after remediation decision');
+    return { run, event: recorded.event };
   }
 
   /**
@@ -1657,6 +1732,29 @@ export class Store {
       .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
       .all(runId, afterSeq, safeLimit) as EventRow[];
     return rows.map(mapEvent);
+  }
+
+  /**
+   * Returns the latest event of a type for a run without relying on the
+   * paginated event feed. When planVersion is provided, legacy events without
+   * a planVersion field also match because they predate plan-scoped events.
+   */
+  findLatestRunEvent(runId: string, type: string, planVersion?: number | null): RunEvent | null {
+    const row =
+      planVersion === undefined || planVersion === null
+        ? (this.db
+            .prepare('SELECT * FROM events WHERE run_id = ? AND type = ? ORDER BY seq DESC LIMIT 1')
+            .get(runId, type) as EventRow | undefined)
+        : (this.db
+            .prepare(
+              `SELECT * FROM events
+               WHERE run_id = ? AND type = ?
+                 AND (json_extract(payload_json, '$.planVersion') IS NULL
+                      OR json_extract(payload_json, '$.planVersion') = ?)
+               ORDER BY seq DESC LIMIT 1`,
+            )
+            .get(runId, type, planVersion) as EventRow | undefined);
+    return row ? mapEvent(row) : null;
   }
 
   close(): void {

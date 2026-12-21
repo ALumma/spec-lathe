@@ -62,6 +62,10 @@ const questionOverrideSchema = z.object({
   reason: z.string().trim().max(20_000).optional(),
 });
 
+const remediationDecisionSchema = z.object({
+  reason: z.string().trim().max(20_000).optional(),
+});
+
 function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
@@ -203,6 +207,12 @@ export async function registerApi(
   app.post('/runs/:id/approve', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return service.approvePlan(id);
+  });
+
+  app.post('/runs/:id/remediation/proceed-without-auto-merge', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const body = parse(remediationDecisionSchema, request.body ?? {}, 'remediation decision');
+    return service.proceedWithoutAutoMerge(id, body.reason);
   });
 
   app.post('/runs/:id/stop', async (request) => {

@@ -387,6 +387,31 @@ export default function App() {
     }
   };
 
+  const handleProceedWithoutAutoMerge = async (reason: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('remediation-decision');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.proceedWithoutAutoMerge(runId, reason);
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setNotice(
+        detail.run.status === 'approved'
+          ? 'Recorded: proceed without auto-merge. Start execution when ready; automatic merging is disabled.'
+          : detail.run.status === 'stopped'
+            ? 'Recorded: proceed without auto-merge. Resume the run when ready; automatic merging is disabled.'
+            : 'Recorded: proceed without auto-merge. Automatic merging is disabled and human review is required.',
+      );
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleApprove = async () => {
     if (!runDetail) return;
     setBusy('approve');
@@ -583,6 +608,7 @@ export default function App() {
                   onImportPlan={handlePlan}
                   onAnswerQuestion={handleAnswerQuestion}
                   onOverrideQuestions={handleOverrideQuestions}
+                  onProceedWithoutAutoMerge={handleProceedWithoutAutoMerge}
                 />
               ) : projectDetail ? (
                 <section className="panel run-setup">

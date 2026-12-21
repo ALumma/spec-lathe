@@ -42,7 +42,7 @@ const plan: Plan = {
 
 describe('PlanReview', () => {
   it('shows traceability and the deferred requirement', () => {
-    render(<PlanReview plan={plan} />);
+    render(<PlanReview plan={plan} effectiveIntegrationPolicy={plan.integrationPolicy} />);
 
     expect(screen.getByRole('heading', { name: 'Plan review' })).toBeInTheDocument();
     expect(screen.getByText('R-1')).toBeInTheDocument();
@@ -68,6 +68,7 @@ describe('PlanReview', () => {
             },
           ],
         }}
+        effectiveIntegrationPolicy={plan.integrationPolicy}
       />,
     );
 
@@ -80,14 +81,37 @@ describe('PlanReview', () => {
     expect(screen.getByText(/The choice changes the migration strategy/)).toBeInTheDocument();
   });
 
+  it('displays the effective policy override when auto-merge is disabled', () => {
+    render(
+      <PlanReview
+        plan={{ ...plan, integrationPolicy: 'auto-merge' }}
+        effectiveIntegrationPolicy="review"
+      />,
+    );
+
+    expect(screen.getByText(/Integration policy: Review branch/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Overridden after review remediation exhaustion; auto-merge is disabled/),
+    ).toBeInTheDocument();
+  });
+
   it('only exposes the approval gate when requested', async () => {
     const onApprove = vi.fn();
     const user = userEvent.setup();
-    const { rerender } = render(<PlanReview plan={plan} />);
+    const { rerender } = render(
+      <PlanReview plan={plan} effectiveIntegrationPolicy={plan.integrationPolicy} />,
+    );
 
     expect(screen.queryByRole('button', { name: 'Approve design' })).not.toBeInTheDocument();
 
-    rerender(<PlanReview plan={plan} canApprove onApprove={onApprove} />);
+    rerender(
+      <PlanReview
+        plan={plan}
+        effectiveIntegrationPolicy={plan.integrationPolicy}
+        canApprove
+        onApprove={onApprove}
+      />,
+    );
     await user.click(screen.getByRole('button', { name: 'Approve design' }));
 
     expect(onApprove).toHaveBeenCalledOnce();

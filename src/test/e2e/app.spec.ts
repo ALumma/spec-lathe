@@ -237,3 +237,160 @@ test('planner chat, plan drafting, and approval flow', async ({ page }) => {
   await page.getByRole('button', { name: 'Approve design' }).click();
   await expect(page.locator('.run-header h2')).toHaveText('Approved');
 });
+
+test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({ page }) => {
+  type ApiEvent = {
+    seq: number;
+    runId: string;
+    type: string;
+    agentId: string | null;
+    taskId: string | null;
+    payload: unknown;
+    createdAt: string;
+  };
+  type RunDetailLike = {
+    run: {
+      id: string;
+      planVersion: number;
+      status: string;
+      error: string | null;
+      remediationDecision: unknown;
+      [key: string]: unknown;
+    };
+    events: ApiEvent[];
+    [key: string]: unknown;
+  };
+
+  const name = uniqueName('E2E remediation decision');
+  await createProject(page, { name });
+
+  const runResponsePromise = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'POST' &&
+      /\/api\/projects\/[^/]+\/runs$/.test(response.url()),
+  );
+  await page.getByRole('button', { name: 'Create run' }).click();
+  const created = (await (await runResponsePromise).json()) as { run: { id: string } };
+  const runId = created.run.id;
+
+  const realDetail = (await page.evaluate(async (id: string) => {
+    const response = await fetch(`/api/runs/${id}`);
+    return response.json();
+  }, runId)) as RunDetailLike;
+
+  const exhaustedAt = '2026-12-21T00:00:00.000Z';
+  const nextSeq = Math.max(...realDetail.events.map((event) => event.seq), 0) + 1;
+  const exhaustionPayload = {
+    planVersion: realDetail.run.planVersion,
+    reason: 'Review remediation reached its 4-round limit',
+    issues: ['Reviewer task T-2 returned verdict fail'],
+    requiredChanges: ['Fix the failing acceptance test'],
+    failedReviews: [],
+    remediationRounds: 4,
+    maxRemediationRounds: 4,
+    humanConsultationRequired: true,
+    autoMergeAllowed: false,
+  };
+  const exhaustedDetail: RunDetailLike = {
+    ...realDetail,
+    run: {
+      ...realDetail.run,
+      status: 'waiting_for_user',
+      error: 'Human consultation required: Review remediation reached its 4-round limit',
+    },
+    events: [
+      ...realDetail.events,
+      {
+        seq: nextSeq,
+        runId,
+        type: 'run.remediation.exhausted',
+        agentId: null,
+        taskId: null,
+        payload: exhaustionPayload,
+        createdAt: exhaustedAt,
+      },
+    ],
+    remediationExhaustion: {
+      planVersion: realDetail.run.planVersion,
+      remediationRounds: 4,
+      maxRemediationRounds: 4,
+      requiredChanges: ['Fix the failing acceptance test'],
+      issues: ['Reviewer task T-2 returned verdict fail'],
+    },
+    effectiveIntegrationPolicy: 'auto-merge',
+  };
+
+  let decisionPayload: { reason?: string } | null = null;
+  let decidedDetail: RunDetailLike | null = null;
+
+  await page.route(`**/api/runs/${runId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill({ json: decidedDetail ?? exhaustedDetail });
+  });
+  await page.route(`**/api/runs/${runId}/remediation/proceed-without-auto-merge`, async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    decisionPayload = route.request().postDataJSON() as { reason?: string };
+    const reason = decisionPayload.reason ?? null;
+    const decidedAt = '2026-12-21T00:05:00.000Z';
+    decidedDetail = {
+      ...exhaustedDetail,
+      run: {
+        ...exhaustedDetail.run,
+        status: 'approved',
+        error: null,
+        remediationDecision: {
+          kind: 'proceed_without_auto_merge',
+          decidedBy: 'human',
+          reason,
+          decidedAt,
+        },
+      },
+      events: [
+        ...exhaustedDetail.events,
+        {
+          seq: nextSeq + 1,
+          runId,
+          type: 'run.remediation.proceeded_without_auto_merge',
+          agentId: null,
+          taskId: null,
+          payload: {
+            planVersion: realDetail.run.planVersion,
+            previousStatus: 'waiting_for_user',
+            nextStatus: 'approved',
+            decision: 'proceed_without_auto_merge',
+            decidedBy: 'human',
+            reason,
+            autoMergeAllowed: false,
+            integrationPolicy: 'review',
+            humanConsultationRequired: false,
+          },
+          createdAt: decidedAt,
+        },
+      ],
+      effectiveIntegrationPolicy: 'review',
+    };
+    return route.fulfill({ json: decidedDetail });
+  });
+
+  await page.reload();
+  await page.locator('.project-list__item').filter({ hasText: name }).click();
+
+  await expect(page.locator('.run-header h2')).toHaveText('Waiting for you');
+  await expect(page.locator('#remediation-decision-title')).toBeVisible();
+  await expect(page.locator('.remediation-decision')).toContainText('auto-merge disabled');
+  await expect(page.locator('.remediation-decision')).toContainText(
+    'Fix the failing acceptance test',
+  );
+
+  await page.getByLabel('Decision reason (optional)').fill('Review the branch manually');
+  await page.getByRole('button', { name: 'Proceed without auto-merge' }).click();
+
+  await expect(page.locator('.notice--success')).toContainText('Start execution when ready');
+  await expect(page.locator('.run-header h2')).toHaveText('Approved');
+  await expect(page.getByRole('button', { name: 'Start execution' })).toBeVisible();
+  await expect(page.getByText(/Proceeding without auto-merge/)).toContainText(
+    'Review the branch manually',
+  );
+  await expect(page.getByRole('button', { name: 'Proceed without auto-merge' })).toHaveCount(0);
+  expect(decisionPayload).toEqual({ reason: 'Review the branch manually' });
+});

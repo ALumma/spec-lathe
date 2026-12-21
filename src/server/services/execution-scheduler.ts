@@ -1,3 +1,4 @@
+import { effectiveIntegrationPolicy, isAutoMergeAllowed } from '../../shared/remediation';
 import type { RunTask } from '../../shared/types';
 import { AppError } from '../errors';
 import type { Store, SyntheticTaskInput } from '../persistence/store';
@@ -383,6 +384,12 @@ export class ExecutionScheduler {
 
     if (allSucceeded) {
       const gate = this.completionGate.evaluate(runId);
+      const plan = this.options.store.getPlan(runId);
+      const decision = run.remediationDecision;
+      const integrationPolicy = effectiveIntegrationPolicy(
+        plan?.integrationPolicy ?? 'review',
+        decision,
+      );
       if (gate.passed) {
         const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
           fromStatus: 'executing',
@@ -391,7 +398,32 @@ export class ExecutionScheduler {
         this.options.store.appendEvent({
           runId,
           type: 'run.execution_completed',
-          payload: { taskCount: tasks.length },
+          payload: {
+            taskCount: tasks.length,
+            integrationPolicy,
+            autoMergeAllowed: isAutoMergeAllowed(plan?.integrationPolicy ?? 'review', decision),
+          },
+        });
+        return false;
+      }
+      if (decision?.kind === 'proceed_without_auto_merge' && gate.failedReviews.length > 0) {
+        const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
+          fromStatus: 'executing',
+        });
+        if (!updated) return false;
+        this.options.store.appendEvent({
+          runId,
+          type: 'run.execution_completed',
+          payload: {
+            taskCount: tasks.length,
+            integrationPolicy,
+            autoMergeAllowed: false,
+            reviewRequired: true,
+            remediationDecision: decision,
+            outstandingIssues: gate.issues,
+            requiredChanges: gate.requiredChanges,
+            failedReviews: gate.failedReviews,
+          },
         });
         return false;
       }
@@ -610,6 +642,7 @@ export class ExecutionScheduler {
     });
     if (!updated) return;
     const payload = {
+      planVersion: this.options.store.getPlan(runId)?.version ?? null,
       reason,
       issues: gate.issues,
       requiredChanges: gate.requiredChanges,

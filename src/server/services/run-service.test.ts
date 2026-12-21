@@ -1,11 +1,12 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../../shared/plan';
 import type { RunWorkspace, RunWorktree } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
-import { Store } from '../persistence/store';
+import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
+import { ExecutionScheduler } from './execution-scheduler';
 import { RunService, type ExecutionStarter, type RunWorktreeProvisioner } from './run-service';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
@@ -211,6 +212,76 @@ describe('RunService repository credential gate', () => {
     const created = await target.createRun(project.id, { worker: 1, reviewer: 1 });
     await target.startRun(created.run.id);
     return created.run.id;
+  }
+
+  async function createExhaustedRun(
+    target: RunService = service,
+    options: { stop?: boolean; noiseEventsBeforeExhaustion?: number } = {},
+  ): Promise<string> {
+    const runId = await createPlanningRun(target);
+    target.submitPlan(runId, plan());
+    target.approvePlan(runId);
+    await target.startExecution(runId);
+
+    const tasks = store.listRunTasks(runId);
+    const reviewer = tasks.find((task) => task.role === 'reviewer')!;
+    const reviewerAgent = store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')!;
+    const attempt = store.createTaskAttempt({ taskId: reviewer.id, agentId: reviewerAgent.id });
+    store.finishTaskAttempt(attempt.id, {
+      status: 'succeeded',
+      usage: EMPTY_TASK_USAGE,
+      resultSummary: 'Reviewer returned fail after remediation exhaustion',
+      evidence: [],
+      error: null,
+    });
+    store.appendTaskEvidence({
+      taskId: reviewer.id,
+      taskAttemptId: attempt.id,
+      kind: 'review',
+      summary: 'Review verdict: fail',
+      payload: {
+        verdict: 'fail',
+        findings: ['The acceptance test still fails'],
+        requiredChanges: ['Fix the failing acceptance test'],
+      },
+    });
+    store.setRunAgentStatus(reviewerAgent.id, 'idle');
+    for (const task of tasks) {
+      store.setTaskStatus(task.id, 'succeeded');
+    }
+    store.setRunStatus(runId, 'waiting_for_user', {
+      fromStatus: 'executing',
+      error:
+        'Human consultation required: Review remediation reached its 4-round limit; Reviewer task T-2 returned verdict fail',
+    });
+    for (let index = 0; index < (options.noiseEventsBeforeExhaustion ?? 0); index += 1) {
+      store.appendEvent({ runId, type: 'test.noise', payload: { index } });
+    }
+    store.appendEvent({
+      runId,
+      type: 'run.remediation.exhausted',
+      payload: {
+        planVersion: 1,
+        reason: 'Review remediation reached its 4-round limit',
+        issues: ['Reviewer task T-2 returned verdict fail'],
+        requiredChanges: ['Fix the failing acceptance test'],
+        failedReviews: [
+          {
+            taskId: reviewer.id,
+            planTaskId: 'T-2',
+            remediationRound: 4,
+            findings: ['The acceptance test still fails'],
+            requiredChanges: ['Fix the failing acceptance test'],
+          },
+        ],
+        remediationRounds: 4,
+        maxRemediationRounds: 4,
+        humanConsultationRequired: true,
+        autoMergeAllowed: false,
+      },
+    });
+    if (options.stop) target.stopRun(runId);
+    return runId;
   }
 
   it('provisions a workspace before starting a run', async () => {
@@ -546,5 +617,199 @@ describe('RunService repository credential gate', () => {
 
     expect(second.reason).toBe('Updated reason');
     expect(second.createdAt).toBe(first.createdAt);
+  });
+
+  it('rejects proceeding without auto-merge before remediation is exhausted', async () => {
+    const runId = await createPlanningRun();
+    service.submitPlan(runId, plan());
+    service.approvePlan(runId);
+
+    expect(() => service.proceedWithoutAutoMerge(runId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_AWAITING_REMEDIATION_DECISION' }),
+    );
+
+    await service.startExecution(runId);
+    store.setRunStatus(runId, 'waiting_for_user', {
+      fromStatus: 'executing',
+      error: 'Execution paused because no runnable tasks remain',
+    });
+    expect(() => service.proceedWithoutAutoMerge(runId)).toThrow(
+      expect.objectContaining({ code: 'REMEDIATION_NOT_EXHAUSTED' }),
+    );
+  });
+
+  it('records an explicit human decision to proceed without auto-merge after exhaustion', async () => {
+    const runId = await createExhaustedRun();
+
+    const detail = service.proceedWithoutAutoMerge(runId, 'Review the branch manually');
+
+    expect(detail.run.status).toBe('approved');
+    expect(detail.run.error).toBeNull();
+    expect(detail.run.remediationDecision).toMatchObject({
+      kind: 'proceed_without_auto_merge',
+      decidedBy: 'human',
+      reason: 'Review the branch manually',
+    });
+    expect(detail.run.remediationDecision?.decidedAt).toBeTruthy();
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
+    expect(detail.remediationExhaustion).toMatchObject({
+      planVersion: 1,
+      remediationRounds: 4,
+      maxRemediationRounds: 4,
+      requiredChanges: ['Fix the failing acceptance test'],
+    });
+    const event = store
+      .listEvents(runId)
+      .find((entry) => entry.type === 'run.remediation.proceeded_without_auto_merge');
+    expect(event?.payload).toMatchObject({
+      planVersion: 1,
+      previousStatus: 'waiting_for_user',
+      nextStatus: 'approved',
+      decision: 'proceed_without_auto_merge',
+      decidedBy: 'human',
+      reason: 'Review the branch manually',
+      autoMergeAllowed: false,
+      integrationPolicy: 'review',
+      humanConsultationRequired: false,
+      requiredChanges: ['Fix the failing acceptance test'],
+      issues: ['Reviewer task T-2 returned verdict fail'],
+    });
+    expect(event?.payload).toMatchObject({
+      failedReviews: [
+        expect.objectContaining({
+          planTaskId: 'T-2',
+          requiredChanges: ['Fix the failing acceptance test'],
+        }),
+      ],
+    });
+
+    const repeated = service.proceedWithoutAutoMerge(runId, 'A different reason');
+    expect(repeated.run.remediationDecision?.reason).toBe('Review the branch manually');
+    expect(
+      store
+        .listEvents(runId)
+        .filter((entry) => entry.type === 'run.remediation.proceeded_without_auto_merge'),
+    ).toHaveLength(1);
+  });
+
+  it('records the decision while stopped without resuming the run', async () => {
+    const runId = await createExhaustedRun(service, { stop: true });
+
+    const detail = service.proceedWithoutAutoMerge(runId);
+
+    expect(detail.run.status).toBe('stopped');
+    expect(detail.run.error).toBeNull();
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
+    expect(detail.run.remediationDecision).toMatchObject({
+      kind: 'proceed_without_auto_merge',
+      reason: null,
+    });
+    expect(service.resumeRun(runId).status).toBe('approved');
+  });
+
+  it('does not revive a run stopped between the status read and the decision update', async () => {
+    const runId = await createExhaustedRun();
+    const original = store.recordRemediationDecision.bind(store);
+    const spy = vi.spyOn(store, 'recordRemediationDecision').mockImplementation((input) => {
+      store.stopRun(runId);
+      return original(input);
+    });
+
+    try {
+      const detail = service.proceedWithoutAutoMerge(runId, 'Review manually');
+
+      expect(detail.run.status).toBe('stopped');
+      expect(detail.run.error).toBeNull();
+      const event = store.findLatestRunEvent(runId, 'run.remediation.proceeded_without_auto_merge');
+      expect(event?.payload).toMatchObject({
+        previousStatus: 'stopped',
+        nextStatus: 'stopped',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rolls back the decision when its audit event cannot be recorded', async () => {
+    const runId = await createExhaustedRun();
+    db.exec(`
+      CREATE TRIGGER fail_remediation_event
+      BEFORE INSERT ON events
+      WHEN NEW.type = 'run.remediation.proceeded_without_auto_merge'
+      BEGIN
+        SELECT RAISE(ABORT, 'event insert failed');
+      END;
+    `);
+
+    expect(() => service.proceedWithoutAutoMerge(runId, 'Review manually')).toThrow(
+      /event insert failed/,
+    );
+
+    const run = store.getRun(runId);
+    expect(run?.status).toBe('waiting_for_user');
+    expect(run?.remediationDecision).toBeNull();
+    expect(run?.error).toContain('Human consultation required');
+    expect(
+      store.findLatestRunEvent(runId, 'run.remediation.proceeded_without_auto_merge'),
+    ).toBeNull();
+  });
+
+  it('finds remediation exhaustion beyond the paginated event feed', async () => {
+    const runId = await createExhaustedRun(service, { noiseEventsBeforeExhaustion: 1_050 });
+
+    const detail = service.getRunDetail(runId);
+    expect(detail.events).toHaveLength(1_000);
+    expect(detail.remediationExhaustion).toMatchObject({
+      remediationRounds: 4,
+      requiredChanges: ['Fix the failing acceptance test'],
+    });
+
+    const decided = service.proceedWithoutAutoMerge(runId);
+    expect(decided.run.status).toBe('approved');
+  });
+
+  it('completes without auto-merge when execution starts after the decision', async () => {
+    const runId = await createExhaustedRun();
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime: {
+        runTask: async () => {
+          throw new Error('No task should run after remediation exhaustion');
+        },
+      },
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+    let scheduled: Promise<void> | null = null;
+    const withScheduler = new RunService(store, agentsDir, 8, undefined, undefined, {
+      start: (id) => {
+        scheduled = scheduler.run(id);
+      },
+    });
+
+    const decided = withScheduler.proceedWithoutAutoMerge(runId, 'Review the branch manually');
+    expect(decided.run.status).toBe('approved');
+    expect(decided.effectiveIntegrationPolicy).toBe('review');
+    await withScheduler.startExecution(runId);
+    expect(scheduled).not.toBeNull();
+    await scheduled!;
+
+    const detail = withScheduler.getRunDetail(runId);
+    expect(detail.run.status).toBe('waiting_for_user');
+    expect(detail.run.error).toBeNull();
+    expect(detail.run.remediationDecision).toMatchObject({
+      kind: 'proceed_without_auto_merge',
+      reason: 'Review the branch manually',
+    });
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
+    const completed = detail.events.findLast((event) => event.type === 'run.execution_completed');
+    expect(completed?.payload).toMatchObject({
+      integrationPolicy: 'review',
+      autoMergeAllowed: false,
+      reviewRequired: true,
+    });
+    expect(
+      detail.events.filter((event) => event.type === 'run.remediation.exhausted'),
+    ).toHaveLength(1);
   });
 });

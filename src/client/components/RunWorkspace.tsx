@@ -6,6 +6,7 @@ import { BlockingQuestionsPanel } from './BlockingQuestionsPanel';
 import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
+import { RemediationDecisionPanel } from './RemediationDecisionPanel';
 import { StatusBadge } from './StatusBadge';
 
 interface RunWorkspaceProps {
@@ -23,6 +24,7 @@ interface RunWorkspaceProps {
   onImportPlan: (plan: PlanContent) => Promise<void> | void;
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onOverrideQuestions: (reason: string) => Promise<void>;
+  onProceedWithoutAutoMerge: (reason: string) => Promise<void>;
 }
 
 const ACTIVE_STATUSES = new Set([
@@ -49,6 +51,7 @@ export function RunWorkspace({
   onImportPlan,
   onAnswerQuestion,
   onOverrideQuestions,
+  onProceedWithoutAutoMerge,
 }: RunWorkspaceProps) {
   const {
     run,
@@ -60,6 +63,7 @@ export function RunWorkspace({
     questionAnswers,
     questionOverride,
     unresolvedQuestionIds,
+    remediationExhaustion,
   } = detail;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
@@ -206,6 +210,16 @@ export function RunWorkspace({
         />
       ) : null}
 
+      {remediationExhaustion ? (
+        <RemediationDecisionPanel
+          exhaustion={remediationExhaustion}
+          decision={run.remediationDecision}
+          canDecide={['waiting_for_user', 'stopped'].includes(run.status)}
+          busy={busy !== null}
+          onProceed={onProceedWithoutAutoMerge}
+        />
+      ) : null}
+
       <div className="workspace-grid">
         <section className="panel graph-panel" aria-labelledby="graph-title">
           <div className="section-heading">
@@ -261,6 +275,7 @@ export function RunWorkspace({
       {plan ? (
         <PlanReview
           plan={plan}
+          effectiveIntegrationPolicy={detail.effectiveIntegrationPolicy ?? plan.integrationPolicy}
           canApprove={run.status === 'plan_review'}
           busy={busy === 'approve'}
           onApprove={onApprove}
