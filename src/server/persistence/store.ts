@@ -900,18 +900,17 @@ export class Store {
 
   /**
    * Records a durable human decision for a run stopped for human consultation
-   * after remediation exhaustion. The decision, optional status transition,
-   * and audit event are committed atomically. The update is compare-and-set so
-   * concurrent decisions cannot overwrite the first choice or revive a run
-   * that moved on.
+   * after remediation exhaustion. The decision, conditional status transition,
+   * and audit event are committed atomically. The transition is evaluated
+   * against the row's current status so a concurrent stop is never revived,
+   * and the audit event records the actual statuses in the same transaction.
    */
   recordRemediationDecision(input: {
     runId: string;
     decision: RemediationDecision;
-    transitionTo: RunStatus | null;
     event: {
       type: string;
-      payload: unknown;
+      payload: Record<string, unknown>;
     };
   }): { run: Run; event: RunEvent } | null {
     const timestamp = now();
@@ -919,17 +918,27 @@ export class Store {
       const result = this.db
         .prepare(
           `UPDATE runs
-           SET remediation_decision_json = ?, status = COALESCE(?, status),
+           SET remediation_decision_json = ?,
+               status = CASE WHEN status = 'waiting_for_user' THEN 'approved' ELSE status END,
                error = NULL, updated_at = ?
            WHERE id = ? AND remediation_decision_json IS NULL
              AND status IN ('waiting_for_user', 'stopped')`,
         )
-        .run(JSON.stringify(input.decision), input.transitionTo, timestamp, input.runId);
+        .run(JSON.stringify(input.decision), timestamp, input.runId);
       if (result.changes === 0) return null;
+      const row = this.db.prepare('SELECT status FROM runs WHERE id = ?').get(input.runId) as
+        { status: RunStatus } | undefined;
+      if (!row) throw new Error('Run not found after remediation decision');
+      const nextStatus = row.status;
+      const previousStatus: RunStatus = nextStatus === 'approved' ? 'waiting_for_user' : nextStatus;
       const event = this.appendEvent({
         runId: input.runId,
         type: input.event.type,
-        payload: input.event.payload,
+        payload: {
+          ...input.event.payload,
+          previousStatus,
+          nextStatus,
+        },
       });
       return { event };
     })();

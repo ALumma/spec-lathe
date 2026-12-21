@@ -505,7 +505,6 @@ export class RunService {
       reason,
       decidedAt: new Date().toISOString(),
     };
-    const transitionTo = run.status === 'waiting_for_user' ? 'approved' : null;
     const integrationPolicy = effectiveIntegrationPolicy(
       plan?.integrationPolicy ?? 'review',
       decision,
@@ -513,7 +512,6 @@ export class RunService {
     const recorded = this.store.recordRemediationDecision({
       runId,
       decision,
-      transitionTo,
       event: {
         type: 'run.remediation.proceeded_without_auto_merge',
         payload: {
@@ -522,8 +520,6 @@ export class RunService {
           decidedBy: decision.decidedBy,
           reason: decision.reason,
           decidedAt: decision.decidedAt,
-          previousStatus: run.status,
-          nextStatus: transitionTo ?? run.status,
           autoMergeAllowed: false,
           integrationPolicy,
           humanConsultationRequired: false,

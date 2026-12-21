@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../../shared/plan';
 import type { RunWorkspace, RunWorktree } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
@@ -705,6 +705,29 @@ describe('RunService repository credential gate', () => {
       reason: null,
     });
     expect(service.resumeRun(runId).status).toBe('approved');
+  });
+
+  it('does not revive a run stopped between the status read and the decision update', async () => {
+    const runId = await createExhaustedRun();
+    const original = store.recordRemediationDecision.bind(store);
+    const spy = vi.spyOn(store, 'recordRemediationDecision').mockImplementation((input) => {
+      store.stopRun(runId);
+      return original(input);
+    });
+
+    try {
+      const detail = service.proceedWithoutAutoMerge(runId, 'Review manually');
+
+      expect(detail.run.status).toBe('stopped');
+      expect(detail.run.error).toBeNull();
+      const event = store.findLatestRunEvent(runId, 'run.remediation.proceeded_without_auto_merge');
+      expect(event?.payload).toMatchObject({
+        previousStatus: 'stopped',
+        nextStatus: 'stopped',
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('rolls back the decision when its audit event cannot be recorded', async () => {

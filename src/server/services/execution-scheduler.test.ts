@@ -634,7 +634,6 @@ describe('ExecutionScheduler', () => {
     const decided = store.recordRemediationDecision({
       runId,
       decision,
-      transitionTo: null,
       event: {
         type: 'run.remediation.proceeded_without_auto_merge',
         payload: {
@@ -644,6 +643,7 @@ describe('ExecutionScheduler', () => {
         },
       },
     });
+    expect(decided?.run.status).toBe('approved');
     expect(decided?.run.remediationDecision).toMatchObject({
       kind: 'proceed_without_auto_merge',
       decidedBy: 'human',
@@ -651,9 +651,13 @@ describe('ExecutionScheduler', () => {
     });
     expect(decided?.run.error).toBeNull();
     expect(decided?.event.type).toBe('run.remediation.proceeded_without_auto_merge');
+    expect(decided?.event.payload).toMatchObject({
+      previousStatus: 'waiting_for_user',
+      nextStatus: 'approved',
+    });
 
     // Simulate the run being restarted after the decision was recorded.
-    store.setRunStatus(runId, 'executing', { fromStatus: 'waiting_for_user' });
+    store.setRunStatus(runId, 'executing', { fromStatus: 'approved' });
     await scheduler.run(runId);
 
     const run = store.getRun(runId);
