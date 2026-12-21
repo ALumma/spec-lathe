@@ -34,7 +34,7 @@ import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../..
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 import { conflict } from '../errors';
-import type { RemediationDecision, RemediationDecisionKind } from '../../shared/remediation';
+import type { RemediationDecision } from '../../shared/remediation';
 
 interface ProjectRow {
   id: string;
@@ -900,32 +900,43 @@ export class Store {
 
   /**
    * Records a durable human decision for a run stopped for human consultation
-   * after remediation exhaustion. The update is compare-and-set so concurrent
-   * decisions cannot overwrite the first choice or revive a run that moved on.
+   * after remediation exhaustion. The decision, optional status transition,
+   * and audit event are committed atomically. The update is compare-and-set so
+   * concurrent decisions cannot overwrite the first choice or revive a run
+   * that moved on.
    */
   recordRemediationDecision(input: {
     runId: string;
-    kind: RemediationDecisionKind;
-    decidedBy: 'human';
-    reason: string | null;
-  }): Run | null {
-    const timestamp = now();
-    const decision: RemediationDecision = {
-      kind: input.kind,
-      decidedBy: input.decidedBy,
-      reason: input.reason,
-      decidedAt: timestamp,
+    decision: RemediationDecision;
+    transitionTo: RunStatus | null;
+    event: {
+      type: string;
+      payload: unknown;
     };
-    const result = this.db
-      .prepare(
-        `UPDATE runs
-         SET remediation_decision_json = ?, error = NULL, updated_at = ?
-         WHERE id = ? AND remediation_decision_json IS NULL
-           AND status IN ('waiting_for_user', 'stopped')`,
-      )
-      .run(JSON.stringify(decision), timestamp, input.runId);
-    if (result.changes === 0) return null;
-    return this.getRun(input.runId);
+  }): { run: Run; event: RunEvent } | null {
+    const timestamp = now();
+    const recorded = this.db.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE runs
+           SET remediation_decision_json = ?, status = COALESCE(?, status),
+               error = NULL, updated_at = ?
+           WHERE id = ? AND remediation_decision_json IS NULL
+             AND status IN ('waiting_for_user', 'stopped')`,
+        )
+        .run(JSON.stringify(input.decision), input.transitionTo, timestamp, input.runId);
+      if (result.changes === 0) return null;
+      const event = this.appendEvent({
+        runId: input.runId,
+        type: input.event.type,
+        payload: input.event.payload,
+      });
+      return { event };
+    })();
+    if (!recorded) return null;
+    const run = this.getRun(input.runId);
+    if (!run) throw new Error('Run not found after remediation decision');
+    return { run, event: recorded.event };
   }
 
   /**
@@ -1712,6 +1723,29 @@ export class Store {
       .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
       .all(runId, afterSeq, safeLimit) as EventRow[];
     return rows.map(mapEvent);
+  }
+
+  /**
+   * Returns the latest event of a type for a run without relying on the
+   * paginated event feed. When planVersion is provided, legacy events without
+   * a planVersion field also match because they predate plan-scoped events.
+   */
+  findLatestRunEvent(runId: string, type: string, planVersion?: number | null): RunEvent | null {
+    const row =
+      planVersion === undefined || planVersion === null
+        ? (this.db
+            .prepare('SELECT * FROM events WHERE run_id = ? AND type = ? ORDER BY seq DESC LIMIT 1')
+            .get(runId, type) as EventRow | undefined)
+        : (this.db
+            .prepare(
+              `SELECT * FROM events
+               WHERE run_id = ? AND type = ?
+                 AND (json_extract(payload_json, '$.planVersion') IS NULL
+                      OR json_extract(payload_json, '$.planVersion') = ?)
+               ORDER BY seq DESC LIMIT 1`,
+            )
+            .get(runId, type, planVersion) as EventRow | undefined);
+    return row ? mapEvent(row) : null;
   }
 
   close(): void {

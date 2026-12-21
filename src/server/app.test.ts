@@ -772,6 +772,7 @@ describe('control-plane API', () => {
           remediationRounds: 4,
           requiredChanges: ['Fix the failing acceptance test'],
         },
+        effectiveIntegrationPolicy: 'auto-merge',
       });
 
       const decided = await target.inject({
@@ -780,13 +781,16 @@ describe('control-plane API', () => {
         payload: { reason: 'Review the branch manually' },
       });
       expect(decided.statusCode).toBe(200);
-      expect(decided.json().run).toMatchObject({
-        status: 'waiting_for_user',
-        error: null,
-        remediationDecision: {
-          kind: 'proceed_without_auto_merge',
-          decidedBy: 'human',
-          reason: 'Review the branch manually',
+      expect(decided.json()).toMatchObject({
+        effectiveIntegrationPolicy: 'review',
+        run: {
+          status: 'approved',
+          error: null,
+          remediationDecision: {
+            kind: 'proceed_without_auto_merge',
+            decidedBy: 'human',
+            reason: 'Review the branch manually',
+          },
         },
       });
       const decisionEvent = decided
@@ -796,6 +800,8 @@ describe('control-plane API', () => {
             event.type === 'run.remediation.proceeded_without_auto_merge',
         );
       expect(decisionEvent?.payload).toMatchObject({
+        previousStatus: 'waiting_for_user',
+        nextStatus: 'approved',
         decision: 'proceed_without_auto_merge',
         decidedBy: 'human',
         autoMergeAllowed: false,

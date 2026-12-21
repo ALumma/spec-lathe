@@ -625,18 +625,32 @@ describe('ExecutionScheduler', () => {
     const callCountAtExhaustion = runtime.calls.length;
     const taskCountAtExhaustion = store.listRunTasks(runId).length;
 
+    const decision = {
+      kind: 'proceed_without_auto_merge' as const,
+      decidedBy: 'human' as const,
+      reason: 'Review the branch manually',
+      decidedAt: new Date().toISOString(),
+    };
     const decided = store.recordRemediationDecision({
       runId,
+      decision,
+      transitionTo: null,
+      event: {
+        type: 'run.remediation.proceeded_without_auto_merge',
+        payload: {
+          decision: decision.kind,
+          decidedBy: decision.decidedBy,
+          reason: decision.reason,
+        },
+      },
+    });
+    expect(decided?.run.remediationDecision).toMatchObject({
       kind: 'proceed_without_auto_merge',
       decidedBy: 'human',
       reason: 'Review the branch manually',
     });
-    expect(decided?.remediationDecision).toMatchObject({
-      kind: 'proceed_without_auto_merge',
-      decidedBy: 'human',
-      reason: 'Review the branch manually',
-    });
-    expect(decided?.error).toBeNull();
+    expect(decided?.run.error).toBeNull();
+    expect(decided?.event.type).toBe('run.remediation.proceeded_without_auto_merge');
 
     // Simulate the run being restarted after the decision was recorded.
     store.setRunStatus(runId, 'executing', { fromStatus: 'waiting_for_user' });

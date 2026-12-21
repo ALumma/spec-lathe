@@ -275,6 +275,7 @@ export function RunWorkspace({
       {plan ? (
         <PlanReview
           plan={plan}
+          effectiveIntegrationPolicy={detail.effectiveIntegrationPolicy ?? plan.integrationPolicy}
           canApprove={run.status === 'plan_review'}
           busy={busy === 'approve'}
           onApprove={onApprove}

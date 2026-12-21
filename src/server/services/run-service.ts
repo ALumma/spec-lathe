@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
 import { materializePlan, validatePlanContent } from '../../shared/plan';
-import { effectiveIntegrationPolicy } from '../../shared/remediation';
+import { effectiveIntegrationPolicy, type RemediationDecision } from '../../shared/remediation';
 import { isActiveRunStatus, type RunStatus } from '../../shared/status';
 import type {
   AgentTemplateSummary,
@@ -209,7 +209,10 @@ export class RunService {
     const plan = this.store.getPlan(runId);
     const questionState = this.questionState(runId, plan);
     const events = this.store.listEvents(runId);
-    const remediationExhaustion = findRemediationExhaustion(events, plan?.version ?? null);
+    const remediationExhaustion = parseRemediationExhaustion(
+      this.store.findLatestRunEvent(runId, 'run.remediation.exhausted', plan?.version ?? null),
+      plan?.version ?? null,
+    );
     return {
       run,
       roster: this.store.listRunAgents(runId),
@@ -223,6 +226,9 @@ export class RunService {
       questionOverride: questionState.override,
       unresolvedQuestionIds: questionState.unresolvedQuestionIds,
       remediationExhaustion,
+      effectiveIntegrationPolicy: plan
+        ? effectiveIntegrationPolicy(plan.integrationPolicy, run.remediationDecision)
+        : null,
     };
   }
 
@@ -480,8 +486,8 @@ export class RunService {
       );
     }
     const plan = this.store.getPlan(runId);
-    const exhaustion = findRemediationExhaustion(
-      this.store.listEvents(runId),
+    const exhaustion = parseRemediationExhaustion(
+      this.store.findLatestRunEvent(runId, 'run.remediation.exhausted', plan?.version ?? null),
       plan?.version ?? null,
     );
     if (!exhaustion) {
@@ -493,13 +499,41 @@ export class RunService {
 
     const reason = rawReason?.trim() || null;
     const gate = new CompletionGate(this.store).evaluate(runId);
-    const updated = this.store.recordRemediationDecision({
-      runId,
+    const decision: RemediationDecision = {
       kind: 'proceed_without_auto_merge',
       decidedBy: 'human',
       reason,
+      decidedAt: new Date().toISOString(),
+    };
+    const transitionTo = run.status === 'waiting_for_user' ? 'approved' : null;
+    const integrationPolicy = effectiveIntegrationPolicy(
+      plan?.integrationPolicy ?? 'review',
+      decision,
+    );
+    const recorded = this.store.recordRemediationDecision({
+      runId,
+      decision,
+      transitionTo,
+      event: {
+        type: 'run.remediation.proceeded_without_auto_merge',
+        payload: {
+          planVersion: plan?.version ?? null,
+          decision: decision.kind,
+          decidedBy: decision.decidedBy,
+          reason: decision.reason,
+          decidedAt: decision.decidedAt,
+          previousStatus: run.status,
+          nextStatus: transitionTo ?? run.status,
+          autoMergeAllowed: false,
+          integrationPolicy,
+          humanConsultationRequired: false,
+          failedReviews: gate.failedReviews,
+          requiredChanges: gate.requiredChanges,
+          issues: gate.issues,
+        },
+      },
     });
-    if (!updated) {
+    if (!recorded) {
       const latest = this.requireRun(runId);
       if (latest.remediationDecision?.kind === 'proceed_without_auto_merge') {
         return this.getRunDetail(runId);
@@ -509,28 +543,6 @@ export class RunService {
         `Run ${runId} changed while recording the remediation decision`,
       );
     }
-    const decision = updated.remediationDecision;
-    if (!decision) throw new Error('Remediation decision was not persisted');
-    const integrationPolicy = effectiveIntegrationPolicy(
-      plan?.integrationPolicy ?? 'auto-merge',
-      decision,
-    );
-    this.store.appendEvent({
-      runId,
-      type: 'run.remediation.proceeded_without_auto_merge',
-      payload: {
-        planVersion: plan?.version ?? null,
-        decision: decision.kind,
-        decidedBy: decision.decidedBy,
-        reason: decision.reason,
-        autoMergeAllowed: false,
-        integrationPolicy,
-        humanConsultationRequired: false,
-        failedReviews: gate.failedReviews,
-        requiredChanges: gate.requiredChanges,
-        issues: gate.issues,
-      },
-    });
     return this.getRunDetail(runId);
   }
 
@@ -695,37 +707,32 @@ export class RunService {
   }
 }
 
-function findRemediationExhaustion(
-  events: RunEvent[],
+function parseRemediationExhaustion(
+  event: RunEvent | null,
   planVersion: number | null,
 ): RemediationExhaustion | null {
-  for (const event of [...events].reverse()) {
-    if (event.type !== 'run.remediation.exhausted') continue;
-    const payload =
-      typeof event.payload === 'object' && event.payload !== null
-        ? (event.payload as Record<string, unknown>)
-        : {};
-    const eventPlanVersion = typeof payload.planVersion === 'number' ? payload.planVersion : null;
-    if (eventPlanVersion !== null && planVersion !== null && eventPlanVersion !== planVersion) {
-      continue;
-    }
-    const strings = (value: unknown): string[] =>
-      Array.isArray(value)
-        ? value.filter((entry): entry is string => typeof entry === 'string')
-        : [];
-    return {
-      planVersion: eventPlanVersion,
-      remediationRounds:
-        typeof payload.remediationRounds === 'number' ? payload.remediationRounds : 0,
-      maxRemediationRounds:
-        typeof payload.maxRemediationRounds === 'number'
-          ? payload.maxRemediationRounds
-          : MAX_REVIEW_REMEDIATION_ROUNDS,
-      requiredChanges: strings(payload.requiredChanges),
-      issues: strings(payload.issues),
-    };
+  if (!event) return null;
+  const payload =
+    typeof event.payload === 'object' && event.payload !== null
+      ? (event.payload as Record<string, unknown>)
+      : {};
+  const eventPlanVersion = typeof payload.planVersion === 'number' ? payload.planVersion : null;
+  if (eventPlanVersion !== null && planVersion !== null && eventPlanVersion !== planVersion) {
+    return null;
   }
-  return null;
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+  return {
+    planVersion: eventPlanVersion,
+    remediationRounds:
+      typeof payload.remediationRounds === 'number' ? payload.remediationRounds : 0,
+    maxRemediationRounds:
+      typeof payload.maxRemediationRounds === 'number'
+        ? payload.maxRemediationRounds
+        : MAX_REVIEW_REMEDIATION_ROUNDS,
+    requiredChanges: strings(payload.requiredChanges),
+    issues: strings(payload.issues),
+  };
 }
 
 // Re-exported for convenience in route and future planner code.

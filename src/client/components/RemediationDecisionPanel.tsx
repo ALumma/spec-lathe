@@ -33,7 +33,8 @@ export function RemediationDecisionPanel({
         <p className="notice notice--info">
           Proceeding without auto-merge
           {decision.reason ? `: ${decision.reason}` : '.'} Failed reviews remain on record; this run
-          requires human review and cannot merge automatically.
+          requires human review and cannot merge automatically. Resume or start execution when ready
+          to continue without auto-merge.
         </p>
       ) : (
         <>

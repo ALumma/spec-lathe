@@ -398,7 +398,11 @@ export default function App() {
       setRunDetail(detail);
       replaceRun(detail.run);
       setNotice(
-        'Recorded: proceed without auto-merge. Automatic merging is disabled and human review is required.',
+        detail.run.status === 'approved'
+          ? 'Recorded: proceed without auto-merge. Start execution when ready; automatic merging is disabled.'
+          : detail.run.status === 'stopped'
+            ? 'Recorded: proceed without auto-merge. Resume the run when ready; automatic merging is disabled.'
+            : 'Recorded: proceed without auto-merge. Automatic merging is disabled and human review is required.',
       );
     } catch (caught) {
       setError(formatError(caught));

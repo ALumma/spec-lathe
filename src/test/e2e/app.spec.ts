@@ -317,6 +317,7 @@ test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({
       requiredChanges: ['Fix the failing acceptance test'],
       issues: ['Reviewer task T-2 returned verdict fail'],
     },
+    effectiveIntegrationPolicy: 'auto-merge',
   };
 
   let decisionPayload: { reason?: string } | null = null;
@@ -335,6 +336,7 @@ test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({
       ...exhaustedDetail,
       run: {
         ...exhaustedDetail.run,
+        status: 'approved',
         error: null,
         remediationDecision: {
           kind: 'proceed_without_auto_merge',
@@ -353,6 +355,8 @@ test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({
           taskId: null,
           payload: {
             planVersion: realDetail.run.planVersion,
+            previousStatus: 'waiting_for_user',
+            nextStatus: 'approved',
             decision: 'proceed_without_auto_merge',
             decidedBy: 'human',
             reason,
@@ -363,6 +367,7 @@ test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({
           createdAt: decidedAt,
         },
       ],
+      effectiveIntegrationPolicy: 'review',
     };
     return route.fulfill({ json: decidedDetail });
   });
@@ -380,7 +385,9 @@ test('post-exhaustion no-auto-merge decision is an explicit UI choice', async ({
   await page.getByLabel('Decision reason (optional)').fill('Review the branch manually');
   await page.getByRole('button', { name: 'Proceed without auto-merge' }).click();
 
-  await expect(page.locator('.notice--success')).toContainText('proceed without auto-merge');
+  await expect(page.locator('.notice--success')).toContainText('Start execution when ready');
+  await expect(page.locator('.run-header h2')).toHaveText('Approved');
+  await expect(page.getByRole('button', { name: 'Start execution' })).toBeVisible();
   await expect(page.getByText(/Proceeding without auto-merge/)).toContainText(
     'Review the branch manually',
   );

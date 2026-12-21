@@ -216,7 +216,7 @@ describe('RunService repository credential gate', () => {
 
   async function createExhaustedRun(
     target: RunService = service,
-    options: { stop?: boolean } = {},
+    options: { stop?: boolean; noiseEventsBeforeExhaustion?: number } = {},
   ): Promise<string> {
     const runId = await createPlanningRun(target);
     target.submitPlan(runId, plan());
@@ -254,6 +254,9 @@ describe('RunService repository credential gate', () => {
       error:
         'Human consultation required: Review remediation reached its 4-round limit; Reviewer task T-2 returned verdict fail',
     });
+    for (let index = 0; index < (options.noiseEventsBeforeExhaustion ?? 0); index += 1) {
+      store.appendEvent({ runId, type: 'test.noise', payload: { index } });
+    }
     store.appendEvent({
       runId,
       type: 'run.remediation.exhausted',
@@ -640,7 +643,7 @@ describe('RunService repository credential gate', () => {
 
     const detail = service.proceedWithoutAutoMerge(runId, 'Review the branch manually');
 
-    expect(detail.run.status).toBe('waiting_for_user');
+    expect(detail.run.status).toBe('approved');
     expect(detail.run.error).toBeNull();
     expect(detail.run.remediationDecision).toMatchObject({
       kind: 'proceed_without_auto_merge',
@@ -648,6 +651,7 @@ describe('RunService repository credential gate', () => {
       reason: 'Review the branch manually',
     });
     expect(detail.run.remediationDecision?.decidedAt).toBeTruthy();
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
     expect(detail.remediationExhaustion).toMatchObject({
       planVersion: 1,
       remediationRounds: 4,
@@ -659,6 +663,8 @@ describe('RunService repository credential gate', () => {
       .find((entry) => entry.type === 'run.remediation.proceeded_without_auto_merge');
     expect(event?.payload).toMatchObject({
       planVersion: 1,
+      previousStatus: 'waiting_for_user',
+      nextStatus: 'approved',
       decision: 'proceed_without_auto_merge',
       decidedBy: 'human',
       reason: 'Review the branch manually',
@@ -693,13 +699,53 @@ describe('RunService repository credential gate', () => {
 
     expect(detail.run.status).toBe('stopped');
     expect(detail.run.error).toBeNull();
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
     expect(detail.run.remediationDecision).toMatchObject({
       kind: 'proceed_without_auto_merge',
       reason: null,
     });
+    expect(service.resumeRun(runId).status).toBe('approved');
   });
 
-  it('completes without auto-merge after the stop, resume, and execution-start sequence', async () => {
+  it('rolls back the decision when its audit event cannot be recorded', async () => {
+    const runId = await createExhaustedRun();
+    db.exec(`
+      CREATE TRIGGER fail_remediation_event
+      BEFORE INSERT ON events
+      WHEN NEW.type = 'run.remediation.proceeded_without_auto_merge'
+      BEGIN
+        SELECT RAISE(ABORT, 'event insert failed');
+      END;
+    `);
+
+    expect(() => service.proceedWithoutAutoMerge(runId, 'Review manually')).toThrow(
+      /event insert failed/,
+    );
+
+    const run = store.getRun(runId);
+    expect(run?.status).toBe('waiting_for_user');
+    expect(run?.remediationDecision).toBeNull();
+    expect(run?.error).toContain('Human consultation required');
+    expect(
+      store.findLatestRunEvent(runId, 'run.remediation.proceeded_without_auto_merge'),
+    ).toBeNull();
+  });
+
+  it('finds remediation exhaustion beyond the paginated event feed', async () => {
+    const runId = await createExhaustedRun(service, { noiseEventsBeforeExhaustion: 1_050 });
+
+    const detail = service.getRunDetail(runId);
+    expect(detail.events).toHaveLength(1_000);
+    expect(detail.remediationExhaustion).toMatchObject({
+      remediationRounds: 4,
+      requiredChanges: ['Fix the failing acceptance test'],
+    });
+
+    const decided = service.proceedWithoutAutoMerge(runId);
+    expect(decided.run.status).toBe('approved');
+  });
+
+  it('completes without auto-merge when execution starts after the decision', async () => {
     const runId = await createExhaustedRun();
     const scheduler = new ExecutionScheduler({
       store,
@@ -718,9 +764,9 @@ describe('RunService repository credential gate', () => {
       },
     });
 
-    withScheduler.proceedWithoutAutoMerge(runId, 'Review the branch manually');
-    expect(withScheduler.stopRun(runId).status).toBe('stopped');
-    expect(withScheduler.resumeRun(runId).status).toBe('approved');
+    const decided = withScheduler.proceedWithoutAutoMerge(runId, 'Review the branch manually');
+    expect(decided.run.status).toBe('approved');
+    expect(decided.effectiveIntegrationPolicy).toBe('review');
     await withScheduler.startExecution(runId);
     expect(scheduled).not.toBeNull();
     await scheduled!;
@@ -732,6 +778,7 @@ describe('RunService repository credential gate', () => {
       kind: 'proceed_without_auto_merge',
       reason: 'Review the branch manually',
     });
+    expect(detail.effectiveIntegrationPolicy).toBe('review');
     const completed = detail.events.findLast((event) => event.type === 'run.execution_completed');
     expect(completed?.payload).toMatchObject({
       integrationPolicy: 'review',

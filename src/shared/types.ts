@@ -1,5 +1,5 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
-import type { Plan, PlanQuestion } from './plan';
+import type { IntegrationPolicy, Plan, PlanQuestion } from './plan';
 import type { RemediationDecision } from './remediation';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
 
@@ -267,6 +267,7 @@ export interface RunDetail {
   questionOverride: QuestionOverride | null;
   unresolvedQuestionIds: string[];
   remediationExhaustion: RemediationExhaustion | null;
+  effectiveIntegrationPolicy: IntegrationPolicy | null;
 }
 
 export interface RunEvent {
