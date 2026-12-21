@@ -149,6 +149,55 @@ describe('RunWorkspaceService', () => {
     expect(vm.calls[0]?.command).toContain(`${WORKSPACE_ROOT}/.spec-lathe/known_hosts/github`);
   });
 
+  it('uses the PAT askpass helper and HTTPS remote for a verified PAT project', async () => {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'PAT project',
+      prdMarkdown: '# PRD',
+      prdHash: 'hash',
+      repoUrl: 'git@github.com:example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'write',
+      credentialRef: null,
+    });
+    const credential = store.upsertRepoCredential({
+      projectId: project.id,
+      kind: 'pat',
+      accessLevel: 'write',
+      vmKeyPath: `${WORKSPACE_ROOT}/.spec-lathe/credentials/${project.id}/github_token`,
+      publicKey: '',
+      status: 'verified',
+      pullRequestAccess: 'verified',
+    });
+    store.setProjectCredentialRef(project.id, credential.id);
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: {
+        repository: {
+          repoUrl: project.repoUrl,
+          baseBranch: project.baseBranch,
+          repoAccess: project.repoAccess,
+          credentialRef: credential.id,
+        },
+      },
+      roster: [],
+    });
+    vm.results.push({ stdout: `${BASE_COMMIT}\n`, stderr: '', exitCode: 0 });
+
+    await service.provision(run.id);
+
+    const command = vm.calls[0]?.command;
+    expect(command).toContain('GIT_ASKPASS=');
+    expect(command).toContain('GIT_ASKPASS_REQUIRE=force');
+    expect(command).toContain(
+      `${WORKSPACE_ROOT}/.spec-lathe/credentials/${project.id}/git-askpass.sh`,
+    );
+    expect(command).toContain("'https://github.com/example/spec-lathe.git'");
+    expect(command).not.toContain('GIT_SSH_COMMAND=');
+    expect(command).not.toContain('github_token');
+  });
+
   it('requires a verified credential for a write workspace', async () => {
     const project = store.createProject({
       id: randomUUID(),

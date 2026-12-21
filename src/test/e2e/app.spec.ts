@@ -80,6 +80,19 @@ test('read-only verification reports missing VM configuration', async ({ page })
   await expect(page.locator('.notice--error')).toContainText('Tart VM access is not configured');
 });
 
+test('PAT setup reports missing VM configuration and clears the token field', async ({ page }) => {
+  const name = uniqueName('E2E PAT setup');
+  await createProject(page, { name, access: 'write' });
+
+  await expect(page.getByText('GitHub PAT automation')).toBeVisible();
+  const patInput = page.getByLabel('GitHub fine-grained PAT');
+  await patInput.fill('github_pat_e2e_test_token_123456');
+  await page.getByRole('button', { name: 'Save GitHub token' }).click();
+
+  await expect(page.locator('.notice--error')).toContainText('Tart VM access is not configured');
+  await expect(patInput).toHaveValue('');
+});
+
 test('manual plan import, approval, and stop flow', async ({ page }) => {
   const name = uniqueName('E2E plan import');
   await createProject(page, { name });

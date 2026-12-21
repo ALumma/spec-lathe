@@ -10,7 +10,11 @@ export interface SshExecutorOptions {
 }
 
 export interface RemoteExecutor {
-  run(host: string, command: string, options?: { timeoutMs?: number }): Promise<CommandResult>;
+  run(
+    host: string,
+    command: string,
+    options?: { timeoutMs?: number; input?: string },
+  ): Promise<CommandResult>;
 }
 
 /**
@@ -26,7 +30,11 @@ export class SshExecutor implements RemoteExecutor {
     private readonly options: SshExecutorOptions,
   ) {}
 
-  run(host: string, command: string, options: { timeoutMs?: number } = {}): Promise<CommandResult> {
+  run(
+    host: string,
+    command: string,
+    options: { timeoutMs?: number; input?: string } = {},
+  ): Promise<CommandResult> {
     const args = [
       '-o',
       'BatchMode=yes',
@@ -53,6 +61,7 @@ export class SshExecutor implements RemoteExecutor {
 
     return this.runner.run('ssh', args, {
       timeoutMs: options.timeoutMs ?? this.options.commandTimeoutMs,
+      input: options.input,
     });
   }
 }

@@ -1,0 +1,662 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { materializePlan, type Plan, type PlanContent } from '../../shared/plan';
+import { openDatabase, type DatabaseConnection } from '../persistence/database';
+import { Store } from '../persistence/store';
+import type { CommandResult } from '../vm/command-runner';
+import type { VmCommandExecutor } from '../vm/command-executor';
+import { credentialPathsFor } from './credential-paths';
+import { GitHubApiError, type GitHubClient, type GitHubPullRequestInfo } from './github-client';
+import { RunFinalizationService } from './run-finalization-service';
+import {
+  integrationBranchName,
+  integrationWorktreePath,
+  taskBranchName,
+  type TaskWorktreeCleaner,
+} from './worktree-service';
+
+const WORKSPACE_ROOT = '/Users/admin/spec-lathe';
+const HEAD = 'a'.repeat(40);
+const MERGE = 'b'.repeat(40);
+const BASE = 'c'.repeat(40);
+const PAT = 'github_pat_test_token_1234567890';
+
+class FakeGitVm implements VmCommandExecutor {
+  readonly calls: { command: string; timeoutMs?: number; input?: string }[] = [];
+  head = HEAD;
+  remoteSha: string | null = null;
+  pushError: string | null = null;
+
+  async run(
+    command: string,
+    options: { timeoutMs?: number; input?: string } = {},
+  ): Promise<CommandResult> {
+    this.calls.push({ command, timeoutMs: options.timeoutMs, input: options.input });
+    if (command.includes('rev-parse HEAD')) {
+      return { stdout: `${this.head}\n`, stderr: '', exitCode: 0 };
+    }
+    if (command.includes('git ls-remote')) {
+      return {
+        stdout: this.remoteSha ? `${this.remoteSha}\trefs/heads/branch\n` : '',
+        stderr: '',
+        exitCode: 0,
+      };
+    }
+    if (command.includes(' push ')) {
+      if (this.pushError) {
+        return { stdout: '', stderr: this.pushError, exitCode: 1 };
+      }
+      this.remoteSha = this.head;
+      return { stdout: 'pushed\n', stderr: '', exitCode: 0 };
+    }
+    throw new Error(`Unexpected VM command: ${command}`);
+  }
+}
+
+class FakeGitHubClient implements GitHubClient {
+  existing: GitHubPullRequestInfo | null = null;
+  mergeError: GitHubApiError | null = null;
+  createError: GitHubApiError | null = null;
+  readonly findCalls: string[] = [];
+  readonly getCalls: number[] = [];
+  readonly createCalls: unknown[] = [];
+  readonly updateCalls: unknown[] = [];
+  readonly mergeCalls: unknown[] = [];
+
+  async findOpenPullRequest(input: {
+    owner: string;
+    repo: string;
+    headBranch: string;
+    baseBranch: string;
+  }): Promise<GitHubPullRequestInfo | null> {
+    this.findCalls.push(`${input.owner}/${input.repo}:${input.headBranch}->${input.baseBranch}`);
+    return this.existing?.state === 'open' ? { ...this.existing } : null;
+  }
+
+  async getPullRequest(input: {
+    owner: string;
+    repo: string;
+    number: number;
+  }): Promise<GitHubPullRequestInfo> {
+    this.getCalls.push(input.number);
+    if (!this.existing || this.existing.number !== input.number) {
+      throw new GitHubApiError(404, 'Not Found');
+    }
+    return { ...this.existing };
+  }
+
+  async createPullRequest(input: {
+    owner: string;
+    repo: string;
+    headBranch: string;
+    baseBranch: string;
+    title: string;
+    body: string;
+  }): Promise<GitHubPullRequestInfo> {
+    this.createCalls.push(input);
+    if (this.createError) throw this.createError;
+    this.existing = {
+      number: 42,
+      htmlUrl: 'https://github.com/example/spec-lathe/pull/42',
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: HEAD,
+      mergeCommitSha: null,
+      title: input.title,
+      body: input.body,
+    };
+    return { ...this.existing };
+  }
+
+  async updatePullRequest(input: {
+    owner: string;
+    repo: string;
+    number: number;
+    title: string;
+    body: string;
+  }): Promise<GitHubPullRequestInfo> {
+    this.updateCalls.push(input);
+    if (!this.existing) throw new GitHubApiError(404, 'Not Found');
+    this.existing = { ...this.existing, title: input.title, body: input.body };
+    return { ...this.existing };
+  }
+
+  async mergePullRequest(input: {
+    owner: string;
+    repo: string;
+    number: number;
+    sha: string;
+  }): Promise<{ merged: boolean; sha: string | null; message: string | null }> {
+    this.mergeCalls.push(input);
+    if (this.mergeError) throw this.mergeError;
+    if (!this.existing) throw new GitHubApiError(404, 'Not Found');
+    if (!this.existing.merged) {
+      this.existing = {
+        ...this.existing,
+        state: 'closed',
+        merged: true,
+        mergeCommitSha: MERGE,
+      };
+    }
+    return { merged: true, sha: this.existing.mergeCommitSha, message: 'Merged' };
+  }
+
+  async getPullRequestFeedback() {
+    return {
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
+      comments: [{ author: 'reviewer', body: 'Looks good' }],
+    };
+  }
+}
+
+function planContent(policy: 'auto-merge' | 'review' = 'auto-merge'): PlanContent {
+  return {
+    summary: 'Ship PAT automation.',
+    designMarkdown: '# Design',
+    integrationPolicy: policy,
+    assumptions: [],
+    blockingQuestions: [],
+    requirements: [{ id: 'R-1', title: 'Automate PRs', source: 'PRD §1', disposition: 'planned' }],
+    tasks: [
+      {
+        id: 'T-1',
+        title: 'Implement automation',
+        description: 'Implement the automation.',
+        role: 'worker',
+        requirementIds: ['R-1'],
+        dependsOn: [],
+        acceptanceCriteria: ['Automation works'],
+        fileScopes: ['src'],
+      },
+    ],
+  };
+}
+
+describe('RunFinalizationService', () => {
+  let db: DatabaseConnection;
+  let store: Store;
+  let vm: FakeGitVm;
+  let github: FakeGitHubClient;
+
+  beforeEach(() => {
+    db = openDatabase(':memory:');
+    store = new Store(db);
+    vm = new FakeGitVm();
+    github = new FakeGitHubClient();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  async function createFixture(
+    options: {
+      policy?: 'auto-merge' | 'review';
+      withPat?: boolean;
+      cleaner?: TaskWorktreeCleaner;
+    } = {},
+  ) {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'Finalization project',
+      prdMarkdown: '# PRD',
+      prdHash: 'hash',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'write',
+      credentialRef: null,
+    });
+    let credentialId: string | null = null;
+    if (options.withPat !== false) {
+      const credential = store.upsertRepoCredential({
+        projectId: project.id,
+        kind: 'pat',
+        accessLevel: 'write',
+        vmKeyPath: credentialPathsFor(WORKSPACE_ROOT, project.id).tokenPath,
+        publicKey: '',
+        status: 'verified',
+        pullRequestAccess: 'verified',
+      });
+      credentialId = credential.id;
+      store.setProjectCredentialRef(project.id, credential.id);
+    }
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: {
+        repository: {
+          repoUrl: project.repoUrl,
+          baseBranch: project.baseBranch,
+          repoAccess: project.repoAccess,
+          credentialRef: credentialId,
+        },
+      },
+      roster: [],
+    });
+    const plan: Plan = materializePlan(planContent(options.policy), 1);
+    store.savePlan(run.id, plan);
+    store.approvePlan(run.id, 1);
+    store.upsertRunWorkspace({
+      runId: run.id,
+      vmInstanceId: null,
+      repoUrl: project.repoUrl!,
+      baseBranch: project.baseBranch,
+      baseCommit: BASE,
+      vmWorkspacePath: `${WORKSPACE_ROOT}/runs/${run.id}/repo`,
+      cloneStatus: 'ready',
+    });
+    store.startExecution(run.id, plan);
+    const integrationBranch = integrationBranchName(run.id);
+    const workspace = store.getRunWorkspace(run.id)!;
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: null,
+      branch: integrationBranch,
+      path: integrationWorktreePath(WORKSPACE_ROOT, run.id),
+      baseCommit: BASE,
+      status: 'ready',
+    });
+    const service = new RunFinalizationService({
+      store,
+      vm,
+      workspaceRoot: WORKSPACE_ROOT,
+      githubClientFactory: () => github,
+      worktreeCleaner: options.cleaner,
+    });
+    return { project, run, plan, integrationBranch, service };
+  }
+
+  it('pushes, opens a PR, fetches feedback, and merges under auto-merge policy', async () => {
+    const { run, integrationBranch, service } = await createFixture();
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      policy: 'auto-merge',
+      autoMergeAllowed: true,
+      status: 'merged',
+      branch: integrationBranch,
+      baseBranch: 'main',
+      headCommit: HEAD,
+      prNumber: 42,
+      prUrl: 'https://github.com/example/spec-lathe/pull/42',
+      prState: 'merged',
+      mergeCommit: MERGE,
+      error: null,
+      feedback: {
+        checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+        reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
+        comments: [{ author: 'reviewer', body: 'Looks good' }],
+      },
+    });
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(1);
+    expect(github.updateCalls).toHaveLength(0);
+    const pushCall = vm.calls.find((call) => call.command.includes(' push '))!;
+    expect(pushCall.command).toContain('GIT_ASKPASS=');
+    expect(pushCall.command).toContain('https://github.com/example/spec-lathe.git');
+    expect(pushCall.command).toContain(`HEAD:'refs/heads/${integrationBranch}'`);
+    expect(pushCall.command).not.toContain(PAT);
+
+    const operations = store.listGitOperations(run.id);
+    expect(operations.map((operation) => operation.kind)).toEqual([
+      'push',
+      'pr_create',
+      'pr_merge',
+    ]);
+    expect(operations.every((operation) => operation.status === 'succeeded')).toBe(true);
+    expect(operations.find((operation) => operation.kind === 'pr_merge')).toMatchObject({
+      prNumber: 42,
+      targetCommit: MERGE,
+    });
+    expect(
+      store.listEvents(run.id).some((event) => event.type === 'run.integration.completed'),
+    ).toBe(true);
+    expect(JSON.stringify(store.listEvents(run.id))).not.toContain(PAT);
+    expect(JSON.stringify(operations)).not.toContain(PAT);
+  });
+
+  it('is idempotent across repeated finalization with no duplicate push, PR, or merge', async () => {
+    const { run, service } = await createFixture();
+
+    const first = await service.finalizeRun(run.id);
+    const second = await service.finalizeRun(run.id);
+
+    expect(first.status).toBe('merged');
+    expect(second.status).toBe('merged');
+    expect(second.mergeCommit).toBe(MERGE);
+    expect(vm.calls.filter((call) => call.command.includes(' push '))).toHaveLength(1);
+    expect(vm.calls.filter((call) => call.command.includes('git ls-remote'))).toHaveLength(0);
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.updateCalls).toHaveLength(0);
+    expect(github.mergeCalls).toHaveLength(1);
+    expect(store.listGitOperations(run.id)).toHaveLength(3);
+  });
+
+  it('pushes and opens a PR without merging for review policy', async () => {
+    const { run, service } = await createFixture({ policy: 'review' });
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      policy: 'review',
+      autoMergeAllowed: false,
+      status: 'pr_open',
+      prNumber: 42,
+      prState: 'open',
+      mergeCommit: null,
+      error: null,
+    });
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(0);
+    expect(store.listGitOperations(run.id).some((operation) => operation.kind === 'pr_merge')).toBe(
+      false,
+    );
+    expect(
+      store.listEvents(run.id).find((event) => event.type === 'run.integration.completed')?.payload,
+    ).toMatchObject({ status: 'pr_open' });
+
+    const repeated = await service.finalizeRun(run.id);
+    expect(repeated.status).toBe('pr_open');
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.updateCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(0);
+    await service.finalizeRun(run.id);
+    expect(github.updateCalls).toHaveLength(1);
+  });
+
+  it('forces review policy after a post-exhaustion no-auto-merge decision', async () => {
+    const { run, service } = await createFixture();
+    store.setRunStatus(run.id, 'waiting_for_user', { fromStatus: 'executing' });
+    const decision = {
+      kind: 'proceed_without_auto_merge' as const,
+      decidedBy: 'human' as const,
+      reason: 'Review manually',
+      decidedAt: new Date().toISOString(),
+    };
+    store.recordRemediationDecision({
+      runId: run.id,
+      decision,
+      event: {
+        type: 'run.remediation.proceeded_without_auto_merge',
+        payload: { decision: 'proceed_without_auto_merge' },
+      },
+    });
+    store.setRunStatus(run.id, 'executing', { fromStatus: 'approved' });
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      policy: 'review',
+      autoMergeAllowed: false,
+      status: 'pr_open',
+      mergeCommit: null,
+    });
+    expect(github.mergeCalls).toHaveLength(0);
+  });
+
+  it('blocks visibly when no verified fine-grained PAT is available', async () => {
+    const { run, service } = await createFixture({ withPat: false });
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({ status: 'blocked', error: expect.stringContaining('PAT') });
+    expect(vm.calls).toEqual([]);
+    expect(github.createCalls).toEqual([]);
+    expect(store.listGitOperations(run.id)).toEqual([]);
+    expect(
+      store.listEvents(run.id).find((event) => event.type === 'run.integration.blocked')?.payload,
+    ).toMatchObject({ status: 'blocked', error: expect.stringContaining('PAT') });
+  });
+
+  it('reconciles lingering merged task worktrees before finalizing', async () => {
+    const cleaned: string[] = [];
+    const cleaner: TaskWorktreeCleaner = {
+      async cleanupTaskWorktree(runId, taskId, mergeCommit) {
+        cleaned.push(taskId);
+        const task = store.getTask(taskId)!;
+        const branch = taskBranchName(runId, task);
+        store.markRunWorktreeRemoved(runId, branch);
+        store.appendEvent({
+          runId,
+          taskId,
+          type: 'run.task.worktree_removed',
+          payload: { branch, mergeCommit: mergeCommit ?? null },
+        });
+        return { branch, path: `/tmp/${taskId}`, removed: true, alreadyRemoved: false };
+      },
+    };
+    const { run, service } = await createFixture({ cleaner });
+    const task = store.listRunTasks(run.id)[0]!;
+    const workspace = store.getRunWorkspace(run.id)!;
+    const branch = taskBranchName(run.id, task);
+    store.setTaskStatus(task.id, 'succeeded');
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: task.id,
+      branch,
+      path: `/tmp/${task.id}`,
+      baseCommit: BASE,
+      status: 'ready',
+    });
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result.status).toBe('merged');
+    expect(cleaned).toEqual([task.id]);
+    expect(store.getRunWorktree(run.id, branch)?.status).toBe('removed');
+    const removed = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.task.worktree_removed');
+    const integrated = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.integration.completed');
+    expect(removed!.seq).toBeLessThan(integrated!.seq);
+  });
+
+  it('records a failed push and does not create a pull request', async () => {
+    const { run, service } = await createFixture();
+    vm.pushError = '! [remote rejected] protected branch hook declined';
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      status: 'blocked',
+      error: expect.stringContaining('Push'),
+    });
+    expect(result.error).toContain('protected branch hook declined');
+    expect(github.createCalls).toEqual([]);
+    expect(github.mergeCalls).toEqual([]);
+    expect(store.listGitOperations(run.id)).toMatchObject([
+      { kind: 'push', status: 'failed', error: expect.stringContaining('protected') },
+    ]);
+  });
+
+  it('pauses on branch protection rejection and can retry without duplicate PR creation', async () => {
+    const { run, service } = await createFixture();
+    github.mergeError = new GitHubApiError(405, 'Required status check "ci" is expected.');
+
+    const blocked = await service.finalizeRun(run.id);
+
+    expect(blocked).toMatchObject({
+      status: 'blocked',
+      prNumber: 42,
+      error: expect.stringContaining('Required status check "ci" is expected.'),
+    });
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(1);
+    expect(
+      store.listGitOperations(run.id).find((operation) => operation.kind === 'pr_merge')?.status,
+    ).toBe('failed');
+    expect(store.listEvents(run.id).some((event) => event.type === 'run.integration.blocked')).toBe(
+      true,
+    );
+
+    github.mergeError = null;
+    const retried = await service.finalizeRun(run.id);
+
+    expect(retried).toMatchObject({ status: 'merged', mergeCommit: MERGE });
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(2);
+    expect(
+      store.listGitOperations(run.id).find((operation) => operation.kind === 'pr_merge'),
+    ).toMatchObject({ status: 'succeeded', targetCommit: MERGE });
+  });
+
+  it('reconciles interrupted push, PR, and merge operations against remote state', async () => {
+    const { run, integrationBranch, service } = await createFixture();
+    const pushKey = `push:${run.id}:${integrationBranch}:${HEAD}`;
+    const prKey = `pr_create:${run.id}:${integrationBranch}:main`;
+    const mergeKey = `pr_merge:${run.id}:42:${HEAD}`;
+    const pushOp = store.beginGitOperation({
+      runId: run.id,
+      kind: 'push',
+      sourceBranch: integrationBranch,
+      targetBranch: integrationBranch,
+      sourceCommit: HEAD,
+      idempotencyKey: pushKey,
+      status: 'running',
+    });
+    const prOp = store.beginGitOperation({
+      runId: run.id,
+      kind: 'pr_create',
+      sourceBranch: integrationBranch,
+      targetBranch: 'main',
+      sourceCommit: HEAD,
+      idempotencyKey: prKey,
+      status: 'running',
+      prNumber: 42,
+      prUrl: 'https://github.com/example/spec-lathe/pull/42',
+    });
+    const mergeOp = store.beginGitOperation({
+      runId: run.id,
+      kind: 'pr_merge',
+      sourceBranch: integrationBranch,
+      targetBranch: 'main',
+      sourceCommit: HEAD,
+      prNumber: 42,
+      idempotencyKey: mergeKey,
+      status: 'running',
+    });
+    vm.remoteSha = HEAD;
+    github.existing = {
+      number: 42,
+      htmlUrl: 'https://github.com/example/spec-lathe/pull/42',
+      state: 'closed',
+      merged: true,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: HEAD,
+      mergeCommitSha: MERGE,
+      title: 'Spec Lathe run',
+      body: 'Body',
+    };
+
+    const reconciled = store.reconcileInterruptedGitOperations();
+    expect(reconciled).toMatchObject({ operations: 3, runs: [run.id] });
+    expect(store.getGitOperation(pushOp.id)?.status).toBe('pending');
+    expect(store.getGitOperation(prOp.id)?.status).toBe('pending');
+    expect(store.getGitOperation(mergeOp.id)?.status).toBe('pending');
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      status: 'merged',
+      prNumber: 42,
+      mergeCommit: MERGE,
+    });
+    expect(vm.calls.some((call) => call.command.includes('git ls-remote'))).toBe(true);
+    expect(vm.calls.some((call) => call.command.includes(' push '))).toBe(false);
+    expect(github.createCalls).toEqual([]);
+    expect(github.mergeCalls).toEqual([]);
+    expect(store.getGitOperation(pushOp.id)).toMatchObject({
+      status: 'succeeded',
+      targetCommit: HEAD,
+    });
+    expect(store.getGitOperation(prOp.id)).toMatchObject({
+      status: 'succeeded',
+      prNumber: 42,
+    });
+    expect(store.getGitOperation(mergeOp.id)).toMatchObject({
+      status: 'succeeded',
+      targetCommit: MERGE,
+    });
+    expect(
+      store.listEvents(run.id).some((event) => event.type === 'run.git_operation.reconciled'),
+    ).toBe(true);
+  });
+
+  it('recovers an interrupted PR creation by adopting the existing open PR', async () => {
+    const { run, integrationBranch, service } = await createFixture();
+    const prKey = `pr_create:${run.id}:${integrationBranch}:main`;
+    const prOp = store.beginGitOperation({
+      runId: run.id,
+      kind: 'pr_create',
+      sourceBranch: integrationBranch,
+      targetBranch: 'main',
+      sourceCommit: HEAD,
+      idempotencyKey: prKey,
+      status: 'pending',
+    });
+    github.existing = {
+      number: 42,
+      htmlUrl: 'https://github.com/example/spec-lathe/pull/42',
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: HEAD,
+      mergeCommitSha: null,
+      title: 'Spec Lathe run',
+      body: 'Body',
+    };
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({ status: 'merged', prNumber: 42 });
+    expect(github.createCalls).toEqual([]);
+    expect(github.updateCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(1);
+    expect(store.getGitOperation(prOp.id)).toMatchObject({
+      status: 'succeeded',
+      prNumber: 42,
+    });
+  });
+
+  it('adopts an existing PR when GitHub reports a duplicate PR on create', async () => {
+    const { run, service } = await createFixture();
+    github.createError = new GitHubApiError(422, 'A pull request already exists for this branch');
+    const openPr: GitHubPullRequestInfo = {
+      number: 42,
+      htmlUrl: 'https://github.com/example/spec-lathe/pull/42',
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: HEAD,
+      mergeCommitSha: null,
+      title: 'Spec Lathe run',
+      body: 'Body',
+    };
+    const originalFind = github.findOpenPullRequest.bind(github);
+    let findCount = 0;
+    github.findOpenPullRequest = async (input) => {
+      findCount += 1;
+      if (findCount === 1) return originalFind(input);
+      github.existing = openPr;
+      return { ...openPr };
+    };
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({ status: 'merged', prNumber: 42 });
+    expect(github.createCalls).toHaveLength(1);
+    expect(github.updateCalls).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(1);
+  });
+});

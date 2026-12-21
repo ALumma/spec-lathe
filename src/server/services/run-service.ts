@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
+import type { IntegrationPolicy, Plan, PlanContent, PlanIssue } from '../../shared/plan';
 import { materializePlan, validatePlanContent } from '../../shared/plan';
 import { effectiveIntegrationPolicy, type RemediationDecision } from '../../shared/remediation';
 import { isActiveRunStatus, type RunStatus } from '../../shared/status';
@@ -9,6 +9,7 @@ import type {
   CreateProjectInput,
   Project,
   ProjectDetail,
+  PullRequestFeedback,
   QuestionAnswer,
   QuestionOverride,
   RemediationExhaustion,
@@ -17,6 +18,7 @@ import type {
   RunAgent,
   RunDetail,
   RunEvent,
+  RunIntegrationResult,
   RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
@@ -93,7 +95,11 @@ export class RunService {
   updateRepository(
     projectId: string,
     input: UpdateProjectRepositoryInput,
-  ): { project: Project; credential: RepoCredential | null } {
+  ): {
+    project: Project;
+    credential: RepoCredential | null;
+    patCredential: RepoCredential | null;
+  } {
     const current = this.store.getProject(projectId);
     if (!current) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
 
@@ -122,6 +128,7 @@ export class RunService {
       return {
         project: current,
         credential: this.store.getRepoCredential(projectId, 'ssh_deploy_key'),
+        patCredential: this.store.getRepoCredential(projectId, 'pat'),
       };
     }
 
@@ -130,7 +137,15 @@ export class RunService {
     if (credential) {
       credential = this.store.updateRepoCredentialStatus(credential.id, 'pending');
     }
-    return { project, credential };
+    let patCredential = this.store.getRepoCredential(projectId, 'pat');
+    if (patCredential) {
+      patCredential = this.store.updateRepoCredentialStatus(
+        patCredential.id,
+        'pending',
+        'unchecked',
+      );
+    }
+    return { project, credential, patCredential };
   }
 
   getProjectDetail(projectId: string): ProjectDetail {
@@ -140,6 +155,7 @@ export class RunService {
       project,
       runs: this.store.listRunsForProject(projectId),
       credential: this.store.getRepoCredential(projectId, 'ssh_deploy_key'),
+      patCredential: this.store.getRepoCredential(projectId, 'pat'),
     };
   }
 
@@ -162,7 +178,7 @@ export class RunService {
       if (!credential || credential.status !== 'verified') {
         throw unprocessable(
           'REPOSITORY_CREDENTIAL_REQUIRED',
-          `Project ${projectId} needs a verified repository deploy key before a run can be created`,
+          `Project ${projectId} needs a verified repository credential before a run can be created`,
         );
       }
     }
@@ -213,6 +229,14 @@ export class RunService {
       this.store.findLatestRunEvent(runId, 'run.remediation.exhausted', plan?.version ?? null),
       plan?.version ?? null,
     );
+    const integrationCompleted = this.store.findLatestRunEvent(runId, 'run.integration.completed');
+    const integrationBlocked = this.store.findLatestRunEvent(runId, 'run.integration.blocked');
+    const latestIntegration =
+      integrationCompleted && integrationBlocked
+        ? integrationCompleted.seq > integrationBlocked.seq
+          ? integrationCompleted
+          : integrationBlocked
+        : (integrationCompleted ?? integrationBlocked);
     return {
       run,
       roster: this.store.listRunAgents(runId),
@@ -229,6 +253,8 @@ export class RunService {
       effectiveIntegrationPolicy: plan
         ? effectiveIntegrationPolicy(plan.integrationPolicy, run.remediationDecision)
         : null,
+      integrationResult: parseIntegrationResult(latestIntegration),
+      gitOperations: this.store.listGitOperations(runId),
     };
   }
 
@@ -728,6 +754,44 @@ function parseRemediationExhaustion(
         : MAX_REVIEW_REMEDIATION_ROUNDS,
     requiredChanges: strings(payload.requiredChanges),
     issues: strings(payload.issues),
+  };
+}
+
+function parseIntegrationResult(event: RunEvent | null): RunIntegrationResult | null {
+  if (!event) return null;
+  const payload =
+    typeof event.payload === 'object' && event.payload !== null
+      ? (event.payload as Record<string, unknown>)
+      : {};
+  const policy = payload.policy;
+  const status = payload.status;
+  if (
+    (policy !== 'auto-merge' && policy !== 'review') ||
+    (status !== 'merged' && status !== 'pr_open' && status !== 'blocked')
+  ) {
+    return null;
+  }
+  const prState =
+    payload.prState === 'open' || payload.prState === 'closed' || payload.prState === 'merged'
+      ? payload.prState
+      : null;
+  const feedback =
+    typeof payload.feedback === 'object' && payload.feedback !== null
+      ? (payload.feedback as PullRequestFeedback)
+      : null;
+  return {
+    policy: policy as IntegrationPolicy,
+    autoMergeAllowed: payload.autoMergeAllowed === true,
+    status,
+    branch: typeof payload.branch === 'string' ? payload.branch : '',
+    baseBranch: typeof payload.baseBranch === 'string' ? payload.baseBranch : '',
+    headCommit: typeof payload.headCommit === 'string' ? payload.headCommit : null,
+    prNumber: typeof payload.prNumber === 'number' ? payload.prNumber : null,
+    prUrl: typeof payload.prUrl === 'string' ? payload.prUrl : null,
+    prState,
+    mergeCommit: typeof payload.mergeCommit === 'string' ? payload.mergeCommit : null,
+    error: typeof payload.error === 'string' ? payload.error : null,
+    feedback,
   };
 }
 

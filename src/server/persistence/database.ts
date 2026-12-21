@@ -332,6 +332,47 @@ const REMEDIATION_DECISION_MIGRATION = `
 ALTER TABLE runs ADD COLUMN remediation_decision_json TEXT;
 `;
 
+const GIT_INTEGRATION_MIGRATION = `
+ALTER TABLE repo_credentials ADD COLUMN pull_request_access TEXT NOT NULL
+  DEFAULT 'not_applicable'
+  CHECK (pull_request_access IN ('not_applicable', 'unchecked', 'verified', 'unavailable'));
+
+CREATE TABLE git_operations_v7 (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  operation_kind TEXT NOT NULL CHECK (
+    operation_kind IN ('push', 'merge', 'pr_create', 'pr_update', 'pr_merge')
+  ),
+  source_branch TEXT,
+  target_branch TEXT,
+  source_commit TEXT,
+  target_commit TEXT,
+  pr_number INTEGER,
+  pr_url TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  error TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO git_operations_v7 (
+  id, run_id, task_id, operation_kind, source_branch, target_branch, source_commit,
+  target_commit, pr_number, pr_url, idempotency_key, status, error, metadata_json,
+  created_at, updated_at
+)
+SELECT
+  id, run_id, task_id, operation_kind, source_branch, target_branch, source_commit,
+  target_commit, NULL, NULL, idempotency_key, status, error, '{}', created_at, updated_at
+FROM git_operations;
+
+DROP TABLE git_operations;
+ALTER TABLE git_operations_v7 RENAME TO git_operations;
+CREATE INDEX git_operations_run_idx ON git_operations(run_id);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -339,6 +380,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 4, name: 'review_remediation_tasks', sql: REVIEW_REMEDIATION_MIGRATION },
   { version: 5, name: 'blocking_question_state', sql: BLOCKING_QUESTIONS_MIGRATION },
   { version: 6, name: 'remediation_decisions', sql: REMEDIATION_DECISION_MIGRATION },
+  { version: 7, name: 'git_integration_operations', sql: GIT_INTEGRATION_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

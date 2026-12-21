@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { materializePlan, type Plan, type PlanContent } from '../../shared/plan';
+import type { RunIntegrationResult } from '../../shared/types';
 import type { RunAgentSnapshot } from '../domain/templates';
 import { AppError } from '../errors';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
@@ -8,6 +9,7 @@ import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
 import { CompletionGate } from './completion-gate';
 import { ExecutionScheduler, type SchedulerRuntime } from './execution-scheduler';
 import type { IntegrationResult, TaskIntegrator } from './integration-service';
+import type { RunFinalizer } from './run-finalization-service';
 
 const PASS_THROUGH_GATE = {
   evaluate: () => ({ passed: true, issues: [], requiredChanges: [] }),
@@ -173,6 +175,33 @@ class FakeIntegrator implements TaskIntegrator {
       merged: true,
       alreadyIntegrated: false,
     };
+  }
+}
+
+class FakeFinalizer implements RunFinalizer {
+  readonly calls: string[] = [];
+  result: RunIntegrationResult | null = null;
+  error: Error | null = null;
+
+  async finalizeRun(runId: string): Promise<RunIntegrationResult> {
+    this.calls.push(runId);
+    if (this.error) throw this.error;
+    return (
+      this.result ?? {
+        policy: 'auto-merge',
+        autoMergeAllowed: true,
+        status: 'merged',
+        branch: `integration-${runId}`,
+        baseBranch: 'main',
+        headCommit: 'a'.repeat(40),
+        prNumber: 1,
+        prUrl: 'https://github.com/example/spec-lathe/pull/1',
+        prState: 'merged',
+        mergeCommit: 'b'.repeat(40),
+        error: null,
+        feedback: null,
+      }
+    );
   }
 }
 
@@ -460,6 +489,80 @@ describe('ExecutionScheduler', () => {
     );
   });
 
+  it('runs the orchestrator finalizer before completing a passed run', async () => {
+    const { runId } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const runtime = new FakeRuntime(store);
+    const finalizer = new FakeFinalizer();
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      finalizer,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(finalizer.calls).toEqual([runId]);
+    expect(store.getRun(runId)).toMatchObject({ status: 'waiting_for_user', error: null });
+    const completed = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.execution_completed');
+    expect(completed?.payload).toMatchObject({
+      integrationPolicy: 'auto-merge',
+      autoMergeAllowed: true,
+      integrationResult: {
+        status: 'merged',
+        prNumber: 1,
+        mergeCommit: 'b'.repeat(40),
+      },
+    });
+  });
+
+  it('pauses with a visible error when finalization is blocked', async () => {
+    const { runId } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const runtime = new FakeRuntime(store);
+    const finalizer = new FakeFinalizer();
+    finalizer.result = {
+      policy: 'auto-merge',
+      autoMergeAllowed: true,
+      status: 'blocked',
+      branch: 'integration',
+      baseBranch: 'main',
+      headCommit: 'a'.repeat(40),
+      prNumber: 1,
+      prUrl: 'https://github.com/example/spec-lathe/pull/1',
+      prState: 'open',
+      mergeCommit: null,
+      error: 'Pull request #1 could not be merged: Required status check "ci" is expected.',
+      feedback: null,
+    };
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      finalizer,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(finalizer.calls).toEqual([runId]);
+    expect(store.getRun(runId)).toMatchObject({
+      status: 'waiting_for_user',
+      error: expect.stringContaining('Required status check "ci" is expected.'),
+    });
+    const completed = store
+      .listEvents(runId)
+      .find((event) => event.type === 'run.execution_completed');
+    expect(completed?.payload).toMatchObject({
+      integrationResult: { status: 'blocked', prNumber: 1 },
+      error: expect.stringContaining('Required status check'),
+    });
+  });
+
   it('creates remediation and re-review tasks after a failed review and completes on pass', async () => {
     const { runId, taskIds } = createRun(
       [
@@ -610,9 +713,25 @@ describe('ExecutionScheduler', () => {
     );
     const runtime = new FakeRuntime(store);
     runtime.defaultReviewVerdict = 'fail';
+    const finalizer = new FakeFinalizer();
+    finalizer.result = {
+      policy: 'review',
+      autoMergeAllowed: false,
+      status: 'pr_open',
+      branch: 'integration',
+      baseBranch: 'main',
+      headCommit: 'a'.repeat(40),
+      prNumber: 7,
+      prUrl: 'https://github.com/example/spec-lathe/pull/7',
+      prState: 'open',
+      mergeCommit: null,
+      error: null,
+      feedback: null,
+    };
     const scheduler = new ExecutionScheduler({
       store,
       runtime,
+      finalizer,
       completionGate: new CompletionGate(store),
       maxConcurrent: 1,
       retryDelayMs: 0,
@@ -622,6 +741,7 @@ describe('ExecutionScheduler', () => {
 
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
     expect(store.getRun(runId)?.remediationDecision).toBeNull();
+    expect(finalizer.calls).toEqual([]);
     const callCountAtExhaustion = runtime.calls.length;
     const taskCountAtExhaustion = store.listRunTasks(runId).length;
 
@@ -663,6 +783,7 @@ describe('ExecutionScheduler', () => {
     const run = store.getRun(runId);
     expect(run?.status).toBe('waiting_for_user');
     expect(run?.error).toBeNull();
+    expect(finalizer.calls).toEqual([runId]);
     expect(runtime.calls).toHaveLength(callCountAtExhaustion);
     expect(store.listRunTasks(runId)).toHaveLength(taskCountAtExhaustion);
     expect(runtime.calls).toContain(taskIds.get('T-2'));
@@ -682,6 +803,12 @@ describe('ExecutionScheduler', () => {
         reason: 'Review the branch manually',
       },
       requiredChanges: ['Fix the issue'],
+      integrationResult: expect.objectContaining({
+        policy: 'review',
+        autoMergeAllowed: false,
+        status: 'pr_open',
+        prNumber: 7,
+      }),
     });
     expect(completed?.payload).toMatchObject({
       failedReviews: [expect.objectContaining({ planTaskId: 'REVIEW-R4-T-2' })],

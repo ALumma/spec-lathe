@@ -4,6 +4,7 @@ import {
   DEFAULT_BASE_BRANCH,
   gitBranchNameSchema,
   gitHubRemoteUrlSchema,
+  isValidGitHubPatToken,
   repoAccessSchema,
 } from '../shared/repository';
 import { AppError, badRequest } from './errors';
@@ -64,6 +65,12 @@ const questionOverrideSchema = z.object({
 
 const remediationDecisionSchema = z.object({
   reason: z.string().trim().max(20_000).optional(),
+});
+
+const patTokenSchema = z.object({
+  token: z.string().trim().min(1).max(500).refine(isValidGitHubPatToken, {
+    message: 'Use a fine-grained GitHub token beginning with github_pat_',
+  }),
 });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
@@ -139,6 +146,19 @@ export async function registerApi(
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     const repoCredentials = requireRepoCredentials(credentials);
     return repoCredentials.verify(id);
+  });
+
+  app.put('/projects/:id/repository/credential/pat', async (request) => {
+    const { id } = parse(projectIdParamsSchema, request.params, 'project id');
+    const body = parse(patTokenSchema, request.body, 'GitHub token');
+    const repoCredentials = requireRepoCredentials(credentials);
+    return { credential: await repoCredentials.configurePat(id, body.token) };
+  });
+
+  app.post('/projects/:id/repository/credential/pat/verify', async (request) => {
+    const { id } = parse(projectIdParamsSchema, request.params, 'project id');
+    const repoCredentials = requireRepoCredentials(credentials);
+    return repoCredentials.verifyPat(id);
   });
 
   app.post('/projects/:id/runs', async (request, reply) => {

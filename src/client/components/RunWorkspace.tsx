@@ -65,6 +65,7 @@ export function RunWorkspace({
     unresolvedQuestionIds,
     remediationExhaustion,
   } = detail;
+  const integrationResult = detail.integrationResult ?? null;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
   const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
@@ -218,6 +219,76 @@ export function RunWorkspace({
           busy={busy !== null}
           onProceed={onProceedWithoutAutoMerge}
         />
+      ) : null}
+
+      {integrationResult ? (
+        <section className="panel integration-result" aria-labelledby="integration-result-title">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Integration</p>
+              <h2 id="integration-result-title">Integration result</h2>
+            </div>
+            <span className="count">{integrationResult.policy}</span>
+          </div>
+          <dl className="inspector-list">
+            <div>
+              <dt>Status</dt>
+              <dd>
+                {integrationResult.status === 'merged'
+                  ? 'Merged into base branch'
+                  : integrationResult.status === 'pr_open'
+                    ? 'Pull request open for review'
+                    : 'Integration blocked'}
+              </dd>
+            </div>
+            <div>
+              <dt>Branches</dt>
+              <dd>
+                {integrationResult.branch} → {integrationResult.baseBranch}
+              </dd>
+            </div>
+            <div>
+              <dt>Auto-merge</dt>
+              <dd>{integrationResult.autoMergeAllowed ? 'allowed by policy' : 'disabled'}</dd>
+            </div>
+            {integrationResult.prNumber ? (
+              <div>
+                <dt>Pull request</dt>
+                <dd>
+                  {integrationResult.prUrl ? (
+                    <a href={integrationResult.prUrl} target="_blank" rel="noreferrer">
+                      PR #{integrationResult.prNumber}
+                    </a>
+                  ) : (
+                    `PR #${integrationResult.prNumber}`
+                  )}
+                  {integrationResult.prState ? ` (${integrationResult.prState})` : ''}
+                </dd>
+              </div>
+            ) : null}
+            {integrationResult.mergeCommit ? (
+              <div>
+                <dt>Merge commit</dt>
+                <dd>{integrationResult.mergeCommit.slice(0, 12)}</dd>
+              </div>
+            ) : null}
+            {integrationResult.feedback ? (
+              <div>
+                <dt>PR feedback</dt>
+                <dd>
+                  {integrationResult.feedback.checks.length} check(s),{' '}
+                  {integrationResult.feedback.reviews.length} review(s),{' '}
+                  {integrationResult.feedback.comments.length} comment(s)
+                </dd>
+              </div>
+            ) : null}
+          </dl>
+          {integrationResult.error ? (
+            <p className="form-message form-message--error" role="alert">
+              {integrationResult.error}
+            </p>
+          ) : null}
+        </section>
       ) : null}
 
       <div className="workspace-grid">

@@ -59,6 +59,7 @@ export default function App() {
   const [repoVerification, setRepoVerification] = useState<RepositoryAccessVerification | null>(
     null,
   );
+  const [patVerification, setPatVerification] = useState<RepositoryAccessVerification | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -108,6 +109,7 @@ export default function App() {
     setRunDetail(null);
     setSelectedAgentId(null);
     setRepoVerification(null);
+    setPatVerification(null);
 
     const loadProject = async () => {
       try {
@@ -137,9 +139,15 @@ export default function App() {
   const selectedProject =
     projectDetail?.project ?? projects.find((p) => p.id === selectedProjectId);
 
-  const credentialReady = projectDetail?.credential
-    ? projectDetail.credential.status === 'verified'
-    : selectedProject?.repoAccess !== 'write';
+  const credentialReady = useMemo(() => {
+    if (!selectedProject) return false;
+    const credentialRef = projectDetail?.project.credentialRef ?? selectedProject.credentialRef;
+    if (!credentialRef) return selectedProject.repoAccess !== 'write';
+    const credential = [projectDetail?.credential, projectDetail?.patCredential].find(
+      (candidate) => candidate?.id === credentialRef,
+    );
+    return credential?.status === 'verified';
+  }, [projectDetail, selectedProject]);
 
   const totalAgents = useMemo(
     () => 1 + Object.values(counts).reduce((sum, count) => sum + count, 0),
@@ -219,10 +227,20 @@ export default function App() {
     try {
       const result = await api.updateProjectRepository(selectedProjectId, input);
       setProjectDetail((current) =>
-        current ? { ...current, project: result.project, credential: result.credential } : current,
+        current
+          ? {
+              ...current,
+              project: result.project,
+              credential: result.credential,
+              patCredential: result.patCredential,
+            }
+          : current,
       );
       setRepoVerification(null);
-      setNotice('Repository settings updated. Re-verify the deploy key if credentials changed.');
+      setPatVerification(null);
+      setNotice(
+        'Repository settings updated. Re-verify credentials if repository settings changed.',
+      );
       return true;
     } catch (caught) {
       setError(formatError(caught));
@@ -243,6 +261,55 @@ export default function App() {
         current ? { ...current, credential: result.credential } : current,
       );
       setRepoVerification(result.verification);
+      setNotice(result.verification.message);
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfigurePat = async (token: string): Promise<boolean> => {
+    if (!selectedProjectId) return false;
+    setBusy('pat');
+    setError(null);
+    setNotice(null);
+    try {
+      const { credential } = await api.configurePat(selectedProjectId, token);
+      setProjectDetail((current) =>
+        current
+          ? {
+              ...current,
+              project: { ...current.project, credentialRef: credential.id },
+              patCredential: credential,
+            }
+          : current,
+      );
+      setPatVerification(null);
+      setNotice(
+        'GitHub PAT stored inside the VM. Verify PAT to check repository and pull request permissions.',
+      );
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      setPatVerification(null);
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleVerifyPat = async () => {
+    if (!selectedProjectId) return;
+    setBusy('verify-pat');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.verifyPat(selectedProjectId);
+      setProjectDetail((current) =>
+        current ? { ...current, patCredential: result.credential } : current,
+      );
+      setPatVerification(result.verification);
       setNotice(result.verification.message);
     } catch (caught) {
       setError(formatError(caught));
@@ -568,10 +635,14 @@ export default function App() {
                 <RepositoryCredentialPanel
                   project={selectedProject}
                   credential={projectDetail.credential}
+                  patCredential={projectDetail.patCredential}
                   verification={repoVerification}
+                  patVerification={patVerification}
                   busy={busy}
                   onGenerate={() => void handleGenerateRepoCredential()}
                   onVerify={() => void handleVerifyRepoAccess()}
+                  onConfigurePat={handleConfigurePat}
+                  onVerifyPat={() => void handleVerifyPat()}
                   onUpdateRepository={handleUpdateRepository}
                 />
               ) : null}
@@ -624,7 +695,7 @@ export default function App() {
                       Creating a run freezes this roster and the effective template versions.
                       Configuration changes during execution require stopping the run.
                       {!credentialReady
-                        ? ' Generate and verify a deploy key before creating this run.'
+                        ? ' Generate and verify a deploy key before creating this run, or configure and verify a fine-grained GitHub PAT.'
                         : ''}
                     </p>
                     <button

@@ -12,7 +12,23 @@ export interface WorktreeServiceOptions {
   workspaceRoot: string;
 }
 
+export interface TaskWorktreeCleanupResult {
+  branch: string;
+  path: string;
+  removed: boolean;
+  alreadyRemoved: boolean;
+}
+
+export interface TaskWorktreeCleaner {
+  cleanupTaskWorktree(
+    runId: string,
+    taskId: string,
+    mergeCommit?: string,
+  ): Promise<TaskWorktreeCleanupResult>;
+}
+
 const WORKTREE_CREATE_TIMEOUT_MS = 2 * 60_000;
+const WORKTREE_CLEANUP_TIMEOUT_MS = 60_000;
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
 
 function runKey(runId: string): string {
@@ -70,7 +86,7 @@ interface MaterializeInput {
  * orchestrator owns these worktrees; this service deliberately exposes no
  * force-push, rebase, reset, or branch-deletion operations.
  */
-export class WorktreeService {
+export class WorktreeService implements TaskWorktreeCleaner {
   constructor(private readonly options: WorktreeServiceOptions) {}
 
   async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
@@ -131,6 +147,122 @@ export class WorktreeService {
       path,
       baseCommit,
     });
+  }
+
+  /**
+   * Removes a merged task worktree and deletes its local task branch after
+   * evidence capture. It refuses dirty worktrees and branches that are not
+   * ancestors of the integration branch, and never touches integration/base
+   * branches or remote refs.
+   */
+  async cleanupTaskWorktree(
+    runId: string,
+    taskId: string,
+    mergeCommit?: string,
+  ): Promise<TaskWorktreeCleanupResult> {
+    const task = this.options.store.getTask(taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${taskId} was not found in run ${runId}`);
+    }
+    const branch = taskBranchName(runId, task);
+    const integrationBranch = integrationBranchName(runId);
+    if (branch === integrationBranch) {
+      throw unprocessable(
+        'WORKTREE_CLEANUP_FORBIDDEN',
+        'The integration branch cannot be removed by task cleanup',
+      );
+    }
+    const existing = this.options.store.getRunWorktree(runId, branch);
+    if (!existing || existing.status === 'removed') {
+      return {
+        branch,
+        path: existing?.path ?? taskWorktreePath(this.options.workspaceRoot, runId, task),
+        removed: false,
+        alreadyRemoved: true,
+      };
+    }
+
+    const workspace = this.requireWorkspace(runId);
+    const integration = this.options.store.getRunWorktree(runId, integrationBranch);
+    if (integration?.status !== 'ready') {
+      throw new AppError(
+        409,
+        'WORKTREE_NOT_READY',
+        `Run ${runId} needs a ready integration worktree before cleaning up a task worktree`,
+      );
+    }
+
+    const script = [
+      'set -e',
+      `repo=${shellQuote(workspace.vmWorkspacePath)}`,
+      `integration=${shellQuote(integration.path)}`,
+      `worktree_path=${shellQuote(existing.path)}`,
+      `branch=${shellQuote(branch)}`,
+      'if [ -d "$worktree_path" ]; then',
+      '  if [ -n "$(git -C "$worktree_path" status --porcelain)" ]; then',
+      '    echo WORKTREE_DIRTY',
+      '    exit 4',
+      '  fi',
+      'fi',
+      'if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then',
+      `  if ! git -C "$repo" merge-base --is-ancestor "refs/heads/$branch" ${shellQuote(
+        `refs/heads/${integrationBranch}`,
+      )}; then`,
+      '    echo BRANCH_NOT_MERGED',
+      '    exit 5',
+      '  fi',
+      'fi',
+      'if [ -d "$worktree_path" ]; then',
+      '  git -C "$repo" worktree remove "$worktree_path"',
+      'fi',
+      'if git -C "$integration" show-ref --verify --quiet "refs/heads/$branch"; then',
+      '  git -C "$integration" branch -d "$branch"',
+      'fi',
+      'echo TASK_WORKTREE_REMOVED',
+    ].join('\n');
+
+    const result = await this.options.vm.run(script, {
+      timeoutMs: WORKTREE_CLEANUP_TIMEOUT_MS,
+    });
+    if (result.exitCode === 4 || result.stdout.includes('WORKTREE_DIRTY')) {
+      throw new AppError(
+        409,
+        'TASK_WORKTREE_DIRTY',
+        `Task worktree ${existing.path} has uncommitted changes and was preserved`,
+        { branch, path: existing.path },
+      );
+    }
+    if (result.exitCode === 5 || result.stdout.includes('BRANCH_NOT_MERGED')) {
+      throw new AppError(
+        409,
+        'TASK_BRANCH_NOT_MERGED',
+        `Task branch ${branch} is not merged into ${integrationBranch} and was preserved`,
+        { branch, path: existing.path },
+      );
+    }
+    if (result.exitCode !== 0 || !result.stdout.includes('TASK_WORKTREE_REMOVED')) {
+      const message =
+        result.stderr.trim() || `Task worktree cleanup failed with exit code ${result.exitCode}`;
+      throw new AppError(502, 'TASK_WORKTREE_CLEANUP_FAILED', message, {
+        branch,
+        path: existing.path,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      });
+    }
+
+    this.options.store.markRunWorktreeRemoved(runId, branch);
+    this.options.store.appendEvent({
+      runId,
+      taskId: task.id,
+      type: 'run.task.worktree_removed',
+      payload: {
+        branch,
+        path: existing.path,
+        mergeCommit: mergeCommit ?? null,
+      },
+    });
+    return { branch, path: existing.path, removed: true, alreadyRemoved: false };
   }
 
   private requireWorkspace(runId: string): ReadyRunWorkspace {

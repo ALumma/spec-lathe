@@ -438,6 +438,91 @@ describe('RunService repository credential gate', () => {
     });
   });
 
+  it('uses a verified PAT as the active write credential and invalidates it on repository edits', async () => {
+    const project = createWriteProject();
+    const credential = store.upsertRepoCredential({
+      projectId: project.id,
+      kind: 'pat',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/project/github_token',
+      publicKey: '',
+      status: 'verified',
+      pullRequestAccess: 'verified',
+    });
+    store.setProjectCredentialRef(project.id, credential.id);
+
+    const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+    expect(created.run.repository?.credentialRef).toBe(credential.id);
+    expect(service.getProjectDetail(project.id).patCredential).toMatchObject({
+      id: credential.id,
+      status: 'verified',
+      pullRequestAccess: 'verified',
+    });
+
+    const updated = service.updateRepository(project.id, { baseBranch: 'release/v1' });
+    expect(updated.patCredential).toMatchObject({
+      id: credential.id,
+      status: 'pending',
+      pullRequestAccess: 'unchecked',
+    });
+  });
+
+  it('exposes parsed integration results and Git operations on run detail', async () => {
+    const project = createWriteProject();
+    const credential = store.upsertRepoCredential({
+      projectId: project.id,
+      kind: 'pat',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/project/github_token',
+      publicKey: '',
+      status: 'verified',
+      pullRequestAccess: 'verified',
+    });
+    store.setProjectCredentialRef(project.id, credential.id);
+    const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+    const runId = created.run.id;
+    const operation = store.beginGitOperation({
+      runId,
+      kind: 'push',
+      sourceBranch: 'integration',
+      targetBranch: 'integration',
+      sourceCommit: 'a'.repeat(40),
+      idempotencyKey: `push:${runId}:integration:${'a'.repeat(40)}`,
+      status: 'succeeded',
+    });
+    store.appendEvent({
+      runId,
+      type: 'run.integration.completed',
+      payload: {
+        policy: 'review',
+        autoMergeAllowed: false,
+        status: 'pr_open',
+        branch: 'integration',
+        baseBranch: 'main',
+        headCommit: 'a'.repeat(40),
+        prNumber: 12,
+        prUrl: 'https://github.com/example/spec-lathe/pull/12',
+        prState: 'open',
+        mergeCommit: null,
+        error: null,
+        feedback: null,
+      },
+    });
+
+    const detail = service.getRunDetail(runId);
+
+    expect(detail.integrationResult).toMatchObject({
+      policy: 'review',
+      autoMergeAllowed: false,
+      status: 'pr_open',
+      prNumber: 12,
+      prUrl: 'https://github.com/example/spec-lathe/pull/12',
+      prState: 'open',
+      mergeCommit: null,
+    });
+    expect(detail.gitOperations).toEqual([operation]);
+  });
+
   it('creates the integration worktree before starting execution', async () => {
     const worktrees = new FakeWorktrees();
     const withWorktrees = new RunService(store, agentsDir, 8, undefined, worktrees);

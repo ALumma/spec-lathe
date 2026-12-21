@@ -670,18 +670,18 @@ The initial release is accepted when:
 These notes reflect the current implementation and benchmark state; they do not reduce the product requirements.
 
 - Planner chat, bounded read-only repository inspection, tool-driven read-only planner file inspection (`repo_list`, `repo_read`, `repo_search`), structured blocking-question `awaiting_answers` handling with explicit answers/overrides, and separate plan synthesis are implemented; planner chat and plan synthesis are live-validated against TensorFold.
-- Tart VM lifecycle, programmatic start/stop, SSH execution, repository deploy-key generation/verification, run-workspace cloning, and bounded planner inspection are implemented and smoke-tested.
-- Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, tester/reviewer completion contracts, the completion gate, bounded four-round reviewer remediation with human-consultation fallback, an explicit post-exhaustion human decision to proceed without auto-merge (commit atomically with its audit event, move waiting runs back to approved so execution can be started explicitly, expose the forced review policy, and keep auto-merge disabled), and startup reconciliation are implemented.
+- Tart VM lifecycle, programmatic start/stop, SSH execution, repository deploy-key generation/verification, fine-grained PAT storage/verification, run-workspace cloning, and bounded planner inspection are implemented and smoke-tested (PAT storage/verification and finalization are unit-tested; live GitHub-backed validation remains).
+- Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, immediate merged-task worktree/local-branch cleanup, tester/reviewer completion contracts, the completion gate, bounded four-round reviewer remediation with human-consultation fallback, an explicit post-exhaustion human decision to proceed without auto-merge (commit atomically with its audit event, move waiting runs back to approved so execution can be started explicitly, expose the forced review policy, and keep auto-merge disabled), orchestrator-owned PAT-authenticated push/PR creation/update/feedback/merge finalization with idempotent Git/PR side-effect records and remote-state recovery, and startup reconciliation are implemented.
 - A live TensorFold/Tart smoke passed for one small plan on `DeepSeek-V4.1-Flash-1214`: planner inspection/synthesis, worker/tester/reviewer execution, evidence, reviewer pass, integration merge, completion gate, and usage accounting. Inference tool names use underscore form because TensorFold rejects dotted function names; legacy dotted template tool names are normalized.
 - Not yet implemented:
-  - fine-grained PAT credential storage in the VM, orchestrator-owned PR creation/handling, policy-gated base-branch push/merge, branch-protection/PR-rule handling, and Git/PR side-effect recovery
-  - immediate local task worktree/branch cleanup after merge
-  - truthful task-board, evidence, usage, log, PR-status, and agent-history UI plus SSE streaming and REST endpoints
+  - manual cleanup flow/confirmation for preserved failed/blocked worktrees, and real execution-started UI/endpoint to retry a blocked finalization beyond stop/resume/start execution
+  - turning PR checks/comments/reviews into structured remediation tasks (feedback is fetched and exposed, and merge rejections pause visibly)
+  - truthful task-board, evidence, usage, log, PR-status, and agent-history UI plus SSE streaming and full REST endpoints
   - agent-to-agent messaging and configured communication-topology enforcement
   - web template editing, configurable environment/secrets UI, Tailscale/launchd deployment automation, and secret redaction in stored logs/evidence
   - context summarization/compaction, persistent working notes, and full historical conversation retrieval
   - VM idle-stop enforcement and documented manual `tart clone` snapshot/restore procedure
-  - live crash/restart, inference-outage, 8-agent concurrency, and protected-branch end-to-end tests
+  - live GitHub-backed crash/restart, inference-outage, 8-agent concurrency, and protected-branch end-to-end tests
 - The current served model does not support native `response_format` or forced tool choice.
   - Tool calling is verified with `tool_choice: "auto"`.
   - Plan artifacts use prompt-validated JSON with bounded repair attempts.

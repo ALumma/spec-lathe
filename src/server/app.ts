@@ -15,9 +15,10 @@ import { IntegrationService } from './services/integration-service';
 import { PlannerService } from './services/planner-service';
 import { RepoCredentialService } from './services/repo-credential-service';
 import { SshRepositoryInspector, type RepositoryInspector } from './services/repository-inspector';
+import { RunFinalizationService, type RunFinalizer } from './services/run-finalization-service';
 import { RunService, type RunWorktreeProvisioner } from './services/run-service';
 import { RunWorkspaceService } from './services/run-workspace-service';
-import { WorktreeService } from './services/worktree-service';
+import { WorktreeService, type TaskWorktreeCleaner } from './services/worktree-service';
 import { NodeCommandRunner } from './vm/command-runner';
 import { SshVmCommandExecutor } from './vm/command-executor';
 import type { VmConfig } from './vm/config';
@@ -36,6 +37,8 @@ export interface BuildAppOptions {
   repoCredentialService?: RepoCredentialService;
   runWorkspaceService?: RunWorkspaceService;
   worktreeService?: RunWorktreeProvisioner;
+  worktreeCleaner?: TaskWorktreeCleaner;
+  finalizer?: RunFinalizer;
   agentRuntime?: AgentRuntime;
   executionScheduler?: ExecutionScheduler;
   integrationService?: IntegrationService;
@@ -95,6 +98,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         })
       : null;
   const worktreeService = options.worktreeService ?? realWorktrees;
+  const worktreeCleaner = options.worktreeCleaner ?? realWorktrees;
   const agentRuntime =
     options.agentRuntime ??
     (realWorktrees && vmCommandExecutor
@@ -111,6 +115,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       ? new IntegrationService({
           store,
           vm: vmCommandExecutor,
+          worktreeCleaner: worktreeCleaner ?? undefined,
+        })
+      : null);
+  const finalizer =
+    options.finalizer ??
+    (vmCommandExecutor && options.vmConfig
+      ? new RunFinalizationService({
+          store,
+          vm: vmCommandExecutor,
+          workspaceRoot: options.vmConfig.workspaceRoot,
+          worktreeCleaner: worktreeCleaner ?? undefined,
         })
       : null);
   const executionScheduler =
@@ -120,6 +135,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           store,
           runtime: agentRuntime,
           integrator: integrationService ?? undefined,
+          finalizer: finalizer ?? undefined,
         })
       : null);
   const service = new RunService(
@@ -166,6 +182,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const reconciled = store.reconcileInterruptedRuns();
     if (reconciled.runs > 0) {
       app.log.warn(reconciled, 'Reconciled interrupted runs');
+    }
+    const reconciledGit = store.reconcileInterruptedGitOperations();
+    if (reconciledGit.operations > 0) {
+      app.log.warn(reconciledGit, 'Reconciled interrupted Git/PR operations');
     }
   });
 

@@ -133,7 +133,8 @@ export function ProjectForm({ onCreate, busy = false }: ProjectFormProps) {
           <option value="write">Read-write</option>
         </select>
         <span className="field__hint">
-          Read-write requires a verified deploy key before a run can be created.
+          Read-write requires a verified deploy key or fine-grained GitHub PAT before a run can be
+          created. PR automation uses a fine-grained GitHub PAT.
         </span>
       </label>
 

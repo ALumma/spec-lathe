@@ -1,5 +1,5 @@
 import { effectiveIntegrationPolicy, isAutoMergeAllowed } from '../../shared/remediation';
-import type { RunTask } from '../../shared/types';
+import type { RunIntegrationResult, RunTask } from '../../shared/types';
 import { AppError } from '../errors';
 import type { Store, SyntheticTaskInput } from '../persistence/store';
 import { errorMessage } from '../vm/errors';
@@ -10,6 +10,7 @@ import {
   type FailedReview,
 } from './completion-gate';
 import type { TaskIntegrator } from './integration-service';
+import type { RunFinalizer } from './run-finalization-service';
 
 export interface SchedulerRuntime {
   runTask(runId: string, taskId: string): Promise<unknown>;
@@ -19,6 +20,7 @@ export interface ExecutionSchedulerOptions {
   store: Store;
   runtime: SchedulerRuntime;
   integrator?: TaskIntegrator;
+  finalizer?: RunFinalizer;
   completionGate?: CompletionGate;
   maxConcurrent?: number;
   retryDelayMs?: number;
@@ -32,11 +34,14 @@ const INTEGRATION_CODES = new Set([
   'TASK_MERGE_FAILED',
   'TASK_WORKTREE_DIRTY',
   'WORKTREE_NOT_READY',
+  'TASK_WORKTREE_CLEANUP_FAILED',
+  'TASK_BRANCH_NOT_MERGED',
 ]);
 const TERMINAL_INTEGRATION_CODES = new Set([
   'TASK_MERGE_CONFLICT',
   'TASK_WORKTREE_DIRTY',
   'TASK_NOT_SUCCEEDED',
+  'TASK_BRANCH_NOT_MERGED',
 ]);
 
 function normalizeScope(scope: string): string {
@@ -199,7 +204,7 @@ export class ExecutionScheduler {
           await sleep(wait);
           continue;
         }
-        const continues = this.finishRun(runId);
+        const continues = await this.finishRun(runId);
         if (continues) continue;
         return;
       }
@@ -374,7 +379,7 @@ export class ExecutionScheduler {
     return Number.isFinite(earliest) ? Math.max(earliest - now, 0) : 0;
   }
 
-  private finishRun(runId: string): boolean {
+  private async finishRun(runId: string): Promise<boolean> {
     const run = this.options.store.getRun(runId);
     if (!run || run.status !== 'executing') return false;
     const tasks = this.options.store.listRunTasks(runId);
@@ -391,8 +396,14 @@ export class ExecutionScheduler {
         decision,
       );
       if (gate.passed) {
+        const finalized = await this.finalizeIntegration(runId);
+        const completionError =
+          finalized.result?.status === 'blocked'
+            ? (finalized.result.error ?? 'PR integration is blocked')
+            : finalized.error;
         const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
           fromStatus: 'executing',
+          ...(completionError ? { error: completionError } : {}),
         });
         if (!updated) return false;
         this.options.store.appendEvent({
@@ -402,13 +413,26 @@ export class ExecutionScheduler {
             taskCount: tasks.length,
             integrationPolicy,
             autoMergeAllowed: isAutoMergeAllowed(plan?.integrationPolicy ?? 'review', decision),
+            ...(finalized.result
+              ? {
+                  integrationResult: finalized.result,
+                  reviewRequired: finalized.result.status === 'pr_open',
+                }
+              : {}),
+            ...(completionError ? { error: completionError } : {}),
           },
         });
         return false;
       }
       if (decision?.kind === 'proceed_without_auto_merge' && gate.failedReviews.length > 0) {
+        const finalized = await this.finalizeIntegration(runId);
+        const completionError =
+          finalized.result?.status === 'blocked'
+            ? (finalized.result.error ?? 'PR integration is blocked')
+            : finalized.error;
         const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
           fromStatus: 'executing',
+          ...(completionError ? { error: completionError } : {}),
         });
         if (!updated) return false;
         this.options.store.appendEvent({
@@ -423,6 +447,8 @@ export class ExecutionScheduler {
             outstandingIssues: gate.issues,
             requiredChanges: gate.requiredChanges,
             failedReviews: gate.failedReviews,
+            ...(finalized.result ? { integrationResult: finalized.result } : {}),
+            ...(completionError ? { error: completionError } : {}),
           },
         });
         return false;
@@ -468,6 +494,23 @@ export class ExecutionScheduler {
       },
     });
     return false;
+  }
+
+  private async finalizeIntegration(
+    runId: string,
+  ): Promise<{ result: RunIntegrationResult | null; error: string | null }> {
+    if (!this.options.finalizer) return { result: null, error: null };
+    try {
+      return { result: await this.options.finalizer.finalizeRun(runId), error: null };
+    } catch (error) {
+      const message = errorMessage(error);
+      this.options.store.appendEvent({
+        runId,
+        type: 'run.integration.failed',
+        payload: { error: message },
+      });
+      return { result: null, error: message };
+    }
   }
 
   private remediateFailedReviews(

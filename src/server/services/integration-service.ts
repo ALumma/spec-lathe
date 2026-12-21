@@ -4,11 +4,16 @@ import type { Store } from '../persistence/store';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
-import { integrationBranchName, taskBranchName } from './worktree-service';
+import {
+  integrationBranchName,
+  taskBranchName,
+  type TaskWorktreeCleaner,
+} from './worktree-service';
 
 export interface IntegrationServiceOptions {
   store: Store;
   vm: VmCommandExecutor;
+  worktreeCleaner?: TaskWorktreeCleaner;
 }
 
 export interface IntegrationResult {
@@ -62,7 +67,42 @@ export class IntegrationService implements TaskIntegrator {
     const taskBranch = taskBranchName(runId, task);
     const integration = this.options.store.getRunWorktree(runId, integrationBranch);
     const taskWorktree = this.options.store.getRunWorktree(runId, taskBranch);
-    if (integration?.status !== 'ready' || taskWorktree?.status !== 'ready') {
+    if (integration?.status !== 'ready') {
+      const message = `Task ${task.planTaskId} and the run integration worktree must both be ready before merging`;
+      this.recordFailure(task, taskBranch, integrationBranch, message, false);
+      throw new AppError(409, 'WORKTREE_NOT_READY', message);
+    }
+
+    // After immediate cleanup the task worktree row is `removed` and the
+    // local task branch is gone. Re-integration is then an idempotent no-op
+    // once the recorded merge commit is confirmed on the integration branch.
+    if (taskWorktree?.status === 'removed' || !taskWorktree) {
+      const prior = this.findPriorMerge(task.id, taskBranch);
+      if (prior) {
+        const ancestor = await this.options.vm.run(
+          `git -C ${shellQuote(integration.path)} merge-base --is-ancestor ${shellQuote(
+            prior.mergeCommit,
+          )} HEAD`,
+          { timeoutMs: MERGE_TIMEOUT_MS },
+        );
+        if (ancestor.exitCode === 0) {
+          const outcome: IntegrationResult = {
+            taskId: task.id,
+            taskBranch,
+            integrationBranch,
+            mergeCommit: prior.mergeCommit,
+            merged: false,
+            alreadyIntegrated: true,
+          };
+          await this.completeIntegration(runId, task, taskBranch, integrationBranch, outcome);
+          return outcome;
+        }
+      }
+      const message = `Task ${task.planTaskId} and the run integration worktree must both be ready before merging`;
+      this.recordFailure(task, taskBranch, integrationBranch, message, false);
+      throw new AppError(409, 'WORKTREE_NOT_READY', message);
+    }
+    if (taskWorktree.status !== 'ready') {
       const message = `Task ${task.planTaskId} and the run integration worktree must both be ready before merging`;
       this.recordFailure(task, taskBranch, integrationBranch, message, false);
       throw new AppError(409, 'WORKTREE_NOT_READY', message);
@@ -159,13 +199,24 @@ export class IntegrationService implements TaskIntegrator {
       alreadyIntegrated,
     };
 
+    await this.completeIntegration(runId, task, taskBranch, integrationBranch, outcome);
+    return outcome;
+  }
+
+  private async completeIntegration(
+    runId: string,
+    task: RunTask,
+    taskBranch: string,
+    integrationBranch: string,
+    outcome: IntegrationResult,
+  ): Promise<void> {
     this.options.store.appendTaskEvidence({
       taskId: task.id,
       taskAttemptId: this.latestAttemptId(task.id),
       kind: 'merge',
-      summary: alreadyIntegrated
-        ? `Branch ${taskBranch} was already merged at ${mergeCommit}`
-        : `Merged ${taskBranch} into ${integrationBranch} at ${mergeCommit}`,
+      summary: outcome.alreadyIntegrated
+        ? `Branch ${taskBranch} was already merged at ${outcome.mergeCommit}`
+        : `Merged ${taskBranch} into ${integrationBranch} at ${outcome.mergeCommit}`,
       payload: outcome,
     });
     this.options.store.appendEvent({
@@ -175,7 +226,65 @@ export class IntegrationService implements TaskIntegrator {
       payload: outcome,
     });
 
-    return outcome;
+    const cleaner = this.options.worktreeCleaner;
+    if (!cleaner) return;
+    try {
+      const cleanup = await cleaner.cleanupTaskWorktree(runId, task.id, outcome.mergeCommit);
+      if (cleanup.removed) {
+        this.options.store.appendTaskEvidence({
+          taskId: task.id,
+          taskAttemptId: this.latestAttemptId(task.id),
+          kind: 'worktree_cleanup',
+          summary: `Removed task worktree ${cleanup.path} and local branch ${cleanup.branch}`,
+          payload: cleanup,
+        });
+      }
+    } catch (error) {
+      const message = errorMessage(error);
+      this.options.store.appendTaskEvidence({
+        taskId: task.id,
+        taskAttemptId: this.latestAttemptId(task.id),
+        kind: 'cleanup_error',
+        summary: message,
+        payload: { taskBranch, error: message },
+      });
+      this.options.store.appendEvent({
+        runId,
+        taskId: task.id,
+        type: 'run.task.worktree_cleanup_failed',
+        payload: {
+          taskBranch,
+          error: message,
+          code: error instanceof AppError ? error.code : null,
+          mergeCommit: outcome.mergeCommit,
+        },
+      });
+      if (error instanceof AppError) throw error;
+      throw new AppError(502, 'TASK_WORKTREE_CLEANUP_FAILED', message, {
+        taskBranch,
+      });
+    }
+  }
+
+  private findPriorMerge(taskId: string, taskBranch: string): { mergeCommit: string } | null {
+    const evidence = this.options.store.listTaskEvidence(taskId);
+    for (let index = evidence.length - 1; index >= 0; index -= 1) {
+      const entry = evidence[index]!;
+      if (entry.kind !== 'merge') continue;
+      if (typeof entry.payload !== 'object' || entry.payload === null) continue;
+      const payload = entry.payload as {
+        taskBranch?: unknown;
+        mergeCommit?: unknown;
+      };
+      if (
+        payload.taskBranch === taskBranch &&
+        typeof payload.mergeCommit === 'string' &&
+        COMMIT_PATTERN.test(payload.mergeCommit)
+      ) {
+        return { mergeCommit: payload.mergeCommit };
+      }
+    }
+    return null;
   }
 
   private async assertTaskWorktreeClean(taskWorktree: RunWorktree): Promise<void> {

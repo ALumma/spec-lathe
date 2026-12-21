@@ -470,6 +470,21 @@ input[type='number'] {
   overflow-wrap: anywhere;
 }
 
+.pat-credential {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.pat-credential h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+.integration-result {
+  margin-bottom: 1rem;
+}
+
 /* Notices */
 
 .notice {

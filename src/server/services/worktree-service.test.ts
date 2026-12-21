@@ -448,4 +448,96 @@ describe('WorktreeService', () => {
       code: 'WORKTREE_BASE_UNAVAILABLE',
     });
   });
+
+  it('removes a merged task worktree and deletes its local task branch safely', async () => {
+    const { run, tasks } = createReadyRun();
+    const task = tasks[0]!;
+    const workspace = store.getRunWorkspace(run.id)!;
+    const integrationBranch = integrationBranchName(run.id);
+    const integrationPath = integrationWorktreePath(WORKSPACE_ROOT, run.id);
+    const taskBranch = taskBranchName(run.id, task);
+    const taskPath = taskWorktreePath(WORKSPACE_ROOT, run.id, task);
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: null,
+      branch: integrationBranch,
+      path: integrationPath,
+      baseCommit: BASE_COMMIT,
+      status: 'ready',
+    });
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: task.id,
+      branch: taskBranch,
+      path: taskPath,
+      baseCommit: INTEGRATION_HEAD,
+      status: 'ready',
+    });
+    vm.results.push({ stdout: 'TASK_WORKTREE_REMOVED\n', stderr: '', exitCode: 0 });
+
+    const result = await service.cleanupTaskWorktree(run.id, task.id, 'c'.repeat(40));
+
+    expect(result).toMatchObject({
+      branch: taskBranch,
+      path: taskPath,
+      removed: true,
+      alreadyRemoved: false,
+    });
+    expect(store.getRunWorktree(run.id, taskBranch)?.status).toBe('removed');
+    expect(vm.calls[0]?.command).toContain('worktree remove');
+    expect(vm.calls[0]?.command).toContain('branch -d "$branch"');
+    expect(vm.calls[0]?.command).toContain(`branch='${taskBranch}'`);
+    expect(vm.calls[0]?.command).not.toContain('branch -D');
+    expect(vm.calls[0]?.command).not.toContain('push');
+    expect(
+      store.listEvents(run.id).find((event) => event.type === 'run.task.worktree_removed')?.payload,
+    ).toMatchObject({ branch: taskBranch, path: taskPath, mergeCommit: 'c'.repeat(40) });
+
+    const repeated = await service.cleanupTaskWorktree(run.id, task.id);
+    expect(repeated).toMatchObject({ removed: false, alreadyRemoved: true });
+  });
+
+  it('preserves dirty or unmerged task worktrees during cleanup', async () => {
+    const { run, tasks } = createReadyRun();
+    const task = tasks[0]!;
+    const workspace = store.getRunWorkspace(run.id)!;
+    const integrationBranch = integrationBranchName(run.id);
+    const taskBranch = taskBranchName(run.id, task);
+    const taskPath = taskWorktreePath(WORKSPACE_ROOT, run.id, task);
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: null,
+      branch: integrationBranch,
+      path: integrationWorktreePath(WORKSPACE_ROOT, run.id),
+      baseCommit: BASE_COMMIT,
+      status: 'ready',
+    });
+    store.upsertRunWorktree({
+      runId: run.id,
+      runWorkspaceId: workspace.id,
+      taskId: task.id,
+      branch: taskBranch,
+      path: taskPath,
+      baseCommit: INTEGRATION_HEAD,
+      status: 'ready',
+    });
+    vm.results.push(
+      { stdout: 'WORKTREE_DIRTY\n', stderr: '', exitCode: 4 },
+      { stdout: 'BRANCH_NOT_MERGED\n', stderr: '', exitCode: 5 },
+    );
+
+    await expect(service.cleanupTaskWorktree(run.id, task.id)).rejects.toMatchObject({
+      code: 'TASK_WORKTREE_DIRTY',
+    });
+    await expect(service.cleanupTaskWorktree(run.id, task.id)).rejects.toMatchObject({
+      code: 'TASK_BRANCH_NOT_MERGED',
+    });
+    expect(store.getRunWorktree(run.id, taskBranch)?.status).toBe('ready');
+    expect(
+      store.listEvents(run.id).some((event) => event.type === 'run.task.worktree_removed'),
+    ).toBe(false);
+  });
 });
