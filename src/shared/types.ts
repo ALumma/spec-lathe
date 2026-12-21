@@ -1,5 +1,6 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { Plan, PlanQuestion } from './plan';
+import type { RemediationDecision } from './remediation';
 import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
 
 export type TaskKind = 'plan' | 'remediation' | 're_review';
@@ -178,6 +179,7 @@ export interface Run {
   planVersion: number;
   approvedPlanVersion: number | null;
   designApprovedAt: string | null;
+  remediationDecision: RemediationDecision | null;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
@@ -244,6 +246,14 @@ export interface BlockingQuestionState {
   unresolvedQuestionIds: string[];
 }
 
+export interface RemediationExhaustion {
+  planVersion: number | null;
+  remediationRounds: number;
+  maxRemediationRounds: number;
+  requiredChanges: string[];
+  issues: string[];
+}
+
 export interface RunDetail {
   run: Run;
   roster: RunAgent[];
@@ -256,6 +266,7 @@ export interface RunDetail {
   questionAnswers: QuestionAnswer[];
   questionOverride: QuestionOverride | null;
   unresolvedQuestionIds: string[];
+  remediationExhaustion: RemediationExhaustion | null;
 }
 
 export interface RunEvent {

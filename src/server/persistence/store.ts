@@ -34,6 +34,7 @@ import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../..
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 import { conflict } from '../errors';
+import type { RemediationDecision, RemediationDecisionKind } from '../../shared/remediation';
 
 interface ProjectRow {
   id: string;
@@ -57,6 +58,7 @@ interface RunRow {
   plan_version: number;
   approved_plan_version: number | null;
   design_approved_at: string | null;
+  remediation_decision_json: string | null;
   created_at: string;
   updated_at: string;
   started_at: string | null;
@@ -291,6 +293,28 @@ function repositoryFromConfig(configJson: string): RunRepositorySnapshot | null 
   return config.repository ?? null;
 }
 
+function remediationDecisionFromJson(value: string | null): RemediationDecision | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<RemediationDecision>;
+    if (
+      parsed.kind !== 'proceed_without_auto_merge' ||
+      parsed.decidedBy !== 'human' ||
+      typeof parsed.decidedAt !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      kind: parsed.kind,
+      decidedBy: 'human',
+      reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      decidedAt: parsed.decidedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function mapRun(row: RunRow): Run {
   return {
     id: row.id,
@@ -300,6 +324,7 @@ function mapRun(row: RunRow): Run {
     planVersion: row.plan_version,
     approvedPlanVersion: row.approved_plan_version,
     designApprovedAt: row.design_approved_at,
+    remediationDecision: remediationDecisionFromJson(row.remediation_decision_json ?? null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
@@ -871,6 +896,36 @@ export class Store {
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after stop');
     return run;
+  }
+
+  /**
+   * Records a durable human decision for a run stopped for human consultation
+   * after remediation exhaustion. The update is compare-and-set so concurrent
+   * decisions cannot overwrite the first choice or revive a run that moved on.
+   */
+  recordRemediationDecision(input: {
+    runId: string;
+    kind: RemediationDecisionKind;
+    decidedBy: 'human';
+    reason: string | null;
+  }): Run | null {
+    const timestamp = now();
+    const decision: RemediationDecision = {
+      kind: input.kind,
+      decidedBy: input.decidedBy,
+      reason: input.reason,
+      decidedAt: timestamp,
+    };
+    const result = this.db
+      .prepare(
+        `UPDATE runs
+         SET remediation_decision_json = ?, error = NULL, updated_at = ?
+         WHERE id = ? AND remediation_decision_json IS NULL
+           AND status IN ('waiting_for_user', 'stopped')`,
+      )
+      .run(JSON.stringify(decision), timestamp, input.runId);
+    if (result.changes === 0) return null;
+    return this.getRun(input.runId);
   }
 
   /**

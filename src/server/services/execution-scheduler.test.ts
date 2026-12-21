@@ -600,6 +600,76 @@ describe('ExecutionScheduler', () => {
     });
   });
 
+  it('completes without auto-merge after an explicit post-exhaustion human decision', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/a'] }),
+        task('T-2', 'reviewer', { dependsOn: ['T-1'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('reviewer', 1)],
+    );
+    const runtime = new FakeRuntime(store);
+    runtime.defaultReviewVerdict = 'fail';
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: new CompletionGate(store),
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.getRun(runId)?.remediationDecision).toBeNull();
+    const callCountAtExhaustion = runtime.calls.length;
+    const taskCountAtExhaustion = store.listRunTasks(runId).length;
+
+    const decided = store.recordRemediationDecision({
+      runId,
+      kind: 'proceed_without_auto_merge',
+      decidedBy: 'human',
+      reason: 'Review the branch manually',
+    });
+    expect(decided?.remediationDecision).toMatchObject({
+      kind: 'proceed_without_auto_merge',
+      decidedBy: 'human',
+      reason: 'Review the branch manually',
+    });
+    expect(decided?.error).toBeNull();
+
+    // Simulate the run being restarted after the decision was recorded.
+    store.setRunStatus(runId, 'executing', { fromStatus: 'waiting_for_user' });
+    await scheduler.run(runId);
+
+    const run = store.getRun(runId);
+    expect(run?.status).toBe('waiting_for_user');
+    expect(run?.error).toBeNull();
+    expect(runtime.calls).toHaveLength(callCountAtExhaustion);
+    expect(store.listRunTasks(runId)).toHaveLength(taskCountAtExhaustion);
+    expect(runtime.calls).toContain(taskIds.get('T-2'));
+
+    const events = store.listEvents(runId);
+    expect(events.filter((event) => event.type === 'run.remediation.exhausted')).toHaveLength(1);
+    expect(events.filter((event) => event.type === 'run.remediation.started')).toHaveLength(4);
+    const completed = events.findLast((event) => event.type === 'run.execution_completed');
+    expect(completed?.payload).toMatchObject({
+      taskCount: taskCountAtExhaustion,
+      integrationPolicy: 'review',
+      autoMergeAllowed: false,
+      reviewRequired: true,
+      remediationDecision: {
+        kind: 'proceed_without_auto_merge',
+        decidedBy: 'human',
+        reason: 'Review the branch manually',
+      },
+      requiredChanges: ['Fix the issue'],
+    });
+    expect(completed?.payload).toMatchObject({
+      failedReviews: [expect.objectContaining({ planTaskId: 'REVIEW-R4-T-2' })],
+    });
+  });
+
   it('escalates for human consultation when no remediation role can write', async () => {
     const researcher = {
       ...agentSnapshot('researcher', 1),

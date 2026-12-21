@@ -328,12 +328,17 @@ CREATE TABLE IF NOT EXISTS question_overrides (
 );
 `;
 
+const REMEDIATION_DECISION_MIGRATION = `
+ALTER TABLE runs ADD COLUMN remediation_decision_json TEXT;
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
   { version: 3, name: 'durable_execution_schema', sql: EXECUTION_SCHEMA_MIGRATION },
   { version: 4, name: 'review_remediation_tasks', sql: REVIEW_REMEDIATION_MIGRATION },
   { version: 5, name: 'blocking_question_state', sql: BLOCKING_QUESTIONS_MIGRATION },
+  { version: 6, name: 'remediation_decisions', sql: REMEDIATION_DECISION_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
 import { materializePlan, validatePlanContent } from '../../shared/plan';
+import { effectiveIntegrationPolicy } from '../../shared/remediation';
 import { isActiveRunStatus, type RunStatus } from '../../shared/status';
 import type {
   AgentTemplateSummary,
@@ -10,10 +11,12 @@ import type {
   ProjectDetail,
   QuestionAnswer,
   QuestionOverride,
+  RemediationExhaustion,
   RepoCredential,
   Run,
   RunAgent,
   RunDetail,
+  RunEvent,
   RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
@@ -22,6 +25,7 @@ import { conflict, notFound, unprocessable } from '../errors';
 import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
+import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function sha256(value: string): string {
@@ -204,6 +208,8 @@ export class RunService {
     const run = this.requireRun(runId);
     const plan = this.store.getPlan(runId);
     const questionState = this.questionState(runId, plan);
+    const events = this.store.listEvents(runId);
+    const remediationExhaustion = findRemediationExhaustion(events, plan?.version ?? null);
     return {
       run,
       roster: this.store.listRunAgents(runId),
@@ -212,10 +218,11 @@ export class RunService {
       tasks: this.store.listRunTasks(runId),
       worktrees: this.store.listRunWorktrees(runId),
       messages: this.store.listPlannerMessages(runId),
-      events: this.store.listEvents(runId),
+      events,
       questionAnswers: questionState.answers,
       questionOverride: questionState.override,
       unresolvedQuestionIds: questionState.unresolvedQuestionIds,
+      remediationExhaustion,
     };
   }
 
@@ -456,6 +463,77 @@ export class RunService {
     return this.getRunDetail(runId);
   }
 
+  /**
+   * Explicit human choice after the four-round review remediation limit:
+   * continue the run without automatic merging. Failed reviews stay on record
+   * and the effective integration policy is forced to review.
+   */
+  proceedWithoutAutoMerge(runId: string, rawReason?: string): RunDetail {
+    const run = this.requireRun(runId);
+    if (run.remediationDecision?.kind === 'proceed_without_auto_merge') {
+      return this.getRunDetail(runId);
+    }
+    if (run.status !== 'waiting_for_user' && run.status !== 'stopped') {
+      throw conflict(
+        'RUN_NOT_AWAITING_REMEDIATION_DECISION',
+        `Run ${runId} cannot record a remediation decision from status ${run.status}`,
+      );
+    }
+    const plan = this.store.getPlan(runId);
+    const exhaustion = findRemediationExhaustion(
+      this.store.listEvents(runId),
+      plan?.version ?? null,
+    );
+    if (!exhaustion) {
+      throw conflict(
+        'REMEDIATION_NOT_EXHAUSTED',
+        `Run ${runId} has not exhausted review remediation`,
+      );
+    }
+
+    const reason = rawReason?.trim() || null;
+    const gate = new CompletionGate(this.store).evaluate(runId);
+    const updated = this.store.recordRemediationDecision({
+      runId,
+      kind: 'proceed_without_auto_merge',
+      decidedBy: 'human',
+      reason,
+    });
+    if (!updated) {
+      const latest = this.requireRun(runId);
+      if (latest.remediationDecision?.kind === 'proceed_without_auto_merge') {
+        return this.getRunDetail(runId);
+      }
+      throw conflict(
+        'RUN_STATE_CHANGED',
+        `Run ${runId} changed while recording the remediation decision`,
+      );
+    }
+    const decision = updated.remediationDecision;
+    if (!decision) throw new Error('Remediation decision was not persisted');
+    const integrationPolicy = effectiveIntegrationPolicy(
+      plan?.integrationPolicy ?? 'auto-merge',
+      decision,
+    );
+    this.store.appendEvent({
+      runId,
+      type: 'run.remediation.proceeded_without_auto_merge',
+      payload: {
+        planVersion: plan?.version ?? null,
+        decision: decision.kind,
+        decidedBy: decision.decidedBy,
+        reason: decision.reason,
+        autoMergeAllowed: false,
+        integrationPolicy,
+        humanConsultationRequired: false,
+        failedReviews: gate.failedReviews,
+        requiredChanges: gate.requiredChanges,
+        issues: gate.issues,
+      },
+    });
+    return this.getRunDetail(runId);
+  }
+
   stopRun(runId: string): Run {
     const run = this.requireRun(runId);
     if (
@@ -615,6 +693,39 @@ export class RunService {
       });
     }
   }
+}
+
+function findRemediationExhaustion(
+  events: RunEvent[],
+  planVersion: number | null,
+): RemediationExhaustion | null {
+  for (const event of [...events].reverse()) {
+    if (event.type !== 'run.remediation.exhausted') continue;
+    const payload =
+      typeof event.payload === 'object' && event.payload !== null
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    const eventPlanVersion = typeof payload.planVersion === 'number' ? payload.planVersion : null;
+    if (eventPlanVersion !== null && planVersion !== null && eventPlanVersion !== planVersion) {
+      continue;
+    }
+    const strings = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+    return {
+      planVersion: eventPlanVersion,
+      remediationRounds:
+        typeof payload.remediationRounds === 'number' ? payload.remediationRounds : 0,
+      maxRemediationRounds:
+        typeof payload.maxRemediationRounds === 'number'
+          ? payload.maxRemediationRounds
+          : MAX_REVIEW_REMEDIATION_ROUNDS,
+      requiredChanges: strings(payload.requiredChanges),
+      issues: strings(payload.issues),
+    };
+  }
+  return null;
 }
 
 // Re-exported for convenience in route and future planner code.

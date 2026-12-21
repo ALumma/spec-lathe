@@ -6,6 +6,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { PlanContent } from '../shared/plan';
 import type { RunWorktree } from '../shared/types';
 import { buildApp } from './app';
+import { openDatabase } from './persistence/database';
+import { EMPTY_TASK_USAGE, Store } from './persistence/store';
 import type { RepoCredentialService } from './services/repo-credential-service';
 import type { VmService } from './vm/service';
 
@@ -687,5 +689,139 @@ describe('control-plane API', () => {
     });
     expect(missing.statusCode).toBe(404);
     expect(missing.json().error.code).toBe('PROJECT_NOT_FOUND');
+  });
+
+  it('exposes the post-exhaustion no-auto-merge decision through the API', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'spec-lathe-remediation-api-'));
+    const dbPath = join(directory, 'spec-lathe.db');
+    const target = await buildApp({ dbPath, agentsDir, logger: false });
+    const secondDb = openDatabase(dbPath);
+    const seeded = new Store(secondDb);
+    try {
+      await target.ready();
+
+      const projectResponse = await target.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload: {
+          name: 'Exhausted review project',
+          prdMarkdown: '# PRD\n\nBuild a thing.',
+          repoUrl: 'https://github.com/example/spec-lathe.git',
+        },
+      });
+      const projectId = projectResponse.json().project.id as string;
+      const runResponse = await target.inject({
+        method: 'POST',
+        url: `/api/projects/${projectId}/runs`,
+        payload: { agentCounts: { worker: 1, reviewer: 1 } },
+      });
+      const runId = runResponse.json().run.id as string;
+      await target.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+      await target.inject({ method: 'PUT', url: `/api/runs/${runId}/plan`, payload: plan() });
+      await target.inject({ method: 'POST', url: `/api/runs/${runId}/approve` });
+
+      seeded.startExecution(runId, seeded.getPlan(runId)!);
+      const tasks = seeded.listRunTasks(runId);
+      const reviewer = tasks.find((task) => task.role === 'reviewer')!;
+      const reviewerAgent = seeded.listRunAgents(runId).find((agent) => agent.role === 'reviewer')!;
+      const attempt = seeded.createTaskAttempt({ taskId: reviewer.id, agentId: reviewerAgent.id });
+      seeded.finishTaskAttempt(attempt.id, {
+        status: 'succeeded',
+        usage: EMPTY_TASK_USAGE,
+        resultSummary: 'Reviewer returned fail',
+        evidence: [],
+        error: null,
+      });
+      seeded.appendTaskEvidence({
+        taskId: reviewer.id,
+        taskAttemptId: attempt.id,
+        kind: 'review',
+        summary: 'Review verdict: fail',
+        payload: {
+          verdict: 'fail',
+          findings: ['The acceptance test still fails'],
+          requiredChanges: ['Fix the failing acceptance test'],
+        },
+      });
+      seeded.setRunAgentStatus(reviewerAgent.id, 'idle');
+      for (const task of tasks) seeded.setTaskStatus(task.id, 'succeeded');
+      seeded.setRunStatus(runId, 'waiting_for_user', {
+        fromStatus: 'executing',
+        error: 'Human consultation required: Review remediation reached its 4-round limit',
+      });
+      seeded.appendEvent({
+        runId,
+        type: 'run.remediation.exhausted',
+        payload: {
+          planVersion: 1,
+          reason: 'Review remediation reached its 4-round limit',
+          issues: ['Reviewer task T-2 returned verdict fail'],
+          requiredChanges: ['Fix the failing acceptance test'],
+          failedReviews: [],
+          remediationRounds: 4,
+          maxRemediationRounds: 4,
+          humanConsultationRequired: true,
+          autoMergeAllowed: false,
+        },
+      });
+
+      const detailBefore = await target.inject({ method: 'GET', url: `/api/runs/${runId}` });
+      expect(detailBefore.json()).toMatchObject({
+        remediationExhaustion: {
+          planVersion: 1,
+          remediationRounds: 4,
+          requiredChanges: ['Fix the failing acceptance test'],
+        },
+      });
+
+      const decided = await target.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/remediation/proceed-without-auto-merge`,
+        payload: { reason: 'Review the branch manually' },
+      });
+      expect(decided.statusCode).toBe(200);
+      expect(decided.json().run).toMatchObject({
+        status: 'waiting_for_user',
+        error: null,
+        remediationDecision: {
+          kind: 'proceed_without_auto_merge',
+          decidedBy: 'human',
+          reason: 'Review the branch manually',
+        },
+      });
+      const decisionEvent = decided
+        .json()
+        .events.find(
+          (event: { type: string }) =>
+            event.type === 'run.remediation.proceeded_without_auto_merge',
+        );
+      expect(decisionEvent?.payload).toMatchObject({
+        decision: 'proceed_without_auto_merge',
+        decidedBy: 'human',
+        autoMergeAllowed: false,
+        integrationPolicy: 'review',
+        humanConsultationRequired: false,
+      });
+
+      const repeated = await target.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/remediation/proceed-without-auto-merge`,
+        payload: { reason: 'Second click' },
+      });
+      expect(repeated.statusCode).toBe(200);
+      expect(repeated.json().run.remediationDecision.reason).toBe('Review the branch manually');
+      expect(
+        repeated
+          .json()
+          .events.filter(
+            (event: { type: string }) =>
+              event.type === 'run.remediation.proceeded_without_auto_merge',
+          ),
+      ).toHaveLength(1);
+    } finally {
+      secondDb.close();
+      await target.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

@@ -159,6 +159,13 @@ export const api = {
     return request(`/runs/${runId}/approve`, { method: 'POST' });
   },
 
+  proceedWithoutAutoMerge(runId: string, reason?: string): Promise<RunDetail> {
+    return request(`/runs/${runId}/remediation/proceed-without-auto-merge`, {
+      method: 'POST',
+      body: jsonBody(reason ? { reason } : {}),
+    });
+  },
+
   startExecution(runId: string): Promise<{ run: Run }> {
     return request(`/runs/${runId}/execution/start`, { method: 'POST' });
   },
