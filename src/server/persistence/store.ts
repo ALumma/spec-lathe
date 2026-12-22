@@ -1164,6 +1164,39 @@ export class Store {
   }
 
   /**
+   * Explicit user acceptance: compare-and-set from waiting_for_user to
+   * completed and append the audit event atomically. Returns null when the
+   * run is no longer waiting for acceptance.
+   */
+  completeRun(runId: string, note: string | null): Run | null {
+    const timestamp = now();
+    const completed = this.db.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE runs
+           SET status = 'completed', completed_at = ?, updated_at = ?, error = NULL
+           WHERE id = ? AND status = 'waiting_for_user'`,
+        )
+        .run(timestamp, timestamp, runId);
+      if (result.changes === 0) return false;
+      this.appendEvent({
+        runId,
+        type: 'run.completed',
+        payload: {
+          acceptedBy: 'user',
+          note,
+          completedAt: timestamp,
+        },
+      });
+      return true;
+    })();
+    if (!completed) return null;
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after completion');
+    return run;
+  }
+
+  /**
    * Records a durable human decision for a run stopped for human consultation
    * after remediation exhaustion. The decision, conditional status transition,
    * and audit event are committed atomically. The transition is evaluated

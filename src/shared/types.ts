@@ -471,6 +471,102 @@ export interface RunDetail {
   gitOperations: GitOperation[];
 }
 
+export interface TaskCompletionEvidence {
+  summary: string;
+  acceptanceCriteria: { criterion: string; evidence: string }[];
+  tests: { command: string; exitCode: number; summary: string }[];
+  unresolvedIssues: string[];
+  review: {
+    verdict: string;
+    findings: string[];
+    requiredChanges: string[];
+  } | null;
+}
+
+export interface TaskDiffEvidence {
+  toolCallId: string;
+  capturedAt: string;
+  diff: string;
+}
+
+export interface RunReportTask {
+  task: RunTask;
+  attempts: TaskAttempt[];
+  evidence: TaskEvidence[];
+  completion: TaskCompletionEvidence | null;
+  diffs: TaskDiffEvidence[];
+}
+
+export interface RunReportTestResult {
+  taskId: string;
+  planTaskId: string;
+  attemptId: number | null;
+  attemptNumber: number | null;
+  command: string;
+  exitCode: number;
+  stdout: string | null;
+  stderr: string | null;
+  createdAt: string;
+}
+
+export interface RunReportReview {
+  taskId: string;
+  planTaskId: string;
+  attemptId: number | null;
+  attemptNumber: number | null;
+  remediationRound: number;
+  verdict: string;
+  findings: string[];
+  requiredChanges: string[];
+  active: boolean;
+  createdAt: string;
+}
+
+export interface RunReportUsage {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  requestCount: number;
+  requestDurationMs: number;
+  models: string[];
+}
+
+export interface RunReportCompletion {
+  canComplete: boolean;
+  blockers: string[];
+  acceptedAt: string | null;
+  note: string | null;
+}
+
+export interface RunReport {
+  runId: string;
+  projectId: string;
+  generatedAt: string;
+  run: Run;
+  plan: {
+    version: number;
+    summary: string;
+    integrationPolicy: IntegrationPolicy;
+    effectiveIntegrationPolicy: IntegrationPolicy;
+  } | null;
+  completion: RunReportCompletion;
+  implementation: {
+    tasks: RunReportTask[];
+    totalTasks: number;
+    succeededTasks: number;
+    failedTasks: number;
+    blockedTasks: number;
+  };
+  tests: RunReportTestResult[];
+  reviews: RunReportReview[];
+  outstandingIssues: string[];
+  integration: RunIntegrationResult | null;
+  usage: RunReportUsage;
+  gitOperations: GitOperation[];
+}
+
 export interface RunEvent {
   seq: number;
   runId: string;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { IntegrationPolicy, Plan, PlanContent, PlanIssue } from '../../shared/plan';
+import type { Plan, PlanContent, PlanIssue } from '../../shared/plan';
 import { materializePlan, validatePlanContent } from '../../shared/plan';
 import { effectiveIntegrationPolicy, type RemediationDecision } from '../../shared/remediation';
 import { isActiveRunStatus, type RunStatus } from '../../shared/status';
@@ -9,7 +9,6 @@ import type {
   CreateProjectInput,
   Project,
   ProjectDetail,
-  PullRequestFeedback,
   QuestionAnswer,
   QuestionOverride,
   RemediationExhaustion,
@@ -22,7 +21,7 @@ import type {
   RunEvent,
   RunExecutionHistory,
   RunHistoryFilter,
-  RunIntegrationResult,
+  RunReport,
   RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
@@ -32,6 +31,7 @@ import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
+import { buildRunReport, parseIntegrationResult } from './run-report';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function sha256(value: string): string {
@@ -270,6 +270,48 @@ export class RunService {
 
   getRunRecord(runId: string): Run {
     return this.requireRun(runId);
+  }
+
+  getRunReport(runId: string): RunReport {
+    this.requireRun(runId);
+    return buildRunReport(this.store, runId);
+  }
+
+  /**
+   * Explicit user acceptance. A run can only be completed from
+   * `waiting_for_user` after tasks, gates, and integration are ready. The
+   * transition and audit event are atomic; repeating the call is idempotent.
+   */
+  completeRun(runId: string, rawNote?: string): { run: Run; report: RunReport } {
+    const run = this.requireRun(runId);
+    if (run.status === 'completed') {
+      return { run, report: buildRunReport(this.store, runId) };
+    }
+    if (run.status !== 'waiting_for_user') {
+      throw conflict(
+        'RUN_NOT_AWAITING_ACCEPTANCE',
+        `Run ${runId} cannot be completed from status ${run.status}`,
+      );
+    }
+    const report = buildRunReport(this.store, runId);
+    if (!report.completion.canComplete) {
+      throw conflict('RUN_NOT_READY_FOR_COMPLETION', `Run ${runId} is not ready for completion`, {
+        blockers: report.completion.blockers,
+      });
+    }
+    const note = rawNote?.trim() || null;
+    const completed = this.store.completeRun(runId, note);
+    if (!completed) {
+      const latest = this.requireRun(runId);
+      if (latest.status === 'completed') {
+        return { run: latest, report: buildRunReport(this.store, runId) };
+      }
+      throw conflict(
+        'RUN_STATE_CHANGED',
+        `Run ${runId} changed while recording completion acceptance`,
+      );
+    }
+    return { run: completed, report: buildRunReport(this.store, runId) };
   }
 
   getExecutionHistory(runId: string, filter: RunHistoryFilter = {}): RunExecutionHistory {
@@ -827,44 +869,6 @@ function parseRemediationExhaustion(
         : MAX_REVIEW_REMEDIATION_ROUNDS,
     requiredChanges: strings(payload.requiredChanges),
     issues: strings(payload.issues),
-  };
-}
-
-function parseIntegrationResult(event: RunEvent | null): RunIntegrationResult | null {
-  if (!event) return null;
-  const payload =
-    typeof event.payload === 'object' && event.payload !== null
-      ? (event.payload as Record<string, unknown>)
-      : {};
-  const policy = payload.policy;
-  const status = payload.status;
-  if (
-    (policy !== 'auto-merge' && policy !== 'review') ||
-    (status !== 'merged' && status !== 'pr_open' && status !== 'blocked')
-  ) {
-    return null;
-  }
-  const prState =
-    payload.prState === 'open' || payload.prState === 'closed' || payload.prState === 'merged'
-      ? payload.prState
-      : null;
-  const feedback =
-    typeof payload.feedback === 'object' && payload.feedback !== null
-      ? (payload.feedback as PullRequestFeedback)
-      : null;
-  return {
-    policy: policy as IntegrationPolicy,
-    autoMergeAllowed: payload.autoMergeAllowed === true,
-    status,
-    branch: typeof payload.branch === 'string' ? payload.branch : '',
-    baseBranch: typeof payload.baseBranch === 'string' ? payload.baseBranch : '',
-    headCommit: typeof payload.headCommit === 'string' ? payload.headCommit : null,
-    prNumber: typeof payload.prNumber === 'number' ? payload.prNumber : null,
-    prUrl: typeof payload.prUrl === 'string' ? payload.prUrl : null,
-    prState,
-    mergeCommit: typeof payload.mergeCommit === 'string' ? payload.mergeCommit : null,
-    error: typeof payload.error === 'string' ? payload.error : null,
-    feedback,
   };
 }
 

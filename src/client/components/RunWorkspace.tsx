@@ -8,6 +8,7 @@ import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
 import { RemediationDecisionPanel } from './RemediationDecisionPanel';
+import { RunReportPanel } from './RunReportPanel';
 import { StatusBadge } from './StatusBadge';
 
 interface RunWorkspaceProps {
@@ -26,6 +27,7 @@ interface RunWorkspaceProps {
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onOverrideQuestions: (reason: string) => Promise<void>;
   onProceedWithoutAutoMerge: (reason: string) => Promise<void>;
+  onCompleteRun: (note: string) => Promise<void>;
   onRefreshRun: () => void | Promise<void>;
 }
 
@@ -54,6 +56,7 @@ export function RunWorkspace({
   onAnswerQuestion,
   onOverrideQuestions,
   onProceedWithoutAutoMerge,
+  onCompleteRun,
   onRefreshRun,
 }: RunWorkspaceProps) {
   const {
@@ -68,7 +71,6 @@ export function RunWorkspace({
     unresolvedQuestionIds,
     remediationExhaustion,
   } = detail;
-  const integrationResult = detail.integrationResult ?? null;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
   const isActive = ACTIVE_STATUSES.has(run.status);
   const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
@@ -176,8 +178,8 @@ export function RunWorkspace({
       {run.status === 'approved' ? (
         <p className="notice notice--info">
           The design is approved. Starting execution creates the integration worktree and dispatches
-          tasks when the VM is configured. Progress is recorded in the event log; refresh to see new
-          events until the execution board is implemented.
+          tasks when the VM is configured. Progress appears in the task board and final report
+          below.
         </p>
       ) : null}
 
@@ -224,76 +226,6 @@ export function RunWorkspace({
         />
       ) : null}
 
-      {integrationResult ? (
-        <section className="panel integration-result" aria-labelledby="integration-result-title">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Integration</p>
-              <h2 id="integration-result-title">Integration result</h2>
-            </div>
-            <span className="count">{integrationResult.policy}</span>
-          </div>
-          <dl className="inspector-list">
-            <div>
-              <dt>Status</dt>
-              <dd>
-                {integrationResult.status === 'merged'
-                  ? 'Merged into base branch'
-                  : integrationResult.status === 'pr_open'
-                    ? 'Pull request open for review'
-                    : 'Integration blocked'}
-              </dd>
-            </div>
-            <div>
-              <dt>Branches</dt>
-              <dd>
-                {integrationResult.branch} → {integrationResult.baseBranch}
-              </dd>
-            </div>
-            <div>
-              <dt>Auto-merge</dt>
-              <dd>{integrationResult.autoMergeAllowed ? 'allowed by policy' : 'disabled'}</dd>
-            </div>
-            {integrationResult.prNumber ? (
-              <div>
-                <dt>Pull request</dt>
-                <dd>
-                  {integrationResult.prUrl ? (
-                    <a href={integrationResult.prUrl} target="_blank" rel="noreferrer">
-                      PR #{integrationResult.prNumber}
-                    </a>
-                  ) : (
-                    `PR #${integrationResult.prNumber}`
-                  )}
-                  {integrationResult.prState ? ` (${integrationResult.prState})` : ''}
-                </dd>
-              </div>
-            ) : null}
-            {integrationResult.mergeCommit ? (
-              <div>
-                <dt>Merge commit</dt>
-                <dd>{integrationResult.mergeCommit.slice(0, 12)}</dd>
-              </div>
-            ) : null}
-            {integrationResult.feedback ? (
-              <div>
-                <dt>PR feedback</dt>
-                <dd>
-                  {integrationResult.feedback.checks.length} check(s),{' '}
-                  {integrationResult.feedback.reviews.length} review(s),{' '}
-                  {integrationResult.feedback.comments.length} comment(s)
-                </dd>
-              </div>
-            ) : null}
-          </dl>
-          {integrationResult.error ? (
-            <p className="form-message form-message--error" role="alert">
-              {integrationResult.error}
-            </p>
-          ) : null}
-        </section>
-      ) : null}
-
       <ExecutionObservabilityPanel
         runId={run.id}
         selectedAgentId={selectedAgentId ?? selectedAgent?.id ?? null}
@@ -301,6 +233,19 @@ export function RunWorkspace({
         tasks={detail.tasks}
         onRefresh={onRefreshRun}
       />
+
+      {run.status === 'waiting_for_user' ||
+      run.status === 'completed' ||
+      detail.tasks.length > 0 ? (
+        <RunReportPanel
+          runId={run.id}
+          runStatus={run.status}
+          latestEventSeq={events.at(-1)?.seq ?? 0}
+          disabled={busy !== null}
+          completing={busy === 'complete'}
+          onComplete={onCompleteRun}
+        />
+      ) : null}
 
       <div className="workspace-grid">
         <section className="panel graph-panel" aria-labelledby="graph-title">

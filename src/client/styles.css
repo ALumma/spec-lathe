@@ -485,6 +485,88 @@ input[type='number'] {
   margin-bottom: 1rem;
 }
 
+.integration-feedback {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
+}
+
+.integration-feedback h3 {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.integration-feedback .observability-list {
+  gap: 0.4rem;
+}
+
+.run-report,
+.run-report__section {
+  margin-bottom: 1rem;
+}
+
+.run-report .integration-result {
+  margin-bottom: 0;
+}
+
+.run-report__section {
+  margin-top: 1rem;
+}
+
+.run-report__section h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+}
+
+.run-report__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: 1rem;
+}
+
+.run-report__tasks {
+  gap: 0.75rem;
+}
+
+.run-report__acceptance {
+  display: grid;
+  gap: 0.6rem;
+  justify-items: start;
+  margin-top: 0.5rem;
+}
+
+.run-report__acceptance label {
+  display: grid;
+  gap: 0.35rem;
+  width: 100%;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.run-report__acceptance textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.run-report__blockers {
+  padding: 0.65rem;
+  border: 1px solid rgb(255 131 122 / 35%);
+  border-radius: 0.6rem;
+  background: rgb(255 131 122 / 7%);
+  color: #ffc0bb;
+  font-size: 0.8rem;
+}
+
+.run-report__blockers ul,
+.run-report__issues {
+  margin: 0.4rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.run-report__issues {
+  color: #ffc0bb;
+}
+
 .task-board,
 .execution-history {
   margin-bottom: 1rem;

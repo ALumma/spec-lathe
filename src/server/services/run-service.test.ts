@@ -897,4 +897,272 @@ describe('RunService repository credential gate', () => {
       detail.events.filter((event) => event.type === 'run.remediation.exhausted'),
     ).toHaveLength(1);
   });
+
+  async function createReadyForCompletionRun(): Promise<string> {
+    const runId = await createPlanningRun();
+    service.submitPlan(runId, plan());
+    service.approvePlan(runId);
+    await service.startExecution(runId);
+    const tasks = store.listRunTasks(runId);
+    const agents = store.listRunAgents(runId);
+    const worker = tasks.find((task) => task.role === 'worker')!;
+    const workerAgent = agents.find((agent) => agent.role === 'worker')!;
+    const workerAttempt = store.createTaskAttempt({ taskId: worker.id, agentId: workerAgent.id });
+    store.appendTaskEvidence({
+      taskId: worker.id,
+      taskAttemptId: workerAttempt.id,
+      kind: 'summary',
+      summary: 'Implemented intake',
+      payload: {
+        summary: 'Implemented intake',
+        acceptanceCriteria: [
+          { criterion: 'The project can be fetched', evidence: 'npm test passed' },
+        ],
+        tests: [{ command: 'npm test', exitCode: 0, summary: 'passed' }],
+        unresolvedIssues: ['Clean up sample state later'],
+      },
+    });
+    store.finishTaskAttempt(workerAttempt.id, {
+      status: 'succeeded',
+      usage: { ...EMPTY_TASK_USAGE, inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+      resultSummary: 'Implemented intake',
+      evidence: [],
+      error: null,
+    });
+    const diffCall = store.beginToolCall({
+      runId,
+      agentId: workerAgent.id,
+      taskId: worker.id,
+      attemptId: workerAttempt.id,
+      toolCallId: 'diff-call-1',
+      toolName: 'git_diff',
+      arguments: {},
+    });
+    store.finishToolCall(diffCall.id, {
+      outcome: { ok: true, output: 'diff --git a/src/intake.ts b/src/intake.ts\n+export {};' },
+      durationMs: 5,
+    });
+    store.appendUsage({
+      runId,
+      agentId: workerAgent.id,
+      taskId: worker.id,
+      model: 'fake-model',
+      usage: { ...EMPTY_TASK_USAGE, inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+      requestDurationMs: 42,
+    });
+    store.setRunAgentStatus(workerAgent.id, 'idle');
+    store.setTaskStatus(worker.id, 'succeeded');
+
+    const reviewer = tasks.find((task) => task.role === 'reviewer')!;
+    const reviewerAgent = agents.find((agent) => agent.role === 'reviewer')!;
+    const reviewerAttempt = store.createTaskAttempt({
+      taskId: reviewer.id,
+      agentId: reviewerAgent.id,
+    });
+    store.appendTaskEvidence({
+      taskId: reviewer.id,
+      taskAttemptId: reviewerAttempt.id,
+      kind: 'review',
+      summary: 'Review verdict: pass',
+      payload: { verdict: 'pass', findings: ['Meets the requirements'], requiredChanges: [] },
+    });
+    store.appendTaskEvidence({
+      taskId: reviewer.id,
+      taskAttemptId: reviewerAttempt.id,
+      kind: 'summary',
+      summary: 'Review complete',
+      payload: {
+        summary: 'Review complete',
+        acceptanceCriteria: [
+          { criterion: 'The flow is verified', evidence: 'Inspected intake diff' },
+        ],
+        tests: [],
+        unresolvedIssues: [],
+        review: { verdict: 'pass', findings: ['Meets the requirements'], requiredChanges: [] },
+      },
+    });
+    store.finishTaskAttempt(reviewerAttempt.id, {
+      status: 'succeeded',
+      usage: EMPTY_TASK_USAGE,
+      resultSummary: 'Review complete',
+      evidence: [],
+      error: null,
+    });
+    store.setRunAgentStatus(reviewerAgent.id, 'idle');
+    store.setTaskStatus(reviewer.id, 'succeeded');
+
+    store.setRunStatus(runId, 'waiting_for_user', { fromStatus: 'executing' });
+    store.appendEvent({
+      runId,
+      type: 'run.execution_completed',
+      payload: { taskCount: tasks.length, integrationPolicy: 'auto-merge', autoMergeAllowed: true },
+    });
+    store.appendEvent({
+      runId,
+      type: 'run.integration.completed',
+      payload: {
+        policy: 'auto-merge',
+        autoMergeAllowed: true,
+        status: 'merged',
+        branch: 'spec-lathe/run-integration',
+        baseBranch: 'main',
+        headCommit: 'b'.repeat(40),
+        prNumber: 7,
+        prUrl: 'https://github.com/example/spec-lathe/pull/7',
+        prState: 'merged',
+        mergeCommit: 'c'.repeat(40),
+        error: null,
+        feedback: {
+          checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+          reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'Looks good' }],
+          comments: [{ author: 'reviewer', body: 'Nice work' }],
+        },
+      },
+    });
+    return runId;
+  }
+
+  it('builds a final report from tasks, attempts, evidence, tests, reviews, diffs, usage, and integration', async () => {
+    const runId = await createReadyForCompletionRun();
+
+    const report = service.getRunReport(runId);
+
+    expect(report.runId).toBe(runId);
+    expect(report.completion).toMatchObject({ canComplete: true, blockers: [], acceptedAt: null });
+    expect(report.plan).toMatchObject({ version: 1, integrationPolicy: 'auto-merge' });
+    expect(report.implementation).toMatchObject({
+      totalTasks: 2,
+      succeededTasks: 2,
+      failedTasks: 0,
+      blockedTasks: 0,
+    });
+    const worker = report.implementation.tasks.find((entry) => entry.task.planTaskId === 'T-1')!;
+    expect(worker.attempts).toHaveLength(1);
+    expect(worker.evidence.some((entry) => entry.kind === 'summary')).toBe(true);
+    expect(worker.diffs).toEqual([
+      expect.objectContaining({
+        toolCallId: 'diff-call-1',
+        diff: expect.stringContaining('diff --git a/src/intake.ts'),
+      }),
+    ]);
+    expect(report.tests).toEqual([]);
+    expect(report.reviews).toEqual([
+      expect.objectContaining({
+        planTaskId: 'T-2',
+        verdict: 'pass',
+        active: true,
+        findings: ['Meets the requirements'],
+      }),
+    ]);
+    expect(report.outstandingIssues).toEqual(['T-1: Clean up sample state later']);
+    expect(report.usage).toMatchObject({
+      totalTokens: 30,
+      requestCount: 1,
+      requestDurationMs: 42,
+      models: ['fake-model'],
+    });
+    expect(report.integration).toMatchObject({
+      status: 'merged',
+      prNumber: 7,
+      mergeCommit: 'c'.repeat(40),
+      feedback: {
+        checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+        reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'Looks good' }],
+        comments: [{ author: 'reviewer', body: 'Nice work' }],
+      },
+    });
+  });
+
+  it('completes a waiting run only through explicit user acceptance and records it once', async () => {
+    const runId = await createReadyForCompletionRun();
+
+    const first = service.completeRun(runId, 'Accepted after reviewing the report');
+    expect(first.run.status).toBe('completed');
+    expect(first.run.completedAt).toBeTruthy();
+    expect(first.report.completion).toMatchObject({
+      acceptedAt: first.run.completedAt,
+      note: 'Accepted after reviewing the report',
+      canComplete: false,
+    });
+    const completionEvents = store
+      .listEvents(runId)
+      .filter((event) => event.type === 'run.completed');
+    expect(completionEvents).toHaveLength(1);
+    expect(completionEvents[0]?.payload).toMatchObject({
+      acceptedBy: 'user',
+      note: 'Accepted after reviewing the report',
+      completedAt: first.run.completedAt,
+    });
+
+    const second = service.completeRun(runId, 'Another note');
+    expect(second.run.status).toBe('completed');
+    expect(second.run.completedAt).toBe(first.run.completedAt);
+    expect(store.listEvents(runId).filter((event) => event.type === 'run.completed')).toHaveLength(
+      1,
+    );
+  });
+
+  it('rejects completion before waiting_for_user or when the completion gate is unsatisfied', async () => {
+    const approvedRunId = await createApprovedRun(service);
+    expect(() => service.completeRun(approvedRunId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_AWAITING_ACCEPTANCE' }),
+    );
+    service.stopRun(approvedRunId);
+
+    const exhaustedRunId = await createExhaustedRun();
+    const report = service.getRunReport(exhaustedRunId);
+    expect(report.completion.canComplete).toBe(false);
+    expect(report.completion.blockers).toContain('Reviewer task T-2 returned verdict fail');
+    expect(() => service.completeRun(exhaustedRunId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_READY_FOR_COMPLETION' }),
+    );
+    expect(store.getRun(exhaustedRunId)?.status).toBe('waiting_for_user');
+  });
+
+  it('blocks completion when PR integration is blocked', async () => {
+    const runId = await createReadyForCompletionRun();
+    store.appendEvent({
+      runId,
+      type: 'run.integration.blocked',
+      payload: {
+        policy: 'auto-merge',
+        autoMergeAllowed: true,
+        status: 'blocked',
+        branch: 'spec-lathe/run-integration',
+        baseBranch: 'main',
+        headCommit: null,
+        prNumber: null,
+        prUrl: null,
+        prState: null,
+        mergeCommit: null,
+        error: 'Branch protection rejected the merge',
+        feedback: null,
+      },
+    });
+
+    const report = service.getRunReport(runId);
+    expect(report.completion.canComplete).toBe(false);
+    expect(report.completion.blockers).toContain(
+      'Integration is blocked: Branch protection rejected the merge',
+    );
+    expect(() => service.completeRun(runId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_READY_FOR_COMPLETION' }),
+    );
+  });
+
+  it('returns the run to waiting_for_user if the completion audit event cannot be recorded', async () => {
+    const runId = await createReadyForCompletionRun();
+    db.exec(`
+      CREATE TRIGGER fail_completion_event
+      BEFORE INSERT ON events
+      WHEN NEW.type = 'run.completed'
+      BEGIN
+        SELECT RAISE(ABORT, 'completion event insert failed');
+      END;
+    `);
+
+    expect(() => service.completeRun(runId, 'Accept')).toThrow(/completion event insert failed/);
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+    expect(store.getRun(runId)?.completedAt).toBeNull();
+  });
 });

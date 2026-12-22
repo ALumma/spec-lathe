@@ -489,6 +489,24 @@ export default function App() {
     }
   };
 
+  const handleCompleteRun = async (note: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('complete');
+    setError(null);
+    setNotice(null);
+    try {
+      await api.completeRun(runId, note || undefined);
+      await refreshRun(runId);
+      setNotice('Run accepted and marked complete.');
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleApprove = async () => {
     if (!runDetail) return;
     setBusy('approve');
@@ -690,6 +708,7 @@ export default function App() {
                   onAnswerQuestion={handleAnswerQuestion}
                   onOverrideQuestions={handleOverrideQuestions}
                   onProceedWithoutAutoMerge={handleProceedWithoutAutoMerge}
+                  onCompleteRun={handleCompleteRun}
                   onRefreshRun={() => {
                     if (runDetail) {
                       void refreshRun(runDetail.run.id).catch(() => undefined);
