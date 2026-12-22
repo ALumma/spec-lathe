@@ -257,9 +257,14 @@ export default function App() {
     setNotice(null);
     try {
       const result = await api.verifyRepoAccess(selectedProjectId);
-      setProjectDetail((current) =>
-        current ? { ...current, credential: result.credential } : current,
-      );
+      setProjectDetail((current) => {
+        if (!current) return current;
+        const project =
+          result.verification.ok && result.credential && !current.project.credentialRef
+            ? { ...current.project, credentialRef: result.credential.id }
+            : current.project;
+        return { ...current, project, credential: result.credential };
+      });
       setRepoVerification(result.verification);
       setNotice(result.verification.message);
     } catch (caught) {
@@ -306,9 +311,14 @@ export default function App() {
     setNotice(null);
     try {
       const result = await api.verifyPat(selectedProjectId);
-      setProjectDetail((current) =>
-        current ? { ...current, patCredential: result.credential } : current,
-      );
+      setProjectDetail((current) => {
+        if (!current) return current;
+        const project =
+          result.verification.ok && result.credential
+            ? { ...current.project, credentialRef: result.credential.id }
+            : current.project;
+        return { ...current, project, patCredential: result.credential };
+      });
       setPatVerification(result.verification);
       setNotice(result.verification.message);
     } catch (caught) {
