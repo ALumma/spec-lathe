@@ -31,7 +31,7 @@ import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
-import { buildRunReport, parseIntegrationResult } from './run-report';
+import { buildRunReport, resolveIntegrationResult } from './run-report';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
 function sha256(value: string): string {
@@ -234,19 +234,11 @@ export class RunService {
     const run = this.requireRun(runId);
     const plan = this.store.getPlan(runId);
     const questionState = this.questionState(runId, plan);
-    const events = this.store.listEvents(runId);
+    const events = this.store.listRecentEvents(runId);
     const remediationExhaustion = parseRemediationExhaustion(
       this.store.findLatestRunEvent(runId, 'run.remediation.exhausted', plan?.version ?? null),
       plan?.version ?? null,
     );
-    const integrationCompleted = this.store.findLatestRunEvent(runId, 'run.integration.completed');
-    const integrationBlocked = this.store.findLatestRunEvent(runId, 'run.integration.blocked');
-    const latestIntegration =
-      integrationCompleted && integrationBlocked
-        ? integrationCompleted.seq > integrationBlocked.seq
-          ? integrationCompleted
-          : integrationBlocked
-        : (integrationCompleted ?? integrationBlocked);
     return {
       run,
       roster: this.store.listRunAgents(runId),
@@ -263,7 +255,7 @@ export class RunService {
       effectiveIntegrationPolicy: plan
         ? effectiveIntegrationPolicy(plan.integrationPolicy, run.remediationDecision)
         : null,
-      integrationResult: parseIntegrationResult(latestIntegration),
+      integrationResult: resolveIntegrationResult(this.store, runId),
       gitOperations: this.store.listGitOperations(runId),
     };
   }
