@@ -89,4 +89,19 @@ describe('SshExecutor', () => {
     ]);
     expect(runner.runs[0]?.options?.timeoutMs).toBe(250);
   });
+
+  it('forwards stdin input for secret transfer', async () => {
+    const runner = new FakeRunner();
+    const executor = new SshExecutor(runner, {
+      user: 'admin',
+      port: 22,
+      keyPath: '/keys/spec-lathe',
+      connectTimeoutSeconds: 10,
+      commandTimeoutMs: 5_000,
+    });
+
+    await executor.run('192.168.64.4', 'cat > token', { input: 'github_pat_secret' });
+
+    expect(runner.runs[0]?.options?.input).toBe('github_pat_secret');
+  });
 });

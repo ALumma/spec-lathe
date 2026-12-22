@@ -170,4 +170,65 @@ describe('Store.reconcileInterruptedRuns', () => {
     expect(reconciled.runs).toBe(0);
     expect(store.getRun(run.id)?.status).toBe('stopped');
   });
+
+  it('records Git operation intents idempotently and reconciles interrupted ones', () => {
+    const { run } = createRunningAttempt();
+    const first = store.beginGitOperation({
+      runId: run.id,
+      kind: 'push',
+      sourceBranch: 'integration',
+      targetBranch: 'integration',
+      sourceCommit: 'a'.repeat(40),
+      idempotencyKey: `push:${run.id}:integration:${'a'.repeat(40)}`,
+      status: 'running',
+      metadata: { remote: 'https://github.com/example/spec-lathe.git' },
+    });
+    const repeated = store.beginGitOperation({
+      runId: run.id,
+      kind: 'push',
+      idempotencyKey: `push:${run.id}:integration:${'a'.repeat(40)}`,
+      status: 'running',
+    });
+    expect(repeated.id).toBe(first.id);
+    const pr = store.beginGitOperation({
+      runId: run.id,
+      kind: 'pr_create',
+      sourceBranch: 'integration',
+      targetBranch: 'main',
+      idempotencyKey: `pr_create:${run.id}:integration:main`,
+      status: 'running',
+    });
+    const succeeded = store.beginGitOperation({
+      runId: run.id,
+      kind: 'pr_merge',
+      idempotencyKey: `pr_merge:${run.id}:1:${'a'.repeat(40)}`,
+      status: 'succeeded',
+      prNumber: 1,
+      prUrl: 'https://github.com/example/spec-lathe/pull/1',
+    });
+    store.updateGitOperation(pr.id, {
+      prNumber: 1,
+      prUrl: 'https://github.com/example/spec-lathe/pull/1',
+      status: 'succeeded',
+    });
+
+    const reconciled = store.reconcileInterruptedGitOperations();
+
+    expect(reconciled).toEqual({ operations: 1, runs: [run.id] });
+    expect(store.getGitOperation(first.id)).toMatchObject({
+      status: 'pending',
+      error: expect.stringContaining('Interrupted by server restart'),
+    });
+    expect(store.getGitOperation(pr.id)?.status).toBe('succeeded');
+    expect(store.getGitOperation(succeeded.id)?.status).toBe('succeeded');
+    expect(store.listGitOperations(run.id)).toHaveLength(3);
+    const event = store
+      .listEvents(run.id)
+      .find((entry) => entry.type === 'run.git_operation.reconciled');
+    expect(event?.payload).toMatchObject({
+      operationIds: [first.id],
+      kinds: ['push'],
+      nextStatus: 'pending',
+    });
+  });
 });

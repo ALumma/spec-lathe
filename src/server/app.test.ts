@@ -583,6 +583,96 @@ describe('control-plane API', () => {
     await credentialApp.close();
   });
 
+  it('delegates PAT configuration and verification without echoing the token', async () => {
+    const projectId = '00000000-0000-4000-8000-000000000124';
+    const token = 'github_pat_test_token_1234567890';
+    const configured = {
+      id: 'pat-credential-1',
+      projectId,
+      kind: 'pat',
+      accessLevel: 'write',
+      vmKeyPath: '/Users/admin/spec-lathe/.spec-lathe/credentials/project/github_token',
+      publicKey: '',
+      status: 'pending',
+      pullRequestAccess: 'unchecked',
+      createdAt: '2026-12-12T00:00:00.000Z',
+      updatedAt: '2026-12-12T00:00:00.000Z',
+    };
+    const configurePat = vi.fn().mockResolvedValue(configured);
+    const verifyPat = vi.fn().mockResolvedValue({
+      credential: { ...configured, status: 'verified', pullRequestAccess: 'verified' },
+      verification: {
+        ok: true,
+        code: 'REPOSITORY_ACCESS_OK',
+        message: 'Repository and pull request access verified for branch main.',
+        branch: 'main',
+        remote: 'https://github.com/example/spec-lathe.git',
+        pullRequestAccess: 'verified',
+      },
+    });
+    const patApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      repoCredentialService: {
+        generate: vi.fn(),
+        verify: vi.fn(),
+        configurePat,
+        verifyPat,
+      } as unknown as RepoCredentialService,
+    });
+    await patApp.ready();
+
+    const configuredResponse = await patApp.inject({
+      method: 'PUT',
+      url: `/api/projects/${projectId}/repository/credential/pat`,
+      payload: { token },
+    });
+    expect(configuredResponse.statusCode).toBe(200);
+    expect(configuredResponse.json().credential).toMatchObject({
+      kind: 'pat',
+      status: 'pending',
+      pullRequestAccess: 'unchecked',
+    });
+    expect(configurePat).toHaveBeenCalledWith(projectId, token);
+    expect(configuredResponse.body).not.toContain(token);
+
+    const verifiedResponse = await patApp.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/repository/credential/pat/verify`,
+    });
+    expect(verifiedResponse.statusCode).toBe(200);
+    expect(verifiedResponse.json()).toMatchObject({
+      credential: { status: 'verified', pullRequestAccess: 'verified' },
+      verification: { ok: true, pullRequestAccess: 'verified' },
+    });
+    expect(verifyPat).toHaveBeenCalledWith(projectId);
+
+    const invalidToken = 'not-a-fine-grained-token';
+    const invalidResponse = await patApp.inject({
+      method: 'PUT',
+      url: `/api/projects/${projectId}/repository/credential/pat`,
+      payload: { token: invalidToken },
+    });
+    expect(invalidResponse.statusCode).toBe(400);
+    expect(configurePat).toHaveBeenCalledTimes(1);
+    expect(invalidResponse.body).not.toContain(invalidToken);
+
+    await patApp.close();
+  });
+
+  it('returns 503 for PAT configuration when the VM is not configured', async () => {
+    const project = await createProject();
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/projects/${project.id}/repository/credential/pat`,
+      payload: { token: 'github_pat_test_token_1234567890' },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json().error.code).toBe('VM_NOT_CONFIGURED');
+  });
+
   it('allows only one active run across projects', async () => {
     const firstProject = await createProject('First');
     const firstRun = await createRun(firstProject.id, { reviewer: 1, worker: 1 });

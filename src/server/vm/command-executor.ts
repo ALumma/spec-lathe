@@ -8,7 +8,7 @@ export interface RunningVmAccess {
 }
 
 export interface VmCommandExecutor {
-  run(command: string, options?: { timeoutMs?: number }): Promise<CommandResult>;
+  run(command: string, options?: { timeoutMs?: number; input?: string }): Promise<CommandResult>;
 }
 
 /**
@@ -21,7 +21,10 @@ export class SshVmCommandExecutor implements VmCommandExecutor {
     private readonly ssh: RemoteExecutor,
   ) {}
 
-  async run(command: string, options: { timeoutMs?: number } = {}): Promise<CommandResult> {
+  async run(
+    command: string,
+    options: { timeoutMs?: number; input?: string } = {},
+  ): Promise<CommandResult> {
     const instance = await this.vm.start();
     if (!instance.ipAddress) {
       throw new VmError('VM_IP_UNAVAILABLE', 'The VM is running but has no SSH address');

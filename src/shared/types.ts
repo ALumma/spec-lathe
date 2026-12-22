@@ -1,7 +1,12 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { IntegrationPolicy, Plan, PlanQuestion } from './plan';
 import type { RemediationDecision } from './remediation';
-import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from './repository';
+import type {
+  RepoAccess,
+  RepoCredentialKind,
+  RepoCredentialStatus,
+  RepoPullRequestAccess,
+} from './repository';
 
 export type TaskKind = 'plan' | 'remediation' | 're_review';
 
@@ -23,9 +28,12 @@ export interface RepoCredential {
   projectId: string;
   kind: RepoCredentialKind;
   accessLevel: RepoAccess;
+  /** Deploy-key private key path, or PAT secret-file path inside the VM. */
   vmKeyPath: string;
+  /** Deploy public key; empty for PAT credentials. */
   publicKey: string;
   status: RepoCredentialStatus;
+  pullRequestAccess: RepoPullRequestAccess;
   createdAt: string;
   updatedAt: string;
 }
@@ -36,6 +44,7 @@ export interface RepositoryAccessVerification {
   message: string;
   branch: string;
   remote: string;
+  pullRequestAccess?: RepoPullRequestAccess;
   stdout?: string;
   stderr?: string;
 }
@@ -73,7 +82,7 @@ export interface RunAgent {
 
 export type RunWorkspaceCloneStatus = 'pending' | 'cloning' | 'ready' | 'error';
 
-export type RunWorktreeStatus = 'creating' | 'ready' | 'error';
+export type RunWorktreeStatus = 'creating' | 'ready' | 'error' | 'removed';
 
 export interface RunWorkspace {
   id: string;
@@ -106,6 +115,68 @@ export interface RunAgentConfig extends RunAgent {
   tools: string[];
   permissions: string[];
   maxTurns: number;
+}
+
+export type GitOperationKind = 'push' | 'merge' | 'pr_create' | 'pr_update' | 'pr_merge';
+export type GitOperationStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+
+export interface GitOperation {
+  id: string;
+  runId: string;
+  taskId: string | null;
+  kind: GitOperationKind;
+  sourceBranch: string | null;
+  targetBranch: string | null;
+  sourceCommit: string | null;
+  targetCommit: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  idempotencyKey: string;
+  status: GitOperationStatus;
+  error: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
+export interface PullRequestReview {
+  author: string | null;
+  state: string;
+  body: string | null;
+}
+
+export interface PullRequestComment {
+  author: string | null;
+  body: string;
+}
+
+export interface PullRequestFeedback {
+  checks: PullRequestCheck[];
+  reviews: PullRequestReview[];
+  comments: PullRequestComment[];
+}
+
+export type RunIntegrationStatus = 'merged' | 'pr_open' | 'blocked';
+
+export interface RunIntegrationResult {
+  policy: IntegrationPolicy;
+  autoMergeAllowed: boolean;
+  status: RunIntegrationStatus;
+  branch: string;
+  baseBranch: string;
+  headCommit: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  prState: 'open' | 'closed' | 'merged' | null;
+  mergeCommit: string | null;
+  error: string | null;
+  feedback: PullRequestFeedback | null;
 }
 
 export interface TaskUsage {
@@ -268,6 +339,8 @@ export interface RunDetail {
   unresolvedQuestionIds: string[];
   remediationExhaustion: RemediationExhaustion | null;
   effectiveIntegrationPolicy: IntegrationPolicy | null;
+  integrationResult: RunIntegrationResult | null;
+  gitOperations: GitOperation[];
 }
 
 export interface RunEvent {
@@ -283,7 +356,10 @@ export interface RunEvent {
 export interface ProjectDetail {
   project: Project;
   runs: Run[];
+  /** SSH deploy-key credential when configured. */
   credential: RepoCredential | null;
+  /** Fine-grained GitHub PAT credential when configured. */
+  patCredential: RepoCredential | null;
 }
 
 export interface CreateProjectInput {

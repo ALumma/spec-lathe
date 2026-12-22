@@ -3,7 +3,9 @@ import {
   DEFAULT_BASE_BRANCH,
   isAllowedGitHubRemoteUrl,
   isValidBranchName,
+  isValidGitHubPatToken,
   type RepoAccess,
+  type RepoPullRequestAccess,
 } from '../../shared/repository';
 import type {
   Project,
@@ -15,30 +17,59 @@ import type {
 interface RepositoryCredentialPanelProps {
   project: Project;
   credential: RepoCredential | null;
+  patCredential: RepoCredential | null;
   verification: RepositoryAccessVerification | null;
+  patVerification: RepositoryAccessVerification | null;
   busy?: string | null;
   onGenerate: () => void;
   onVerify: () => void;
+  onConfigurePat: (token: string) => Promise<boolean>;
+  onVerifyPat: () => void;
   onUpdateRepository: (input: UpdateProjectRepositoryInput) => Promise<boolean>;
+}
+
+function pullRequestAccessLabel(value: RepoPullRequestAccess): string {
+  switch (value) {
+    case 'verified':
+      return 'verified (read/write)';
+    case 'unchecked':
+      return 'not verified';
+    case 'unavailable':
+      return 'unavailable';
+    default:
+      return 'not applicable';
+  }
 }
 
 export function RepositoryCredentialPanel({
   project,
   credential,
+  patCredential,
   verification,
+  patVerification,
   busy = null,
   onGenerate,
   onVerify,
+  onConfigurePat,
+  onVerifyPat,
   onUpdateRepository,
 }: RepositoryCredentialPanelProps) {
   const writeAccess = project.repoAccess === 'write';
-  const working = busy === 'credential' || busy === 'verify-repo' || busy === 'repository-settings';
+  const working =
+    busy === 'credential' ||
+    busy === 'verify-repo' ||
+    busy === 'repository-settings' ||
+    busy === 'pat' ||
+    busy === 'verify-pat';
   const [editing, setEditing] = useState(false);
   const [repoUrl, setRepoUrl] = useState(project.repoUrl ?? '');
   const [baseBranch, setBaseBranch] = useState(project.baseBranch);
   const [repoAccess, setRepoAccess] = useState<RepoAccess>(project.repoAccess);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [patToken, setPatToken] = useState('');
+  const [patError, setPatError] = useState<string | null>(null);
+  const [savingPat, setSavingPat] = useState(false);
 
   useEffect(() => {
     setRepoUrl(project.repoUrl ?? '');
@@ -79,6 +110,27 @@ export function RepositoryCredentialPanel({
       if (saved) setEditing(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSavePat = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const token = patToken.trim();
+    if (!isValidGitHubPatToken(token)) {
+      setPatError('Enter a fine-grained GitHub token beginning with github_pat_.');
+      return;
+    }
+    setPatError(null);
+    setSavingPat(true);
+    try {
+      const saved = await onConfigurePat(token);
+      if (saved) {
+        setPatToken('');
+      } else {
+        setPatError('The GitHub token was not saved. Check the error details and try again.');
+      }
+    } finally {
+      setSavingPat(false);
     }
   };
 
@@ -142,7 +194,7 @@ export function RepositoryCredentialPanel({
               <option value="write">Read-write</option>
             </select>
             <span className="field__hint">
-              Changing the remote, branch, or access level requires re-verifying the deploy key.
+              Changing the remote, branch, or access level requires re-verifying credentials.
             </span>
           </label>
 
@@ -176,13 +228,21 @@ export function RepositoryCredentialPanel({
               <dt>Deploy key</dt>
               <dd>{credential ? credential.status : 'not generated'}</dd>
             </div>
+            <div>
+              <dt>GitHub PAT</dt>
+              <dd>{patCredential ? patCredential.status : 'not configured'}</dd>
+            </div>
+            <div>
+              <dt>Pull requests</dt>
+              <dd>{pullRequestAccessLabel(patCredential?.pullRequestAccess ?? 'unchecked')}</dd>
+            </div>
           </dl>
 
           {!credential ? (
             <>
               <p className="muted">
                 {writeAccess
-                  ? 'Write access requires an SSH deploy key with write permission. Spec Lathe generates the key inside the VM; the private half never leaves the guest.'
+                  ? 'Write access requires a verified repository credential. Spec Lathe generates deploy keys inside the VM; the private half never leaves the guest. PR automation needs a fine-grained GitHub PAT.'
                   : 'Public read-only repositories can be verified without a key. Generate a deploy key for a private repository.'}
               </p>
               <div className="credential-actions">
@@ -238,6 +298,65 @@ export function RepositoryCredentialPanel({
               {verification.message}
             </p>
           ) : null}
+
+          <div className="pat-credential">
+            <h3>GitHub PAT automation</h3>
+            <p className="muted">
+              PR creation and automatic merging require a fine-grained GitHub PAT with Metadata
+              read, Contents read/write, and Pull requests read/write permissions. The token is
+              stored only inside the VM and is never shown again.
+            </p>
+            <form className="credential-form" onSubmit={handleSavePat}>
+              <label className="field">
+                <span className="field__label">GitHub fine-grained PAT</span>
+                <input
+                  name="patToken"
+                  type="password"
+                  value={patToken}
+                  onChange={(event) => setPatToken(event.target.value)}
+                  placeholder="github_pat_…"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <span className="field__hint">
+                  {patCredential
+                    ? `PAT status: ${patCredential.status}. Saving a new token replaces it and requires verification.`
+                    : 'Saving stores the token in the VM and sets it as the active project credential.'}
+                </span>
+              </label>
+              {patError ? (
+                <p className="form-message form-message--error" role="alert">
+                  {patError}
+                </p>
+              ) : null}
+              <div className="credential-actions">
+                <button
+                  className="button button--primary"
+                  type="submit"
+                  disabled={savingPat || working}
+                >
+                  {savingPat || busy === 'pat' ? 'Saving token…' : 'Save GitHub token'}
+                </button>
+                {patCredential ? (
+                  <button className="button" type="button" onClick={onVerifyPat} disabled={working}>
+                    {busy === 'verify-pat' ? 'Verifying PAT…' : 'Verify PAT'}
+                  </button>
+                ) : null}
+              </div>
+            </form>
+            {patVerification ? (
+              <p
+                className={
+                  patVerification.ok
+                    ? 'form-message form-message--success'
+                    : 'form-message form-message--error'
+                }
+                role={patVerification.ok ? 'status' : 'alert'}
+              >
+                {patVerification.message}
+              </p>
+            ) : null}
+          </div>
         </>
       )}
     </section>

@@ -85,7 +85,11 @@ export const api = {
   updateProjectRepository(
     projectId: string,
     input: UpdateProjectRepositoryInput,
-  ): Promise<{ project: Project; credential: RepoCredential | null }> {
+  ): Promise<{
+    project: Project;
+    credential: RepoCredential | null;
+    patCredential: RepoCredential | null;
+  }> {
     return request(`/projects/${projectId}/repository`, {
       method: 'PATCH',
       body: jsonBody(input),
@@ -100,6 +104,19 @@ export const api = {
     projectId: string,
   ): Promise<{ credential: RepoCredential | null; verification: RepositoryAccessVerification }> {
     return request(`/projects/${projectId}/repository/verify`, { method: 'POST' });
+  },
+
+  configurePat(projectId: string, token: string): Promise<{ credential: RepoCredential }> {
+    return request(`/projects/${projectId}/repository/credential/pat`, {
+      method: 'PUT',
+      body: jsonBody({ token }),
+    });
+  },
+
+  verifyPat(
+    projectId: string,
+  ): Promise<{ credential: RepoCredential | null; verification: RepositoryAccessVerification }> {
+    return request(`/projects/${projectId}/repository/credential/pat/verify`, { method: 'POST' });
   },
 
   createRun(projectId: string, input: CreateRunInput): Promise<{ run: Run; roster: RunAgent[] }> {

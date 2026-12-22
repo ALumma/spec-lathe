@@ -7,6 +7,9 @@ import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
   AgentSession,
   AgentSessionStatus,
+  GitOperation,
+  GitOperationKind,
+  GitOperationStatus,
   PlannerMessage,
   PlannerMessageRole,
   Project,
@@ -30,7 +33,12 @@ import type {
   TaskUsage,
   UsageLedgerEntry,
 } from '../../shared/types';
-import type { RepoAccess, RepoCredentialKind, RepoCredentialStatus } from '../../shared/repository';
+import type {
+  RepoAccess,
+  RepoCredentialKind,
+  RepoCredentialStatus,
+  RepoPullRequestAccess,
+} from '../../shared/repository';
 import type { DatabaseConnection } from './database';
 import type { RunAgentSnapshot } from '../domain/templates';
 import { conflict } from '../errors';
@@ -145,6 +153,26 @@ interface RepoCredentialRow {
   vm_key_path: string | null;
   public_key: string | null;
   status: RepoCredentialStatus;
+  pull_request_access: RepoPullRequestAccess;
+  created_at: string;
+  updated_at: string;
+}
+
+interface GitOperationRow {
+  id: string;
+  run_id: string;
+  task_id: string | null;
+  operation_kind: GitOperationKind;
+  source_branch: string | null;
+  target_branch: string | null;
+  source_commit: string | null;
+  target_commit: string | null;
+  pr_number: number | null;
+  pr_url: string | null;
+  idempotency_key: string;
+  status: GitOperationStatus;
+  error: string | null;
+  metadata_json: string;
   created_at: string;
   updated_at: string;
 }
@@ -412,6 +440,37 @@ function mapRepoCredential(row: RepoCredentialRow): RepoCredential {
     vmKeyPath: row.vm_key_path ?? '',
     publicKey: row.public_key ?? '',
     status: row.status,
+    pullRequestAccess: row.pull_request_access ?? 'not_applicable',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapGitOperation(row: GitOperationRow): GitOperation {
+  let metadata: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.metadata_json) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      metadata = parsed as Record<string, unknown>;
+    }
+  } catch {
+    metadata = {};
+  }
+  return {
+    id: row.id,
+    runId: row.run_id,
+    taskId: row.task_id,
+    kind: row.operation_kind,
+    sourceBranch: row.source_branch,
+    targetBranch: row.target_branch,
+    sourceCommit: row.source_commit,
+    targetCommit: row.target_commit,
+    prNumber: row.pr_number,
+    prUrl: row.pr_url,
+    idempotencyKey: row.idempotency_key,
+    status: row.status,
+    error: row.error,
+    metadata,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1152,6 +1211,20 @@ export class Store {
     return this.getRunWorktree(runId, branch);
   }
 
+  /**
+   * Records that a merged task worktree and its local branch were removed.
+   * The row is retained for audit while the task is no longer considered ready.
+   */
+  markRunWorktreeRemoved(runId: string, branch: string): RunWorktree | null {
+    this.db
+      .prepare(
+        `UPDATE run_worktrees SET status = 'removed', updated_at = ?
+         WHERE run_id = ? AND branch = ?`,
+      )
+      .run(now(), runId, branch);
+    return this.getRunWorktree(runId, branch);
+  }
+
   getTaskAttempt(id: number): TaskAttempt | null {
     const row = this.db.prepare('SELECT * FROM task_attempts WHERE id = ?').get(id) as
       TaskAttemptRow | undefined;
@@ -1533,19 +1606,23 @@ export class Store {
     vmKeyPath: string;
     publicKey: string;
     status: RepoCredentialStatus;
+    pullRequestAccess?: RepoPullRequestAccess;
   }): RepoCredential {
     const timestamp = now();
+    const pullRequestAccess =
+      input.pullRequestAccess ?? (input.kind === 'pat' ? 'unchecked' : 'not_applicable');
     this.db
       .prepare(
         `INSERT INTO repo_credentials (
           id, project_id, credential_kind, access_level, vm_key_path, public_key, status,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pull_request_access, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(project_id, credential_kind) DO UPDATE SET
           access_level = excluded.access_level,
           vm_key_path = excluded.vm_key_path,
           public_key = excluded.public_key,
           status = excluded.status,
+          pull_request_access = excluded.pull_request_access,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -1556,6 +1633,7 @@ export class Store {
         input.vmKeyPath,
         input.publicKey,
         input.status,
+        pullRequestAccess,
         timestamp,
         timestamp,
       );
@@ -1565,10 +1643,20 @@ export class Store {
     return credential;
   }
 
-  updateRepoCredentialStatus(id: string, status: RepoCredentialStatus): RepoCredential {
+  updateRepoCredentialStatus(
+    id: string,
+    status: RepoCredentialStatus,
+    pullRequestAccess?: RepoPullRequestAccess,
+    accessLevel?: RepoAccess,
+  ): RepoCredential {
     this.db
-      .prepare('UPDATE repo_credentials SET status = ?, updated_at = ? WHERE id = ?')
-      .run(status, now(), id);
+      .prepare(
+        `UPDATE repo_credentials
+         SET status = ?, pull_request_access = COALESCE(?, pull_request_access),
+             access_level = COALESCE(?, access_level), updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, pullRequestAccess ?? null, accessLevel ?? null, now(), id);
     const credential = this.getRepoCredentialById(id);
     if (!credential) throw new Error('Repository credential not found');
     return credential;
@@ -1695,6 +1783,164 @@ export class Store {
     const instance = this.getVmInstance(input.provider, input.vmName);
     if (!instance) throw new Error('VM instance upsert failed');
     return instance;
+  }
+
+  getGitOperation(id: string): GitOperation | null {
+    const row = this.db.prepare('SELECT * FROM git_operations WHERE id = ?').get(id) as
+      GitOperationRow | undefined;
+    return row ? mapGitOperation(row) : null;
+  }
+
+  getGitOperationByKey(idempotencyKey: string): GitOperation | null {
+    const row = this.db
+      .prepare('SELECT * FROM git_operations WHERE idempotency_key = ?')
+      .get(idempotencyKey) as GitOperationRow | undefined;
+    return row ? mapGitOperation(row) : null;
+  }
+
+  listGitOperations(runId: string): GitOperation[] {
+    const rows = this.db
+      .prepare('SELECT * FROM git_operations WHERE run_id = ? ORDER BY rowid ASC')
+      .all(runId) as GitOperationRow[];
+    return rows.map(mapGitOperation);
+  }
+
+  /**
+   * Records a Git/PR side-effect intent before it is executed. Idempotency keys
+   * uniquely identify the operation so retries reuse the same audit row.
+   */
+  beginGitOperation(input: {
+    runId: string;
+    taskId?: string | null;
+    kind: GitOperationKind;
+    sourceBranch?: string | null;
+    targetBranch?: string | null;
+    sourceCommit?: string | null;
+    targetCommit?: string | null;
+    prNumber?: number | null;
+    prUrl?: string | null;
+    idempotencyKey: string;
+    status?: GitOperationStatus;
+    error?: string | null;
+    metadata?: Record<string, unknown>;
+  }): GitOperation {
+    const existing = this.getGitOperationByKey(input.idempotencyKey);
+    if (existing) return existing;
+    const id = randomUUID();
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO git_operations (
+          id, run_id, task_id, operation_kind, source_branch, target_branch, source_commit,
+          target_commit, pr_number, pr_url, idempotency_key, status, error, metadata_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.runId,
+        input.taskId ?? null,
+        input.kind,
+        input.sourceBranch ?? null,
+        input.targetBranch ?? null,
+        input.sourceCommit ?? null,
+        input.targetCommit ?? null,
+        input.prNumber ?? null,
+        input.prUrl ?? null,
+        input.idempotencyKey,
+        input.status ?? 'running',
+        input.error ?? null,
+        JSON.stringify(input.metadata ?? {}),
+        timestamp,
+        timestamp,
+      );
+    const operation = this.getGitOperation(id);
+    if (!operation) throw new Error('Git operation insert failed');
+    return operation;
+  }
+
+  updateGitOperation(
+    id: string,
+    patch: {
+      status?: GitOperationStatus;
+      sourceBranch?: string | null;
+      targetBranch?: string | null;
+      sourceCommit?: string | null;
+      targetCommit?: string | null;
+      prNumber?: number | null;
+      prUrl?: string | null;
+      error?: string | null;
+      metadata?: Record<string, unknown>;
+    },
+  ): GitOperation {
+    const existing = this.getGitOperation(id);
+    if (!existing) throw new Error(`Git operation not found: ${id}`);
+    this.db
+      .prepare(
+        `UPDATE git_operations
+         SET status = ?, source_branch = ?, target_branch = ?, source_commit = ?,
+             target_commit = ?, pr_number = ?, pr_url = ?, error = ?, metadata_json = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        'sourceBranch' in patch ? (patch.sourceBranch ?? null) : existing.sourceBranch,
+        'targetBranch' in patch ? (patch.targetBranch ?? null) : existing.targetBranch,
+        'sourceCommit' in patch ? (patch.sourceCommit ?? null) : existing.sourceCommit,
+        'targetCommit' in patch ? (patch.targetCommit ?? null) : existing.targetCommit,
+        'prNumber' in patch ? (patch.prNumber ?? null) : existing.prNumber,
+        'prUrl' in patch ? (patch.prUrl ?? null) : existing.prUrl,
+        'error' in patch ? (patch.error ?? null) : existing.error,
+        JSON.stringify(patch.metadata !== undefined ? patch.metadata : existing.metadata),
+        now(),
+        id,
+      );
+    const operation = this.getGitOperation(id);
+    if (!operation) throw new Error('Git operation not found after update');
+    return operation;
+  }
+
+  /**
+   * Marks in-flight Git/PR operations from a crashed server as pending so the
+   * finalization service reconciles them against remote state before retrying.
+   */
+  reconcileInterruptedGitOperations(): { operations: number; runs: string[] } {
+    const rows = this.db
+      .prepare(`SELECT * FROM git_operations WHERE status = 'running' ORDER BY rowid ASC`)
+      .all() as GitOperationRow[];
+    if (rows.length === 0) return { operations: 0, runs: [] };
+    const timestamp = now();
+    const byRun = new Map<string, GitOperationRow[]>();
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE git_operations
+           SET status = 'pending', error = ?, updated_at = ?
+           WHERE status = 'running'`,
+        )
+        .run(
+          'Interrupted by server restart; reconcile against remote state before retrying',
+          timestamp,
+        );
+      for (const row of rows) {
+        const list = byRun.get(row.run_id) ?? [];
+        list.push(row);
+        byRun.set(row.run_id, list);
+      }
+      for (const [runId, operations] of byRun) {
+        this.appendEvent({
+          runId,
+          type: 'run.git_operation.reconciled',
+          payload: {
+            operationIds: operations.map((operation) => operation.id),
+            kinds: operations.map((operation) => operation.operation_kind),
+            nextStatus: 'pending',
+          },
+        });
+      }
+    })();
+    return { operations: rows.length, runs: [...byRun.keys()] };
   }
 
   appendEvent(input: {

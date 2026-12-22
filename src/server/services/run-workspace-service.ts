@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import { toGitHubSshUrl } from '../../shared/repository';
+import { toGitHubHttpsUrl, toGitHubSshUrl } from '../../shared/repository';
 import type {
   Project,
   RunRepositorySnapshot,
@@ -12,7 +12,13 @@ import type { Store } from '../persistence/store';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
-import { buildDefaultGitSshCommand, buildGitSshCommand, githubKnownHostsPath } from './git-remote';
+import { credentialPathsFor } from './credential-paths';
+import {
+  buildDefaultGitSshCommand,
+  buildGitPatEnvironment,
+  buildGitSshCommand,
+  githubKnownHostsPath,
+} from './git-remote';
 
 export interface RunWorkspaceProvisioner {
   provision(runId: string): Promise<RunWorkspace>;
@@ -62,25 +68,37 @@ export class RunWorkspaceService implements RunWorkspaceProvisioner {
     if (repository.repoAccess === 'write' && !credential) {
       throw unprocessable(
         'REPOSITORY_CREDENTIAL_REQUIRED',
-        `Run ${runId} needs a deploy key before a write-access workspace can be provisioned`,
+        `Run ${runId} needs a repository credential before a write-access workspace can be provisioned`,
       );
     }
     if (credential && credential.status !== 'verified') {
       throw unprocessable(
         'REPOSITORY_CREDENTIAL_REQUIRED',
-        `Run ${runId} needs a verified repository deploy key before its workspace can be provisioned`,
+        `Run ${runId} needs a verified repository credential before its workspace can be provisioned`,
       );
     }
     if (credential && !credential.vmKeyPath) {
       throw unprocessable(
         'REPOSITORY_CREDENTIAL_INVALID',
-        `The repository credential for run ${runId} has no VM key path`,
+        `The repository credential for run ${runId} has no VM secret path`,
       );
     }
 
     let remote = repository.repoUrl;
     let sshCommand = buildDefaultGitSshCommand();
-    if (credential) {
+    let patEnvironment: string | null = null;
+    if (credential?.kind === 'pat') {
+      const httpsRemote = toGitHubHttpsUrl(repository.repoUrl);
+      if (!httpsRemote) {
+        throw unprocessable(
+          'REPOSITORY_UNSUPPORTED_REMOTE',
+          `The repository remote for run ${runId} cannot be converted to an HTTPS URL for PAT access`,
+        );
+      }
+      remote = httpsRemote;
+      const paths = credentialPathsFor(this.options.workspaceRoot, credential.projectId);
+      patEnvironment = buildGitPatEnvironment(paths.gitAskPassPath);
+    } else if (credential) {
       const sshRemote = toGitHubSshUrl(repository.repoUrl);
       if (!sshRemote) {
         throw unprocessable(
@@ -114,13 +132,19 @@ export class RunWorkspaceService implements RunWorkspaceProvisioner {
       },
     });
 
+    const authSetup =
+      patEnvironment !== null
+        ? [patEnvironment]
+        : [
+            'export GIT_TERMINAL_PROMPT=0',
+            `mkdir -p ${shellQuote(posix.dirname(githubKnownHostsPath(this.options.workspaceRoot)))}`,
+            `export GIT_SSH_COMMAND=${shellQuote(sshCommand)}`,
+          ];
     const script = [
       'set -e',
       `mkdir -p ${shellQuote(runDirectory)}`,
       `if [ -e ${shellQuote(workspacePath)} ]; then echo WORKSPACE_EXISTS; exit 3; fi`,
-      'export GIT_TERMINAL_PROMPT=0',
-      `mkdir -p ${shellQuote(posix.dirname(githubKnownHostsPath(this.options.workspaceRoot)))}`,
-      `export GIT_SSH_COMMAND=${shellQuote(sshCommand)}`,
+      ...authSetup,
       `git clone --branch ${shellQuote(repository.baseBranch)} --single-branch ${shellQuote(remote)} ${shellQuote(temporaryPath)}`,
       `git -C ${shellQuote(temporaryPath)} config user.name ${shellQuote('Spec Lathe')}`,
       `git -C ${shellQuote(temporaryPath)} config user.email ${shellQuote('spec-lathe@localhost')}`,

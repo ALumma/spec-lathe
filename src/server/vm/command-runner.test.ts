@@ -25,4 +25,27 @@ describe('NodeCommandRunner', () => {
       CommandExecutionError,
     );
   });
+
+  it('passes optional stdin input without placing it in argv', async () => {
+    const result = await runner.run(
+      process.execPath,
+      [
+        '-e',
+        'let data=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", (c) => data += c); process.stdin.on("end", () => process.stdout.write(data.toUpperCase()));',
+      ],
+      { input: 'secret-token' },
+    );
+
+    expect(result).toEqual({ stdout: 'SECRET-TOKEN', stderr: '', exitCode: 0 });
+  });
+
+  it('returns non-zero exit codes for stdin commands too', async () => {
+    const result = await runner.run(
+      process.execPath,
+      ['-e', 'process.stdin.resume(); process.stdin.on("end", () => process.exit(5));'],
+      { input: 'x' },
+    );
+
+    expect(result.exitCode).toBe(5);
+  });
 });

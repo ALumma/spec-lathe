@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,7 +10,7 @@ import { Store } from '../persistence/store';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import type { CommandResult } from '../vm/command-runner';
 import { IntegrationService } from './integration-service';
-import { integrationBranchName, WorktreeService } from './worktree-service';
+import { integrationBranchName, taskBranchName, WorktreeService } from './worktree-service';
 
 class LocalVmExecutor implements VmCommandExecutor {
   async run(command: string, options: { timeoutMs?: number } = {}): Promise<CommandResult> {
@@ -143,7 +143,11 @@ describe('IntegrationService with real git', () => {
 
     const worktrees = new WorktreeService({ store, vm, workspaceRoot });
     await worktrees.ensureIntegrationWorktree(run.id);
-    const integration = new IntegrationService({ store, vm });
+    const integration = new IntegrationService({
+      store,
+      vm,
+      worktreeCleaner: worktrees,
+    });
     const byPlanId = new Map(store.listRunTasks(run.id).map((entry) => [entry.planTaskId, entry]));
     return { run, worktrees, integration, byPlanId, baseCommit, repoPath };
   }
@@ -155,7 +159,7 @@ describe('IntegrationService with real git', () => {
   }
 
   it('merges task branches in order, makes upstream changes visible, and is idempotent', async () => {
-    const { run, worktrees, integration, byPlanId } = await createFixture([
+    const { run, worktrees, integration, byPlanId, repoPath } = await createFixture([
       task('T-1'),
       task('T-2', ['T-1']),
     ]);
@@ -172,6 +176,25 @@ describe('IntegrationService with real git', () => {
     const integrationWorktree = store.getRunWorktree(run.id, firstResult.integrationBranch)!;
     expect(git(integrationWorktree.path, ['rev-parse', 'HEAD'])).toBe(firstResult.mergeCommit);
     expect(await readFile(join(integrationWorktree.path, 'a.txt'), 'utf8')).toBe('first\n');
+
+    const firstBranch = taskBranchName(run.id, first);
+    expect(store.getRunWorktree(run.id, firstBranch)?.status).toBe('removed');
+    await expect(access(firstWorktree.path)).rejects.toThrow();
+    expect(git(repoPath, ['branch', '--list', firstBranch])).toBe('');
+    expect(store.listTaskEvidence(first.id).map((entry) => entry.kind)).toEqual(
+      expect.arrayContaining(['merge', 'worktree_cleanup']),
+    );
+    const integratedEvent = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.task.integrated' && event.taskId === first.id);
+    const cleanupEvent = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.task.worktree_removed' && event.taskId === first.id);
+    expect(cleanupEvent?.seq).toBeGreaterThan(integratedEvent!.seq);
+    expect(cleanupEvent?.payload).toMatchObject({
+      branch: firstBranch,
+      mergeCommit: firstResult.mergeCommit,
+    });
 
     const repeated = await integration.integrateTask(run.id, first.id);
     expect(repeated).toMatchObject({

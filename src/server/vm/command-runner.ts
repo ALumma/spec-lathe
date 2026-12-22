@@ -10,6 +10,8 @@ export interface CommandOptions {
   timeoutMs?: number;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /** Optional stdin content. Used to pass secrets without placing them in argv. */
+  input?: string;
 }
 
 export interface CommandRunner {
@@ -44,6 +46,9 @@ export class CommandExecutionError extends Error {
 
 export class NodeCommandRunner implements CommandRunner {
   run(command: string, args: string[], options: CommandOptions = {}): Promise<CommandResult> {
+    if (options.input !== undefined) {
+      return this.runWithInput(command, args, options, options.input);
+    }
     return new Promise((resolve, reject) => {
       execFile(
         command,
@@ -90,6 +95,88 @@ export class NodeCommandRunner implements CommandRunner {
           );
         },
       );
+    });
+  }
+
+  private runWithInput(
+    command: string,
+    args: string[],
+    options: CommandOptions,
+    input: string,
+  ): Promise<CommandResult> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const maxBuffer = 10 * 1024 * 1024;
+      let timer: NodeJS.Timeout | undefined;
+
+      const finish = (callback: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        callback();
+      };
+
+      if (options.timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          child.kill('SIGTERM');
+          finish(() =>
+            reject(
+              new CommandExecutionError(
+                `Command timed out after ${options.timeoutMs} ms: ${command}`,
+                command,
+                args,
+              ),
+            ),
+          );
+        }, options.timeoutMs);
+      }
+
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+        if (stdout.length > maxBuffer) child.kill('SIGTERM');
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+        if (stderr.length > maxBuffer) child.kill('SIGTERM');
+      });
+      child.once('error', (error) => {
+        finish(() =>
+          reject(
+            new CommandExecutionError(
+              `Failed to run command "${command}": ${error.message}`,
+              command,
+              args,
+              { cause: error },
+            ),
+          ),
+        );
+      });
+      child.once('close', (code, signal) => {
+        finish(() => {
+          if (code === null) {
+            reject(
+              new CommandExecutionError(
+                `Command terminated by signal ${signal ?? 'unknown'}: ${command}`,
+                command,
+                args,
+              ),
+            );
+            return;
+          }
+          resolve({ stdout, stderr, exitCode: code });
+        });
+      });
+      child.stdin.on('error', () => undefined);
+      child.stdin.end(input);
     });
   }
 

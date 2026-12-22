@@ -3,11 +3,19 @@ import { z } from 'zod';
 export const REPO_ACCESS_LEVELS = ['read', 'write'] as const;
 export type RepoAccess = (typeof REPO_ACCESS_LEVELS)[number];
 
-export const REPO_CREDENTIAL_KINDS = ['ssh_deploy_key'] as const;
+export const REPO_CREDENTIAL_KINDS = ['ssh_deploy_key', 'pat'] as const;
 export type RepoCredentialKind = (typeof REPO_CREDENTIAL_KINDS)[number];
 
 export const REPO_CREDENTIAL_STATUSES = ['pending', 'verified', 'error', 'revoked'] as const;
 export type RepoCredentialStatus = (typeof REPO_CREDENTIAL_STATUSES)[number];
+
+export const REPO_PULL_REQUEST_ACCESS = [
+  'not_applicable',
+  'unchecked',
+  'verified',
+  'unavailable',
+] as const;
+export type RepoPullRequestAccess = (typeof REPO_PULL_REQUEST_ACCESS)[number];
 
 export const repoAccessSchema = z.enum(REPO_ACCESS_LEVELS);
 export const DEFAULT_BASE_BRANCH = 'main';
@@ -53,6 +61,46 @@ export function toGitHubSshUrl(value: string): string | null {
   const https = HTTPS_PATTERN.exec(remote);
   if (https) return `git@github.com:${https[1]}/${https[2]}.git`;
   return remote;
+}
+
+/**
+ * Extracts the owner and repository name from a validated GitHub remote URL.
+ */
+export function parseGitHubRepository(value: string): { owner: string; repo: string } | null {
+  const remote = value.trim();
+  if (!isAllowedGitHubRemoteUrl(remote)) return null;
+
+  const match =
+    HTTPS_PATTERN.exec(remote) ?? SSH_URL_PATTERN.exec(remote) ?? SCP_PATTERN.exec(remote);
+  if (!match) return null;
+  return { owner: match[1]!, repo: match[2]! };
+}
+
+/**
+ * Converts a validated GitHub remote to an HTTPS URL suitable for Git
+ * operations authenticated by a PAT via GIT_ASKPASS (never embedded credentials).
+ */
+export function toGitHubHttpsUrl(value: string): string | null {
+  const remote = value.trim();
+  if (!isAllowedGitHubRemoteUrl(remote)) return null;
+
+  const parsed = parseGitHubRepository(remote);
+  if (!parsed) return null;
+  return `https://github.com/${parsed.owner}/${parsed.repo}.git`;
+}
+
+/**
+ * Fine-grained GitHub personal access tokens. Classic tokens and other
+ * credential formats are intentionally rejected by v1.
+ */
+export function isValidGitHubPatToken(value: string): boolean {
+  const token = value.trim();
+  return (
+    token.length >= 12 &&
+    token.length <= 500 &&
+    /^github_pat_[A-Za-z0-9_-]+$/.test(token) &&
+    !/\s/.test(token)
+  );
 }
 
 /**
