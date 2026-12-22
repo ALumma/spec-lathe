@@ -12,6 +12,8 @@ interface RunReportPanelProps {
   disabled: boolean;
   completing: boolean;
   onComplete: (note: string) => Promise<void> | void;
+  onRetryIntegration?: () => Promise<void> | void;
+  retryingIntegration?: boolean;
 }
 
 const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
@@ -33,6 +35,8 @@ export function RunReportPanel({
   disabled,
   completing,
   onComplete,
+  onRetryIntegration,
+  retryingIntegration = false,
 }: RunReportPanelProps) {
   const [report, setReport] = useState<RunReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -403,7 +407,12 @@ export function RunReportPanel({
           <section className="run-report__section" aria-labelledby="run-report-integration-title">
             <h3 id="run-report-integration-title">Pull request &amp; integration</h3>
             {report.integration ? (
-              <IntegrationResultPanel result={report.integration} />
+              <IntegrationResultPanel
+                result={report.integration}
+                onRetry={runStatus === 'waiting_for_user' ? onRetryIntegration : undefined}
+                retrying={retryingIntegration}
+                disabled={disabled}
+              />
             ) : (
               <p className="empty-state">No integration result recorded.</p>
             )}

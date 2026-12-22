@@ -44,6 +44,16 @@ const questionParamsSchema = z.object({
   questionId: z.string().trim().min(1).max(64),
 });
 
+const worktreeParamsSchema = z.object({
+  id: z.string().uuid(),
+  worktreeId: z.string().uuid(),
+});
+
+const confirmationParamsSchema = z.object({
+  id: z.string().uuid(),
+  confirmationId: z.string().uuid(),
+});
+
 const projectIdParamsSchema = z.object({
   id: z.string().uuid(),
 });
@@ -415,5 +425,25 @@ export async function registerApi(
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     const body = parse(completeRunSchema, request.body ?? {}, 'completion acceptance');
     return service.completeRun(id, body.note);
+  });
+
+  app.post('/runs/:id/worktrees/:worktreeId/cleanup-confirmations', async (request) => {
+    const { id, worktreeId } = parse(worktreeParamsSchema, request.params, 'worktree cleanup');
+    return { confirmation: service.requestWorktreeCleanup(id, worktreeId) };
+  });
+
+  app.post('/runs/:id/confirmations/:confirmationId/confirm', async (request) => {
+    const { id, confirmationId } = parse(confirmationParamsSchema, request.params, 'confirmation');
+    return service.confirmRunConfirmation(id, confirmationId);
+  });
+
+  app.post('/runs/:id/confirmations/:confirmationId/cancel', async (request) => {
+    const { id, confirmationId } = parse(confirmationParamsSchema, request.params, 'confirmation');
+    return { confirmation: service.cancelRunConfirmation(id, confirmationId) };
+  });
+
+  app.post('/runs/:id/integration/retry', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    return service.retryFinalization(id);
   });
 }

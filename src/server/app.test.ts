@@ -1125,4 +1125,45 @@ describe('control-plane API', () => {
     expect(missing.statusCode).toBe(404);
     expect(missing.json().error.code).toBe('RUN_NOT_FOUND');
   });
+
+  it('exposes recovery cleanup confirmation and integration retry routes', async () => {
+    const project = await createProject('Recovery route project');
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    const runId = created.run.id;
+    const missingId = '00000000-0000-4000-8000-000000000000';
+
+    const detailBefore = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect(detailBefore.json().confirmations).toEqual([]);
+
+    const retryEarly = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/integration/retry`,
+    });
+    expect(retryEarly.statusCode).toBe(409);
+    expect(retryEarly.json().error.code).toBe('RUN_NOT_WAITING_FOR_INTEGRATION_RETRY');
+
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/stop` });
+
+    const missingWorktree = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/worktrees/${missingId}/cleanup-confirmations`,
+    });
+    expect(missingWorktree.statusCode).toBe(404);
+    expect(missingWorktree.json().error.code).toBe('WORKTREE_NOT_FOUND');
+
+    const missingConfirmation = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/confirmations/${missingId}/confirm`,
+    });
+    expect(missingConfirmation.statusCode).toBe(404);
+    expect(missingConfirmation.json().error.code).toBe('CONFIRMATION_NOT_FOUND');
+
+    const invalidWorktreeId = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/worktrees/not-a-uuid/cleanup-confirmations`,
+    });
+    expect(invalidWorktreeId.statusCode).toBe(400);
+    expect(invalidWorktreeId.json().error.code).toBe('INVALID_REQUEST');
+  });
 });

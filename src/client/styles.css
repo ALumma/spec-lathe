@@ -491,6 +491,34 @@ input[type='number'] {
   margin-top: 0.8rem;
 }
 
+.integration-retry {
+  display: grid;
+  gap: 0.4rem;
+  justify-items: start;
+  margin-top: 0.7rem;
+}
+
+.preserved-worktrees {
+  margin-bottom: 1rem;
+}
+
+.preserved-worktrees__list {
+  margin-top: 0.8rem;
+}
+
+.preserved-worktrees__confirm {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.preserved-worktrees__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
 .integration-feedback h3 {
   margin: 0;
   font-size: 0.85rem;

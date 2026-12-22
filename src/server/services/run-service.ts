@@ -17,22 +17,26 @@ import type {
   RunAgent,
   RunArtifactRecord,
   RunCheckpointRecord,
+  RunConfirmation,
   RunDetail,
   RunEvent,
   RunExecutionHistory,
   RunHistoryFilter,
+  RunIntegrationResult,
   RunReport,
   RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
 import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
-import { conflict, notFound, unprocessable } from '../errors';
+import { AppError, conflict, notFound, unprocessable } from '../errors';
 import { buildRoster, loadAgentTemplates } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
+import type { RunFinalizer } from './run-finalization-service';
 import { buildRunReport, resolveIntegrationResult } from './run-report';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
+import type { TaskWorktreeCleanupResult } from './worktree-service';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -45,13 +49,28 @@ export interface CreateRunResult {
 
 export interface RunWorktreeProvisioner {
   ensureIntegrationWorktree(runId: string): Promise<RunWorktree>;
+  cleanupPreservedTaskWorktree?(
+    runId: string,
+    taskId: string,
+    confirmationId: string,
+  ): Promise<TaskWorktreeCleanupResult>;
 }
 
 export interface ExecutionStarter {
   start(runId: string): void;
 }
 
+const CLEANUP_ALLOWED_RUN_STATUSES: readonly RunStatus[] = [
+  'waiting_for_user',
+  'stopped',
+  'completed',
+  'failed',
+];
+
 export class RunService {
+  private readonly finalizationRetries = new Set<string>();
+  private readonly confirmationActions = new Set<string>();
+
   constructor(
     private readonly store: Store,
     private readonly agentsDir: string,
@@ -59,6 +78,7 @@ export class RunService {
     private readonly workspaces?: RunWorkspaceProvisioner,
     private readonly worktrees?: RunWorktreeProvisioner,
     private readonly execution?: ExecutionStarter,
+    private readonly finalizer?: RunFinalizer,
   ) {}
 
   listTemplates(): Promise<AgentTemplateSummary[]> {
@@ -257,6 +277,7 @@ export class RunService {
         : null,
       integrationResult: resolveIntegrationResult(this.store, runId),
       gitOperations: this.store.listGitOperations(runId),
+      confirmations: this.store.listRunConfirmations(runId),
     };
   }
 
@@ -304,6 +325,313 @@ export class RunService {
       );
     }
     return { run: completed, report: buildRunReport(this.store, runId) };
+  }
+
+  requestWorktreeCleanup(runId: string, worktreeId: string): RunConfirmation {
+    const run = this.requireRun(runId);
+    if (!CLEANUP_ALLOWED_RUN_STATUSES.includes(run.status)) {
+      throw conflict(
+        'RUN_STATE_BLOCKS_CLEANUP',
+        `Stop execution before requesting cleanup of preserved worktrees for run ${runId}`,
+        { status: run.status },
+      );
+    }
+    const worktree = this.store.listRunWorktrees(runId).find((entry) => entry.id === worktreeId);
+    if (!worktree) {
+      throw notFound('WORKTREE_NOT_FOUND', `Worktree ${worktreeId} was not found in run ${runId}`);
+    }
+    if (!worktree.taskId) {
+      throw conflict(
+        'WORKTREE_CLEANUP_FORBIDDEN',
+        'The integration worktree cannot be removed through task cleanup',
+      );
+    }
+    if (worktree.status === 'removed') {
+      throw conflict(
+        'WORKTREE_ALREADY_REMOVED',
+        `Worktree ${worktree.branch} has already been removed`,
+      );
+    }
+    const task = this.store.getTask(worktree.taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${worktree.taskId} was not found in run ${runId}`);
+    }
+    if (task.status === 'queued' || task.status === 'running') {
+      throw conflict(
+        'TASK_WORKTREE_ACTIVE',
+        `Task ${task.planTaskId} is still active and its worktree cannot be removed`,
+      );
+    }
+
+    const existingPending = this.store
+      .listRunConfirmations(runId)
+      .find(
+        (confirmation) =>
+          confirmation.status === 'pending' &&
+          confirmation.kind === 'worktree_cleanup' &&
+          confirmation.payload.worktreeId === worktree.id,
+      );
+    if (existingPending) return existingPending;
+
+    const confirmation = this.store.createRunConfirmation({
+      runId,
+      kind: 'worktree_cleanup',
+      payload: {
+        worktreeId: worktree.id,
+        taskId: task.id,
+        planTaskId: task.planTaskId,
+        taskTitle: task.title,
+        taskStatus: task.status,
+        branch: worktree.branch,
+        path: worktree.path,
+      },
+    });
+    this.store.appendEvent({
+      runId,
+      taskId: task.id,
+      type: 'run.worktree.cleanup_requested',
+      payload: {
+        confirmationId: confirmation.id,
+        worktreeId: worktree.id,
+        planTaskId: task.planTaskId,
+        branch: worktree.branch,
+        path: worktree.path,
+        taskStatus: task.status,
+      },
+    });
+    return confirmation;
+  }
+
+  async confirmRunConfirmation(
+    runId: string,
+    confirmationId: string,
+  ): Promise<{ confirmation: RunConfirmation; worktree: RunWorktree | null }> {
+    const run = this.requireRun(runId);
+    const confirmation = this.store.getRunConfirmation(confirmationId);
+    if (!confirmation || confirmation.runId !== runId) {
+      throw notFound(
+        'CONFIRMATION_NOT_FOUND',
+        `Confirmation ${confirmationId} was not found in run ${runId}`,
+      );
+    }
+    if (confirmation.status !== 'pending') {
+      throw conflict(
+        'CONFIRMATION_NOT_PENDING',
+        `Confirmation ${confirmationId} is already ${confirmation.status}`,
+      );
+    }
+    if (confirmation.kind !== 'worktree_cleanup') {
+      throw unprocessable(
+        'CONFIRMATION_UNSUPPORTED',
+        `Confirmation kind ${confirmation.kind} is not supported`,
+      );
+    }
+    if (!CLEANUP_ALLOWED_RUN_STATUSES.includes(run.status)) {
+      throw conflict(
+        'RUN_STATE_BLOCKS_CLEANUP',
+        `Stop execution before confirming cleanup of preserved worktrees for run ${runId}`,
+        { status: run.status },
+      );
+    }
+    if (this.confirmationActions.has(confirmation.id)) {
+      throw conflict(
+        'CONFIRMATION_IN_PROGRESS',
+        `Confirmation ${confirmationId} is already being processed`,
+      );
+    }
+
+    const worktreeId =
+      typeof confirmation.payload.worktreeId === 'string' ? confirmation.payload.worktreeId : null;
+    const taskId =
+      typeof confirmation.payload.taskId === 'string' ? confirmation.payload.taskId : null;
+    if (!worktreeId || !taskId) {
+      throw unprocessable(
+        'CONFIRMATION_INVALID',
+        `Confirmation ${confirmationId} is missing worktree or task metadata`,
+      );
+    }
+    const worktree = this.store.listRunWorktrees(runId).find((entry) => entry.id === worktreeId);
+    if (!worktree || worktree.status === 'removed') {
+      this.store.resolveRunConfirmation(confirmation.id, 'failed', {
+        error: 'Worktree was already removed',
+      });
+      throw conflict('WORKTREE_ALREADY_REMOVED', `Worktree ${worktreeId} has already been removed`);
+    }
+    const task = this.store.getTask(taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${taskId} was not found in run ${runId}`);
+    }
+    if (task.status === 'queued' || task.status === 'running') {
+      throw conflict(
+        'TASK_WORKTREE_ACTIVE',
+        `Task ${task.planTaskId} is still active and its worktree cannot be removed`,
+      );
+    }
+    const cleaner = this.worktrees?.cleanupPreservedTaskWorktree;
+    if (!cleaner) {
+      throw new AppError(
+        503,
+        'WORKTREE_CLEANUP_UNAVAILABLE',
+        'Preserved worktree cleanup is unavailable because VM/worktree access is not configured',
+      );
+    }
+
+    this.confirmationActions.add(confirmation.id);
+    try {
+      const result = await cleaner.call(this.worktrees, runId, task.id, confirmation.id);
+      const resolved = this.store.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+      return {
+        confirmation: resolved ?? this.store.getRunConfirmation(confirmation.id) ?? confirmation,
+        worktree: this.store.getRunWorktree(runId, worktree.branch) ?? worktree,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Worktree cleanup failed';
+      this.store.resolveRunConfirmation(confirmation.id, 'failed', { error: message });
+      this.store.appendEvent({
+        runId,
+        taskId: task.id,
+        type: 'run.worktree.cleanup_failed',
+        payload: {
+          confirmationId: confirmation.id,
+          worktreeId: worktree.id,
+          branch: worktree.branch,
+          path: worktree.path,
+          error: message,
+          manual: true,
+        },
+      });
+      throw error;
+    } finally {
+      this.confirmationActions.delete(confirmation.id);
+    }
+  }
+
+  cancelRunConfirmation(runId: string, confirmationId: string): RunConfirmation {
+    this.requireRun(runId);
+    const confirmation = this.store.getRunConfirmation(confirmationId);
+    if (!confirmation || confirmation.runId !== runId) {
+      throw notFound(
+        'CONFIRMATION_NOT_FOUND',
+        `Confirmation ${confirmationId} was not found in run ${runId}`,
+      );
+    }
+    if (confirmation.status !== 'pending') {
+      throw conflict(
+        'CONFIRMATION_NOT_PENDING',
+        `Confirmation ${confirmationId} is already ${confirmation.status}`,
+      );
+    }
+    if (this.confirmationActions.has(confirmation.id)) {
+      throw conflict(
+        'CONFIRMATION_IN_PROGRESS',
+        `Confirmation ${confirmationId} is already being processed`,
+      );
+    }
+    const resolved = this.store.resolveRunConfirmation(confirmation.id, 'cancelled');
+    if (!resolved) {
+      throw conflict(
+        'CONFIRMATION_NOT_PENDING',
+        `Confirmation ${confirmationId} is no longer pending`,
+      );
+    }
+    this.store.appendEvent({
+      runId,
+      type: 'run.worktree.cleanup_cancelled',
+      payload: {
+        confirmationId: resolved.id,
+        worktreeId: resolved.payload.worktreeId ?? null,
+        taskId: resolved.payload.taskId ?? null,
+        branch: resolved.payload.branch ?? null,
+      },
+    });
+    return resolved;
+  }
+
+  /**
+   * Explicitly reruns orchestrator-owned PR finalization for a blocked
+   * integration while the run is waiting for user action. The finalizer owns
+   * idempotency-keyed Git/PR operations, so retries reconcile existing remote
+   * side effects rather than duplicating pushes, PRs, or merges.
+   */
+  async retryFinalization(
+    runId: string,
+  ): Promise<{ run: Run; integrationResult: RunIntegrationResult }> {
+    const run = this.requireRun(runId);
+    if (run.status !== 'waiting_for_user') {
+      throw conflict(
+        'RUN_NOT_WAITING_FOR_INTEGRATION_RETRY',
+        `Run ${runId} cannot retry integration from status ${run.status}`,
+      );
+    }
+    const integration = resolveIntegrationResult(this.store, runId);
+    if (!integration || integration.status !== 'blocked') {
+      throw conflict(
+        'INTEGRATION_NOT_BLOCKED',
+        `Run ${runId} has no blocked integration outcome to retry`,
+      );
+    }
+    const tasks = this.store.listRunTasks(runId);
+    if (tasks.length === 0 || tasks.some((task) => task.status !== 'succeeded')) {
+      throw conflict(
+        'INTEGRATION_RETRY_NOT_READY',
+        `All tasks must have succeeded before integration can be retried for run ${runId}`,
+      );
+    }
+    if (!this.finalizer) {
+      throw new AppError(
+        503,
+        'FINALIZATION_UNAVAILABLE',
+        'PR integration finalization is not configured',
+      );
+    }
+    if (this.finalizationRetries.has(runId)) {
+      throw conflict(
+        'INTEGRATION_RETRY_IN_PROGRESS',
+        `Integration retry is already in progress for run ${runId}`,
+      );
+    }
+
+    this.finalizationRetries.add(runId);
+    try {
+      let result: RunIntegrationResult;
+      try {
+        result = await this.finalizer.finalizeRun(runId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Integration finalization failed';
+        this.store.appendEvent({
+          runId,
+          type: 'run.integration.failed',
+          payload: { error: message, retry: true },
+        });
+        const resolved = resolveIntegrationResult(this.store, runId);
+        if (!resolved) {
+          throw new AppError(502, 'INTEGRATION_RETRY_FAILED', message);
+        }
+        result = resolved;
+      }
+
+      const error = result.status === 'blocked' ? (result.error ?? 'Integration is blocked') : null;
+      const updated = this.store.setRunStatus(runId, 'waiting_for_user', {
+        fromStatus: 'waiting_for_user',
+        error,
+      });
+      const current = updated ?? this.requireRun(runId);
+      this.store.appendEvent({
+        runId,
+        type: 'run.integration.retried',
+        payload: {
+          status: result.status,
+          prNumber: result.prNumber,
+          prUrl: result.prUrl,
+          mergeCommit: result.mergeCommit,
+          error,
+          runStatus: current.status,
+        },
+      });
+      return { run: current, integrationResult: result };
+    } finally {
+      this.finalizationRetries.delete(runId);
+    }
   }
 
   getExecutionHistory(runId: string, filter: RunHistoryFilter = {}): RunExecutionHistory {

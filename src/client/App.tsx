@@ -507,6 +507,86 @@ export default function App() {
     }
   };
 
+  const handleRetryIntegration = async () => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('retry-integration');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.retryIntegration(runId);
+      await refreshRun(runId);
+      if (result.integrationResult.status === 'blocked') {
+        setError(result.integrationResult.error ?? 'Integration is still blocked.');
+      } else {
+        setNotice(
+          result.integrationResult.status === 'merged'
+            ? 'Integration retried and merged into the base branch.'
+            : 'Integration retried: the pull request is open for review.',
+        );
+      }
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRequestCleanup = async (worktreeId: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('request-cleanup');
+    setError(null);
+    setNotice(null);
+    try {
+      await api.requestWorktreeCleanup(runId, worktreeId);
+      await refreshRun(runId);
+      setNotice('Cleanup confirmation requested. Confirm to remove the preserved worktree.');
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirmCleanup = async (confirmationId: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('confirm-cleanup');
+    setError(null);
+    setNotice(null);
+    try {
+      await api.confirmWorktreeCleanup(runId, confirmationId);
+      await refreshRun(runId);
+      setNotice('Preserved worktree and local task branch removed.');
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCancelCleanup = async (confirmationId: string) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('cancel-cleanup');
+    setError(null);
+    setNotice(null);
+    try {
+      await api.cancelWorktreeCleanup(runId, confirmationId);
+      await refreshRun(runId);
+      setNotice('Preserved worktree cleanup request cancelled.');
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleApprove = async () => {
     if (!runDetail) return;
     setBusy('approve');
@@ -709,6 +789,10 @@ export default function App() {
                   onOverrideQuestions={handleOverrideQuestions}
                   onProceedWithoutAutoMerge={handleProceedWithoutAutoMerge}
                   onCompleteRun={handleCompleteRun}
+                  onRetryIntegration={handleRetryIntegration}
+                  onRequestCleanup={handleRequestCleanup}
+                  onConfirmCleanup={handleConfirmCleanup}
+                  onCancelCleanup={handleCancelCleanup}
                   onRefreshRun={() => {
                     if (runDetail) {
                       void refreshRun(runDetail.run.id).catch(() => undefined);

@@ -146,6 +146,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     runWorkspaceService ?? undefined,
     worktreeService ?? undefined,
     executionScheduler ?? undefined,
+    finalizer ?? undefined,
   );
   const repositoryInspector =
     options.repositoryInspector ??
