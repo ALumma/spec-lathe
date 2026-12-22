@@ -318,6 +318,29 @@ describe('planner chat and plan synthesis', () => {
       inferenceRequests: [expect.objectContaining({ purpose: 'planner_chat' })],
       usage: [expect.objectContaining({ model: 'fake-model', totalTokens: 15 })],
     });
+
+    const plannerId = body.roster.find((agent: { role: string }) => agent.role === 'planner').id;
+    const messagesResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+    });
+    expect(messagesResponse.statusCode).toBe(200);
+    const plannerMessages = messagesResponse.json().messages as Array<{
+      role: string;
+      content: string | null;
+      agentId: string;
+    }>;
+    expect(plannerMessages.map((message) => message.role)).toEqual(['system', 'user', 'assistant']);
+    expect(plannerMessages[1]?.content).toBe('What do you need from me?');
+    expect(plannerMessages[2]?.content).toContain('authentication provider');
+    expect(plannerMessages.every((message) => message.agentId === plannerId)).toBe(true);
+
+    const agentHistory = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/agents/${plannerId}/history`,
+    });
+    expect(agentHistory.statusCode).toBe(200);
+    expect(agentHistory.json().messages).toHaveLength(3);
   });
 
   it('includes bounded repository inspection in planner context', async () => {
@@ -438,6 +461,28 @@ describe('planner chat and plan synthesis', () => {
       expect(eventTypes).toContain('planner.repository.tool');
       expect(eventTypes).toContain('planner.chat.tool_round');
       expect(eventTypes).toContain('planner.chat.completed');
+
+      const plannerId = body.roster.find((agent: { role: string }) => agent.role === 'planner').id;
+      const plannerMessagesResponse = await inspectedApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+      });
+      const plannerMessages = plannerMessagesResponse.json().messages as Array<{
+        role: string;
+        name: string | null;
+        content: string | null;
+      }>;
+      expect(plannerMessages.map((message) => message.role)).toEqual([
+        'system',
+        'user',
+        'assistant',
+        'tool',
+        'tool',
+        'assistant',
+      ]);
+      expect(plannerMessages.filter((message) => message.role === 'system')).toHaveLength(1);
+      expect(plannerMessages.filter((message) => message.role === 'tool')).toHaveLength(2);
+      expect(plannerMessages.at(-1)?.content).toContain('answer 42');
     } finally {
       await inspectedApp.close();
     }

@@ -26,6 +26,7 @@ interface RunWorkspaceProps {
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onOverrideQuestions: (reason: string) => Promise<void>;
   onProceedWithoutAutoMerge: (reason: string) => Promise<void>;
+  onRefreshRun: () => void | Promise<void>;
 }
 
 const ACTIVE_STATUSES = new Set([
@@ -53,6 +54,7 @@ export function RunWorkspace({
   onAnswerQuestion,
   onOverrideQuestions,
   onProceedWithoutAutoMerge,
+  onRefreshRun,
 }: RunWorkspaceProps) {
   const {
     run,
@@ -297,6 +299,7 @@ export function RunWorkspace({
         selectedAgentId={selectedAgentId ?? selectedAgent?.id ?? null}
         latestEventSeq={events.at(-1)?.seq ?? 0}
         tasks={detail.tasks}
+        onRefresh={onRefreshRun}
       />
 
       <div className="workspace-grid">

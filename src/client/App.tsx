@@ -690,6 +690,11 @@ export default function App() {
                   onAnswerQuestion={handleAnswerQuestion}
                   onOverrideQuestions={handleOverrideQuestions}
                   onProceedWithoutAutoMerge={handleProceedWithoutAutoMerge}
+                  onRefreshRun={() => {
+                    if (runDetail) {
+                      void refreshRun(runDetail.run.id).catch(() => undefined);
+                    }
+                  }}
                 />
               ) : projectDetail ? (
                 <section className="panel run-setup">

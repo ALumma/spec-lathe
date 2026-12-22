@@ -1708,11 +1708,21 @@ export class Store {
     attempts: number;
     sessions: number;
     agents: number;
+    inferenceRequests: number;
+    toolCalls: number;
   } {
     const runs = this.db.prepare(`SELECT id FROM runs WHERE status = 'executing'`).all() as {
       id: string;
     }[];
-    const totals = { runs: 0, tasks: 0, attempts: 0, sessions: 0, agents: 0 };
+    const totals = {
+      runs: 0,
+      tasks: 0,
+      attempts: 0,
+      sessions: 0,
+      agents: 0,
+      inferenceRequests: 0,
+      toolCalls: 0,
+    };
 
     for (const run of runs) {
       const timestamp = now();
@@ -1756,6 +1766,20 @@ export class Store {
         const agents = this.db
           .prepare(`UPDATE run_agents SET status = 'idle' WHERE run_id = ? AND status = 'running'`)
           .run(run.id);
+        const inferenceRequests = this.db
+          .prepare(
+            `UPDATE inference_requests
+             SET status = 'failed', error = COALESCE(error, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, run.id);
+        const toolCalls = this.db
+          .prepare(
+            `UPDATE tool_calls
+             SET status = 'failed', ok = 0, error_text = COALESCE(error_text, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, run.id);
         const runUpdate = this.db
           .prepare(
             `UPDATE runs
@@ -1768,6 +1792,8 @@ export class Store {
             run.id,
           );
 
+        totals.inferenceRequests += inferenceRequests.changes;
+        totals.toolCalls += toolCalls.changes;
         if (runUpdate.changes > 0) {
           totals.runs += 1;
           totals.tasks += runningTasks.length;
@@ -1782,7 +1808,53 @@ export class Store {
               attempts: attempted.changes,
               sessions: sessions.changes,
               agents: agents.changes,
+              inferenceRequests: inferenceRequests.changes,
+              toolCalls: toolCalls.changes,
               nextStatus: 'approved',
+            },
+          });
+        }
+      })();
+    }
+
+    // Planner inference/tool work can be interrupted while the run is still in
+    // a planning status, so reconcile observability rows for any remaining run.
+    const executingIds = new Set(runs.map((run) => run.id));
+    const otherRuns = this.db
+      .prepare(
+        `SELECT DISTINCT run_id FROM inference_requests WHERE status = 'running'
+         UNION
+         SELECT DISTINCT run_id FROM tool_calls WHERE status = 'running'`,
+      )
+      .all() as { run_id: string }[];
+    for (const row of otherRuns) {
+      if (executingIds.has(row.run_id)) continue;
+      const timestamp = now();
+      this.db.transaction(() => {
+        const inferenceRequests = this.db
+          .prepare(
+            `UPDATE inference_requests
+             SET status = 'failed', error = COALESCE(error, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, row.run_id);
+        const toolCalls = this.db
+          .prepare(
+            `UPDATE tool_calls
+             SET status = 'failed', ok = 0, error_text = COALESCE(error_text, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, row.run_id);
+        totals.inferenceRequests += inferenceRequests.changes;
+        totals.toolCalls += toolCalls.changes;
+        if (inferenceRequests.changes + toolCalls.changes > 0) {
+          this.appendEvent({
+            runId: row.run_id,
+            type: 'run.recovery.observability_reconciled',
+            payload: {
+              inferenceRequests: inferenceRequests.changes,
+              toolCalls: toolCalls.changes,
+              nextStatus: null,
             },
           });
         }

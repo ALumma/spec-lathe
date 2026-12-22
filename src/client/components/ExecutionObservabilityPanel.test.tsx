@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RunExecutionHistory, RunTask } from '../../shared/types';
 
 const apiMocks = vi.hoisted(() => ({
@@ -184,13 +184,50 @@ const history: RunExecutionHistory = {
       requestDurationMs: 42,
       createdAt: '2026-12-21T00:00:00.000Z',
     },
+    {
+      id: 2,
+      runId: 'run-1',
+      agentId: 'agent-2',
+      taskId: 'task-2',
+      model: 'fake-model',
+      inputTokens: 50,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 100,
+      requestDurationMs: 90,
+      createdAt: '2026-12-21T00:00:01.000Z',
+    },
   ],
 };
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  closed = false;
+
+  constructor(readonly url: string) {
+    FakeEventSource.instances.push(this);
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  emit(data: unknown) {
+    this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent);
+  }
+}
 
 describe('ExecutionObservabilityPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    FakeEventSource.instances = [];
     apiMocks.getRunHistory.mockResolvedValue(history);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('renders task board, selected-agent history, artifacts, and refreshes', async () => {
@@ -218,5 +255,29 @@ describe('ExecutionObservabilityPanel', () => {
 
     await user.click(screen.getByRole('button', { name: 'Refresh history' }));
     await waitFor(() => expect(apiMocks.getRunHistory).toHaveBeenCalledTimes(2));
+  });
+
+  it('refreshes history and notifies the parent run-detail refresh on SSE events', async () => {
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const onRefresh = vi.fn();
+    render(
+      <ExecutionObservabilityPanel
+        runId="run-1"
+        selectedAgentId="agent-1"
+        latestEventSeq={5}
+        tasks={[task]}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(await screen.findByText('Selected agent message')).toBeInTheDocument();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(FakeEventSource.instances[0]?.url).toBe('/api/runs/run-1/events/stream?after=5');
+    expect(apiMocks.getRunHistory).toHaveBeenCalledTimes(1);
+
+    FakeEventSource.instances[0]!.emit({ seq: 6, type: 'run.task.integrated' });
+
+    await waitFor(() => expect(apiMocks.getRunHistory).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
   });
 });

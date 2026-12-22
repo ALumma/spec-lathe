@@ -9,6 +9,7 @@ interface ExecutionObservabilityPanelProps {
   selectedAgentId: string | null;
   latestEventSeq: number;
   tasks: RunTask[];
+  onRefresh?: () => void | Promise<void>;
 }
 
 const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
@@ -44,6 +45,7 @@ export function ExecutionObservabilityPanel({
   selectedAgentId,
   latestEventSeq,
   tasks,
+  onRefresh,
 }: ExecutionObservabilityPanelProps) {
   const [history, setHistory] = useState<RunExecutionHistory | null>(null);
   const [loading, setLoading] = useState(true);
@@ -51,6 +53,11 @@ export function ExecutionObservabilityPanel({
   const requestIdRef = useRef(0);
   const latestSeqRef = useRef(latestEventSeq);
   const refreshTimerRef = useRef<number | null>(null);
+  const onRefreshRef = useRef(onRefresh);
+
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  }, [onRefresh]);
 
   const loadHistory = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -87,6 +94,11 @@ export function ExecutionObservabilityPanel({
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
         void loadHistory();
+        try {
+          void Promise.resolve(onRefreshRef.current?.()).catch(() => undefined);
+        } catch {
+          // Parent refresh failures must not break live history updates.
+        }
       }, 100);
     };
     source.onmessage = (event) => {
@@ -117,7 +129,12 @@ export function ExecutionObservabilityPanel({
   const terminalCommands = history ? agentFiltered(history.terminalCommands, selectedAgentId) : [];
   const checkpoints = history ? agentFiltered(history.checkpoints, selectedAgentId) : [];
   const artifacts = history ? agentFiltered(history.artifacts, selectedAgentId) : [];
-  const totalTokens = history?.usage.reduce((total, entry) => total + entry.totalTokens, 0) ?? 0;
+  const usageEntries = history
+    ? selectedAgentId
+      ? history.usage.filter((entry) => entry.agentId === selectedAgentId)
+      : history.usage
+    : [];
+  const totalTokens = usageEntries.reduce((total, entry) => total + entry.totalTokens, 0);
 
   return (
     <>
