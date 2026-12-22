@@ -1,7 +1,8 @@
-import { effectiveIntegrationPolicy } from '../../shared/remediation';
-import type { IntegrationPolicy } from '../../shared/plan';
+import { effectiveIntegrationPolicy, isAutoMergeAllowed } from '../../shared/remediation';
+import type { IntegrationPolicy, Plan } from '../../shared/plan';
 import type {
   PullRequestFeedback,
+  Run,
   RunEvent,
   RunIntegrationResult,
   RunReport,
@@ -19,6 +20,7 @@ import {
   activeReviewerTasks,
   MAX_REVIEW_REMEDIATION_ROUNDS,
 } from './completion-gate';
+import { integrationBranchName } from './worktree-service';
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
@@ -173,10 +175,72 @@ export function parseIntegrationResult(event: RunEvent | null): RunIntegrationRe
 }
 
 function latestIntegrationEvent(store: Store, runId: string): RunEvent | null {
-  const completed = store.findLatestRunEvent(runId, 'run.integration.completed');
-  const blocked = store.findLatestRunEvent(runId, 'run.integration.blocked');
-  if (completed && blocked) return completed.seq > blocked.seq ? completed : blocked;
-  return completed ?? blocked;
+  const candidates = [
+    store.findLatestRunEvent(runId, 'run.integration.completed'),
+    store.findLatestRunEvent(runId, 'run.integration.blocked'),
+    store.findLatestRunEvent(runId, 'run.integration.failed'),
+  ].filter((event): event is RunEvent => event !== null);
+  return candidates.reduce<RunEvent | null>(
+    (latest, event) => (latest === null || event.seq > latest.seq ? event : latest),
+    null,
+  );
+}
+
+function failedIntegrationResult(
+  store: Store,
+  run: Run,
+  plan: Plan | null,
+  error: string,
+): RunIntegrationResult {
+  const basePolicy = plan?.integrationPolicy ?? 'review';
+  const workspace = store.getRunWorkspace(run.id);
+  return {
+    policy: effectiveIntegrationPolicy(basePolicy, run.remediationDecision),
+    autoMergeAllowed: isAutoMergeAllowed(basePolicy, run.remediationDecision),
+    status: 'blocked',
+    branch: integrationBranchName(run.id),
+    baseBranch: run.repository?.baseBranch ?? workspace?.baseBranch ?? '',
+    headCommit: null,
+    prNumber: null,
+    prUrl: null,
+    prState: null,
+    mergeCommit: null,
+    error,
+    feedback: null,
+  };
+}
+
+/**
+ * Resolves the latest integration outcome, including a thrown finalization
+ * failure (and a finalization error recorded on run.execution_completed when
+ * no integration event was written). A thrown finalization failure is exposed
+ * as a blocked integration outcome so it gates acceptance.
+ */
+export function resolveIntegrationResult(store: Store, runId: string): RunIntegrationResult | null {
+  const run = store.getRun(runId);
+  if (!run) return null;
+  const plan = store.getPlan(runId);
+  const event = latestIntegrationEvent(store, runId);
+  if (event?.type === 'run.integration.failed') {
+    const payload = asRecord(event.payload) ?? {};
+    const error =
+      typeof payload.error === 'string' && payload.error.trim()
+        ? payload.error
+        : 'Integration finalization failed';
+    return failedIntegrationResult(store, run, plan, error);
+  }
+  const parsed = parseIntegrationResult(event);
+  if (parsed || event) return parsed;
+  const completed = store.findLatestRunEvent(runId, 'run.execution_completed');
+  const completedPayload = completed ? asRecord(completed.payload) : null;
+  const executionError =
+    typeof completedPayload?.error === 'string' && completedPayload.error.trim()
+      ? completedPayload.error
+      : null;
+  if (executionError) {
+    return failedIntegrationResult(store, run, plan, executionError);
+  }
+  return null;
 }
 
 /**
@@ -189,7 +253,7 @@ export function buildRunReport(store: Store, runId: string): RunReport {
   const plan = store.getPlan(runId);
   const tasks = store.listRunTasks(runId);
   const toolCalls = store.listToolCalls(runId);
-  const integration = parseIntegrationResult(latestIntegrationEvent(store, runId));
+  const integration = resolveIntegrationResult(store, runId);
   const activeReviewerIds = new Set(activeReviewerTasks(tasks).map((task) => task.id));
 
   const reportTasks: RunReportTask[] = [];
@@ -289,8 +353,10 @@ export function buildRunReport(store: Store, runId: string): RunReport {
       );
     }
     const proceedWithoutAutoMerge = run.remediationDecision?.kind === 'proceed_without_auto_merge';
-    if (!gate.passed && !(proceedWithoutAutoMerge && gate.failedReviews.length > 0)) {
-      blockers.push(...gate.issues);
+    const waivedIssues = new Set(proceedWithoutAutoMerge ? gate.reviewFailureIssues : []);
+    const blockingGateIssues = gate.issues.filter((issue) => !waivedIssues.has(issue));
+    if (blockingGateIssues.length > 0) {
+      blockers.push(...blockingGateIssues);
     }
     if (integration?.status === 'blocked') {
       blockers.push(`Integration is blocked: ${integration.error ?? 'unknown integration error'}`);

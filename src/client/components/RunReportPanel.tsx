@@ -72,7 +72,7 @@ export function RunReportPanel({
       signal.cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [runId, latestEventSeq, loadReport]);
+  }, [runId, runStatus, latestEventSeq, loadReport]);
 
   const completion = report?.completion;
   const readyToAccept = completion?.canComplete === true && runStatus === 'waiting_for_user';

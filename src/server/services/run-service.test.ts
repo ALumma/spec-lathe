@@ -844,6 +844,10 @@ describe('RunService repository credential gate', () => {
 
     const detail = service.getRunDetail(runId);
     expect(detail.events).toHaveLength(1_000);
+    expect(detail.events.at(-1)).toMatchObject({ type: 'run.remediation.exhausted' });
+    expect(detail.events.at(-1)?.seq).toBe(
+      store.findLatestRunEvent(runId, 'run.remediation.exhausted')?.seq,
+    );
     expect(detail.remediationExhaustion).toMatchObject({
       remediationRounds: 4,
       requiredChanges: ['Fix the failing acceptance test'],
@@ -1148,6 +1152,38 @@ describe('RunService repository credential gate', () => {
     expect(() => service.completeRun(runId)).toThrow(
       expect.objectContaining({ code: 'RUN_NOT_READY_FOR_COMPLETION' }),
     );
+  });
+
+  it('blocks completion when finalization throws after successful tasks', async () => {
+    const runId = await createReadyForCompletionRun();
+    store.appendEvent({
+      runId,
+      type: 'run.integration.failed',
+      payload: { error: 'Finalizer crashed before push' },
+    });
+    store.setRunStatus(runId, 'waiting_for_user', {
+      fromStatus: 'waiting_for_user',
+      error: 'Finalizer crashed before push',
+    });
+
+    const report = service.getRunReport(runId);
+    expect(report.integration).toMatchObject({
+      status: 'blocked',
+      error: 'Finalizer crashed before push',
+    });
+    expect(report.completion.canComplete).toBe(false);
+    expect(report.completion.blockers).toContain(
+      'Integration is blocked: Finalizer crashed before push',
+    );
+    expect(report.outstandingIssues).toContain('Integration: Finalizer crashed before push');
+    expect(service.getRunDetail(runId).integrationResult).toMatchObject({
+      status: 'blocked',
+      error: 'Finalizer crashed before push',
+    });
+    expect(() => service.completeRun(runId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_READY_FOR_COMPLETION' }),
+    );
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
   });
 
   it('returns the run to waiting_for_user if the completion audit event cannot be recorded', async () => {

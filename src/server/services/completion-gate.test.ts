@@ -5,15 +5,16 @@ import type { RunAgentSnapshot } from '../domain/templates';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
 import { CompletionGate } from './completion-gate';
+import { buildRunReport } from './run-report';
 
-function agent(role: string): RunAgentSnapshot {
+function agent(role: string, ordinal = 1): RunAgentSnapshot {
   return {
     id: randomUUID(),
     templateKey: role,
     templateName: role,
     displayName: role,
     role,
-    ordinal: 1,
+    ordinal,
     systemPrompt: `You are a ${role}.`,
     tools: [],
     permissions: [],
@@ -63,7 +64,12 @@ describe('CompletionGate', () => {
       repoAccess: 'read',
       credentialRef: null,
     });
-    const agents = roles.map(agent);
+    const ordinals = new Map<string, number>();
+    const agents = roles.map((role) => {
+      const ordinal = (ordinals.get(role) ?? 0) + 1;
+      ordinals.set(role, ordinal);
+      return agent(role, ordinal);
+    });
     const run = store.createRunWithAgents({
       id: randomUUID(),
       projectId: project.id,
@@ -143,6 +149,7 @@ describe('CompletionGate', () => {
     expect(gate.evaluate(run.id)).toEqual({
       passed: true,
       issues: [],
+      reviewFailureIssues: [],
       requiredChanges: [],
       failedReviews: [],
     });
@@ -179,6 +186,7 @@ describe('CompletionGate', () => {
 
     expect(result.passed).toBe(false);
     expect(result.issues.join(' ')).toContain('verdict fail');
+    expect(result.reviewFailureIssues).toEqual(['Reviewer task T-2 returned verdict fail']);
     expect(result.requiredChanges).toEqual(['Add the missing edge-case test']);
   });
 
@@ -232,6 +240,7 @@ describe('CompletionGate', () => {
     expect(gate.evaluate(run.id)).toEqual({
       passed: true,
       issues: [],
+      reviewFailureIssues: [],
       requiredChanges: [],
       failedReviews: [],
     });
@@ -306,8 +315,57 @@ describe('CompletionGate', () => {
     expect(gate.evaluate(run.id)).toEqual({
       passed: true,
       issues: [],
+      reviewFailureIssues: [],
       requiredChanges: [],
       failedReviews: [],
     });
+  });
+
+  it('keeps unrelated gate blockers after a proceed_without_auto_merge decision', () => {
+    const { run, tasksById, agentsByRole } = createRun(
+      [
+        task('T-1', 'worker'),
+        task('T-2', 'tester'),
+        task('T-3', 'reviewer'),
+        task('T-4', 'reviewer'),
+      ],
+      ['worker', 'tester', 'reviewer', 'reviewer'],
+    );
+    succeedTask(tasksById.get('T-1')!.id, agentsByRole.get('worker')!.id);
+    succeedTask(tasksById.get('T-2')!.id, agentsByRole.get('tester')!.id, [
+      { kind: 'test', payload: { command: 'npm test', exitCode: 1 } },
+    ]);
+    succeedTask(tasksById.get('T-3')!.id, agentsByRole.get('reviewer')!.id, [
+      {
+        kind: 'review',
+        payload: { verdict: 'fail', findings: ['Unresolved concern'], requiredChanges: ['Fix it'] },
+      },
+    ]);
+    succeedTask(tasksById.get('T-4')!.id, agentsByRole.get('reviewer')!.id);
+
+    store.setRunStatus(run.id, 'waiting_for_user', { fromStatus: 'executing' });
+    store.recordRemediationDecision({
+      runId: run.id,
+      decision: {
+        kind: 'proceed_without_auto_merge',
+        decidedBy: 'human',
+        reason: 'Proceed after exhaustion',
+        decidedAt: '2026-12-21T00:00:00.000Z',
+      },
+      event: {
+        type: 'run.remediation.proceeded_without_auto_merge',
+        payload: { planVersion: 1 },
+      },
+    });
+    store.setRunStatus(run.id, 'waiting_for_user', { fromStatus: 'approved' });
+
+    const report = buildRunReport(store, run.id);
+
+    expect(report.completion.canComplete).toBe(false);
+    expect(report.completion.blockers).toContain('Tester task T-2 recorded failing test evidence');
+    expect(report.completion.blockers).toContain(
+      'Reviewer task T-4 has no structured review verdict',
+    );
+    expect(report.completion.blockers).not.toContain('Reviewer task T-3 returned verdict fail');
   });
 });

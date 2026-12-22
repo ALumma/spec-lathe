@@ -2714,6 +2714,22 @@ export class Store {
   }
 
   /**
+   * Returns the newest event tail in ascending sequence order so callers can
+   * display recent events and derive the live cursor even on long runs.
+   */
+  listRecentEvents(runId: string, limit = 1_000): RunEvent[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 5_000);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT ?
+         ) ORDER BY seq ASC`,
+      )
+      .all(runId, safeLimit) as EventRow[];
+    return rows.map(mapEvent);
+  }
+
+  /**
    * Returns the latest event of a type for a run without relying on the
    * paginated event feed. When planVersion is provided, legacy events without
    * a planVersion field also match because they predate plan-scoped events.

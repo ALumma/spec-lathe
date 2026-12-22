@@ -14,6 +14,8 @@ export interface FailedReview {
 export interface CompletionGateResult {
   passed: boolean;
   issues: string[];
+  /** Issues caused specifically by a failed review verdict; these are the only issues a post-exhaustion no-auto-merge decision may waive. */
+  reviewFailureIssues: string[];
   requiredChanges: string[];
   failedReviews: FailedReview[];
 }
@@ -53,6 +55,7 @@ export class CompletionGate {
   evaluate(runId: string): CompletionGateResult {
     const tasks = this.store.listRunTasks(runId);
     const issues: string[] = [];
+    const reviewFailureIssues: string[] = [];
     const requiredChanges: string[] = [];
     const failedReviews: FailedReview[] = [];
     // Reviewer sign-off is mandatory for every run; plan validation requires
@@ -79,7 +82,9 @@ export class CompletionGate {
         continue;
       }
       if (verdict !== 'pass') {
-        issues.push(`Reviewer task ${reviewer.planTaskId} returned verdict ${verdict}`);
+        const issue = `Reviewer task ${reviewer.planTaskId} returned verdict ${verdict}`;
+        issues.push(issue);
+        reviewFailureIssues.push(issue);
         const findings = stringArray(payload?.findings);
         const changes = stringArray(payload?.requiredChanges);
         requiredChanges.push(...changes);
@@ -120,7 +125,13 @@ export class CompletionGate {
       }
     }
 
-    return { passed: issues.length === 0, issues, requiredChanges, failedReviews };
+    return {
+      passed: issues.length === 0,
+      issues,
+      reviewFailureIssues,
+      requiredChanges,
+      failedReviews,
+    };
   }
 
   private latestAttemptEvidence(task: RunTask) {

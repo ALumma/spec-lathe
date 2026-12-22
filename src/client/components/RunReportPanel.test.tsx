@@ -270,6 +270,24 @@ describe('RunReportPanel', () => {
     expect(screen.getByLabelText('Acceptance note (optional)')).toBeDisabled();
   });
 
+  it('reloads the report when run status changes without a new event sequence', async () => {
+    apiMocks.getRunReport.mockResolvedValue(report());
+    const props = {
+      runId: 'run-1',
+      latestEventSeq: 3,
+      disabled: false,
+      completing: false,
+      onComplete: vi.fn(),
+    };
+    const { rerender } = render(<RunReportPanel {...props} runStatus="executing" />);
+
+    await waitFor(() => expect(apiMocks.getRunReport).toHaveBeenCalledTimes(1));
+
+    rerender(<RunReportPanel {...props} runStatus="waiting_for_user" />);
+
+    await waitFor(() => expect(apiMocks.getRunReport).toHaveBeenCalledTimes(2));
+  });
+
   it('shows the recorded acceptance after completion', async () => {
     apiMocks.getRunReport.mockResolvedValue(
       report({
