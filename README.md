@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch and deterministic task-branch integration when a VM is configured; base-branch merge/push integration and the execution UI are not wired yet. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch, deterministic task-branch integration, orchestrator-owned PR finalization, live observability, and final-report acceptance when a VM is configured. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -120,13 +120,16 @@ Implemented:
   - branch, status, recent commits, diff stat, file list, test files, manifests, and README
   - injected into planner chat and plan synthesis
   - inspection success and failure recorded in the event log
-- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, and event inspection
+- Final run report and explicit completion acceptance:
+  - `GET /api/runs/:id/report` reconstructs task attempts, evidence, diffs, automated tests, reviewer verdicts, outstanding issues, usage, and PR/integration state from SQLite
+  - `POST /api/runs/:id/complete` performs a guarded, idempotent `waiting_for_user` → `completed` transition that records the acceptance note and `run.completed` audit event
+  - the run UI renders task attempts, evidence and diff viewers, full PR checks/reviews/comments, and an acceptance panel with visible completion blockers
+- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
-- Execution task board, evidence, usage, and logs views
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
 - Workspace and worktree cleanup and retention policy

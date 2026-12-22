@@ -1080,4 +1080,49 @@ describe('control-plane API', () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('exposes the final run report and gates explicit completion acceptance', async () => {
+    const project = await createProject('Reporting project');
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+
+    const report = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${created.run.id}/report`,
+    });
+    expect(report.statusCode).toBe(200);
+    expect(report.json()).toMatchObject({
+      runId: created.run.id,
+      projectId: project.id,
+      completion: { canComplete: false },
+      implementation: { totalTasks: 0, succeededTasks: 0 },
+      tests: [],
+      reviews: [],
+      outstandingIssues: [],
+      integration: null,
+    });
+    expect(report.json().completion.blockers[0]).toContain('Run is draft');
+
+    const early = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/complete`,
+      payload: { note: 'Accepting early' },
+    });
+    expect(early.statusCode).toBe(409);
+    expect(early.json().error.code).toBe('RUN_NOT_AWAITING_ACCEPTANCE');
+
+    const invalid = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${created.run.id}/complete`,
+      payload: { note: 'x'.repeat(20_001) },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json().error.code).toBe('INVALID_REQUEST');
+
+    const missing = await app.inject({
+      method: 'GET',
+      url: `/api/runs/00000000-0000-4000-8000-000000000000/report`,
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error.code).toBe('RUN_NOT_FOUND');
+  });
 });

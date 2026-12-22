@@ -13,6 +13,7 @@ import type {
   RunAgent,
   RunDetail,
   RunExecutionHistory,
+  RunReport,
   UpdateProjectRepositoryInput,
 } from '../shared/types';
 
@@ -135,6 +136,10 @@ export const api = {
     return request(`/runs/${runId}/history`);
   },
 
+  getRunReport(runId: string): Promise<RunReport> {
+    return request(`/runs/${runId}/report`);
+  },
+
   getActiveRun(): Promise<{ run: Run | null }> {
     return request('/active-run');
   },
@@ -198,5 +203,12 @@ export const api = {
 
   resumeRun(runId: string): Promise<{ run: Run }> {
     return request(`/runs/${runId}/resume`, { method: 'POST' });
+  },
+
+  completeRun(runId: string, note?: string): Promise<{ run: Run; report: RunReport }> {
+    return request(`/runs/${runId}/complete`, {
+      method: 'POST',
+      body: jsonBody(note ? { note } : {}),
+    });
   },
 };

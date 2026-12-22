@@ -79,6 +79,10 @@ const remediationDecisionSchema = z.object({
   reason: z.string().trim().max(20_000).optional(),
 });
 
+const completeRunSchema = z.object({
+  note: z.string().trim().max(20_000).optional(),
+});
+
 const patTokenSchema = z.object({
   token: z.string().trim().min(1).max(500).refine(isValidGitHubPatToken, {
     message: 'Use a fine-grained GitHub token beginning with github_pat_',
@@ -195,6 +199,11 @@ export async function registerApi(
   app.get('/runs/:id', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return service.getRunDetail(id);
+  });
+
+  app.get('/runs/:id/report', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    return service.getRunReport(id);
   });
 
   app.get('/runs/:id/events', async (request) => {
@@ -400,5 +409,11 @@ export async function registerApi(
   app.post('/runs/:id/execution/start', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return { run: await service.startExecution(id) };
+  });
+
+  app.post('/runs/:id/complete', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const body = parse(completeRunSchema, request.body ?? {}, 'completion acceptance');
+    return service.completeRun(id, body.note);
   });
 }

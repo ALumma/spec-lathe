@@ -10,7 +10,7 @@ This repository is Spec Lathe, a local-first, single-user multi-agent software w
 - Only inspect git state when the user explicitly asks, except for the branch switch needed to start work.
 - Do not take irreversible actions without explicit confirmation. This includes push, merge, delete, and paid inference calls.
 - Never commit directly to `main`.
-- Give concise, copy-pasteable commands and wait for the user to run them for Git operations you do not perform yourself.
+- Give concise, copy-pasteable commands and wait for the user to run them for Git operations you do not perform yourself. When providing commit commands, include the corresponding push command too.
 
 ## Communication
 
