@@ -12,6 +12,7 @@ import type {
   Run,
   RunAgent,
   RunDetail,
+  RunExecutionHistory,
   UpdateProjectRepositoryInput,
 } from '../shared/types';
 
@@ -128,6 +129,10 @@ export const api = {
 
   getRun(runId: string): Promise<RunDetail> {
     return request(`/runs/${runId}`);
+  },
+
+  getRunHistory(runId: string): Promise<RunExecutionHistory> {
+    return request(`/runs/${runId}/history`);
   },
 
   getActiveRun(): Promise<{ run: Run | null }> {

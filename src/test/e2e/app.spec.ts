@@ -97,6 +97,76 @@ test('PAT setup reports missing VM configuration and retains the token for retry
   await expect(patInput).toHaveValue(token);
 });
 
+test('task board and observability history refresh from live SSE events', async ({ page }) => {
+  const name = uniqueName('E2E observability');
+  await createProject(page, { name });
+
+  const runResponsePromise = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'POST' &&
+      /\/api\/projects\/[^/]+\/runs$/.test(response.url()),
+  );
+  await page.getByRole('button', { name: 'Create run' }).click();
+  const created = (await (await runResponsePromise).json()) as {
+    run: { id: string };
+    roster: { id: string; role: string }[];
+  };
+  const runId = created.run.id;
+  const plannerId =
+    created.roster.find((agent) => agent.role === 'planner')?.id ?? created.roster[0]?.id ?? null;
+  let historyCalls = 0;
+  let exposeArtifact = false;
+
+  await page.route(`**/api/runs/${runId}/history`, async (route) => {
+    historyCalls += 1;
+    return route.fulfill({
+      json: {
+        runId,
+        inferenceRequests: [],
+        messages: [],
+        toolCalls: [],
+        terminalCommands: [],
+        checkpoints: [],
+        artifacts: exposeArtifact
+          ? [
+              {
+                id: 1,
+                runId,
+                agentId: plannerId,
+                taskId: null,
+                attemptId: null,
+                kind: 'completion',
+                name: 'live-artifact.json',
+                mediaType: 'application/json',
+                path: null,
+                content: '{"ok":true}',
+                metadata: {},
+                createdAt: '2026-12-21T00:00:00.000Z',
+              },
+            ]
+          : [],
+        usage: [],
+      },
+    });
+  });
+
+  await page.reload();
+  await page.locator('.project-list__item').filter({ hasText: name }).click();
+
+  await expect(page.getByRole('heading', { name: 'Task board' })).toBeVisible();
+  await expect(page.getByText('No artifacts recorded.')).toBeVisible();
+  const historyCallsBefore = historyCalls;
+  exposeArtifact = true;
+
+  await page.getByRole('button', { name: 'Start planning' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Planning');
+  await expect(page.getByText('live-artifact.json')).toBeVisible();
+  expect(historyCalls).toBeGreaterThan(historyCallsBefore);
+
+  await page.getByRole('button', { name: 'Stop run' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Stopped');
+});
+
 test('manual plan import, approval, and stop flow', async ({ page }) => {
   const name = uniqueName('E2E plan import');
   await createProject(page, { name });

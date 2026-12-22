@@ -7,9 +7,13 @@ import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
   AgentSession,
   AgentSessionStatus,
+  ConversationMessageRecord,
+  ConversationMessageRole,
   GitOperation,
   GitOperationKind,
   GitOperationStatus,
+  InferenceRequestRecord,
+  InferenceRequestStatus,
   PlannerMessage,
   PlannerMessageRole,
   Project,
@@ -19,7 +23,10 @@ import type {
   Run,
   RunAgent,
   RunAgentConfig,
+  RunArtifactRecord,
+  RunCheckpointRecord,
   RunEvent,
+  RunHistoryFilter,
   RunRepositorySnapshot,
   RunTask,
   RunWorktree,
@@ -31,8 +38,12 @@ import type {
   TaskEvidence,
   TaskKind,
   TaskUsage,
+  TerminalCommandRecord,
+  ToolCallRecord,
+  ToolCallStatus,
   UsageLedgerEntry,
 } from '../../shared/types';
+import { redactText, redactValue } from '../redaction';
 import type {
   RepoAccess,
   RepoCredentialKind,
@@ -175,6 +186,95 @@ interface GitOperationRow {
   metadata_json: string;
   created_at: string;
   updated_at: string;
+}
+
+interface InferenceRequestRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  purpose: string;
+  model: string | null;
+  request_json: string;
+  response_json: string | null;
+  status: InferenceRequestStatus;
+  finish_reason: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  duration_ms: number | null;
+  error: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+interface ConversationMessageRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  session_id: string | null;
+  inference_request_id: number | null;
+  role: ConversationMessageRole;
+  content: string | null;
+  name: string | null;
+  tool_call_id: string | null;
+  tool_calls_json: string;
+  created_at: string;
+}
+
+interface ToolCallRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  tool_call_id: string;
+  tool_name: string;
+  arguments_json: string;
+  status: ToolCallStatus;
+  ok: number | null;
+  result_json: string | null;
+  output_text: string | null;
+  error_text: string | null;
+  exit_code: number | null;
+  commit_sha: string | null;
+  duration_ms: number | null;
+  started_at: string;
+  completed_at: string | null;
+  created_at: string;
+}
+
+interface RunCheckpointRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  session_id: string | null;
+  label: string;
+  tool_call_id: string | null;
+  state_json: string;
+  created_at: string;
+}
+
+interface RunArtifactRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  kind: string;
+  name: string;
+  media_type: string | null;
+  path: string | null;
+  content_text: string | null;
+  metadata_json: string;
+  created_at: string;
 }
 
 interface RunWorkspaceRow {
@@ -592,6 +692,110 @@ function mapTaskEvidence(row: TaskEvidenceRow): TaskEvidence {
   };
 }
 
+function mapInferenceRequest(row: InferenceRequestRow): InferenceRequestRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    purpose: row.purpose,
+    model: row.model,
+    request: JSON.parse(row.request_json) as unknown,
+    response: row.response_json ? (JSON.parse(row.response_json) as unknown) : null,
+    status: row.status,
+    finishReason: row.finish_reason,
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+    reasoningTokens: row.reasoning_tokens,
+    cachedTokens: row.cached_tokens,
+    totalTokens: row.total_tokens,
+    durationMs: row.duration_ms,
+    error: row.error,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+}
+
+function mapConversationMessage(row: ConversationMessageRow): ConversationMessageRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    sessionId: row.session_id,
+    inferenceRequestId: row.inference_request_id,
+    role: row.role,
+    content: row.content,
+    name: row.name,
+    toolCallId: row.tool_call_id,
+    toolCalls: JSON.parse(row.tool_calls_json) as unknown[],
+    createdAt: row.created_at,
+  };
+}
+
+function mapToolCall(row: ToolCallRow): ToolCallRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    toolCallId: row.tool_call_id,
+    toolName: row.tool_name,
+    arguments: JSON.parse(row.arguments_json) as unknown,
+    status: row.status,
+    ok: row.ok === null ? null : row.ok === 1,
+    result: row.result_json ? (JSON.parse(row.result_json) as unknown) : null,
+    output: row.output_text,
+    error: row.error_text,
+    exitCode: row.exit_code,
+    commit: row.commit_sha,
+    durationMs: row.duration_ms,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+  };
+}
+
+function mapRunCheckpoint(row: RunCheckpointRow): RunCheckpointRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    sessionId: row.session_id,
+    label: row.label,
+    toolCallId: row.tool_call_id,
+    state: JSON.parse(row.state_json) as unknown,
+    createdAt: row.created_at,
+  };
+}
+
+function mapRunArtifact(row: RunArtifactRow): RunArtifactRecord {
+  let metadata: unknown = {};
+  try {
+    metadata = JSON.parse(row.metadata_json) as unknown;
+  } catch {
+    metadata = {};
+  }
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    kind: row.kind,
+    name: row.name,
+    mediaType: row.media_type,
+    path: row.path,
+    content: row.content_text,
+    metadata,
+    createdAt: row.created_at,
+  };
+}
+
 export const EMPTY_TASK_USAGE: TaskUsage = {
   inputTokens: 0,
   outputTokens: 0,
@@ -601,6 +805,8 @@ export const EMPTY_TASK_USAGE: TaskUsage = {
 };
 
 export class Store {
+  private readonly eventListeners = new Map<string, Set<(event: RunEvent) => void>>();
+
   constructor(readonly db: DatabaseConnection) {}
 
   createProject(input: {
@@ -803,7 +1009,7 @@ export class Store {
         `INSERT INTO planner_messages (run_id, role, content, created_at)
          VALUES (?, ?, ?, ?)`,
       )
-      .run(input.runId, input.role, input.content, now());
+      .run(input.runId, input.role, redactText(input.content), now());
 
     const row = this.db
       .prepare('SELECT * FROM planner_messages WHERE id = ?')
@@ -1447,8 +1653,8 @@ export class Store {
         input.taskId,
         input.taskAttemptId,
         input.kind,
-        input.summary,
-        JSON.stringify(input.payload ?? null),
+        input.summary === null ? null : redactText(input.summary),
+        JSON.stringify(redactValue(input.payload ?? null)),
         now(),
       );
     const row = this.db
@@ -1502,11 +1708,21 @@ export class Store {
     attempts: number;
     sessions: number;
     agents: number;
+    inferenceRequests: number;
+    toolCalls: number;
   } {
     const runs = this.db.prepare(`SELECT id FROM runs WHERE status = 'executing'`).all() as {
       id: string;
     }[];
-    const totals = { runs: 0, tasks: 0, attempts: 0, sessions: 0, agents: 0 };
+    const totals = {
+      runs: 0,
+      tasks: 0,
+      attempts: 0,
+      sessions: 0,
+      agents: 0,
+      inferenceRequests: 0,
+      toolCalls: 0,
+    };
 
     for (const run of runs) {
       const timestamp = now();
@@ -1550,6 +1766,20 @@ export class Store {
         const agents = this.db
           .prepare(`UPDATE run_agents SET status = 'idle' WHERE run_id = ? AND status = 'running'`)
           .run(run.id);
+        const inferenceRequests = this.db
+          .prepare(
+            `UPDATE inference_requests
+             SET status = 'failed', error = COALESCE(error, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, run.id);
+        const toolCalls = this.db
+          .prepare(
+            `UPDATE tool_calls
+             SET status = 'failed', ok = 0, error_text = COALESCE(error_text, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, run.id);
         const runUpdate = this.db
           .prepare(
             `UPDATE runs
@@ -1562,6 +1792,8 @@ export class Store {
             run.id,
           );
 
+        totals.inferenceRequests += inferenceRequests.changes;
+        totals.toolCalls += toolCalls.changes;
         if (runUpdate.changes > 0) {
           totals.runs += 1;
           totals.tasks += runningTasks.length;
@@ -1576,7 +1808,53 @@ export class Store {
               attempts: attempted.changes,
               sessions: sessions.changes,
               agents: agents.changes,
+              inferenceRequests: inferenceRequests.changes,
+              toolCalls: toolCalls.changes,
               nextStatus: 'approved',
+            },
+          });
+        }
+      })();
+    }
+
+    // Planner inference/tool work can be interrupted while the run is still in
+    // a planning status, so reconcile observability rows for any remaining run.
+    const executingIds = new Set(runs.map((run) => run.id));
+    const otherRuns = this.db
+      .prepare(
+        `SELECT DISTINCT run_id FROM inference_requests WHERE status = 'running'
+         UNION
+         SELECT DISTINCT run_id FROM tool_calls WHERE status = 'running'`,
+      )
+      .all() as { run_id: string }[];
+    for (const row of otherRuns) {
+      if (executingIds.has(row.run_id)) continue;
+      const timestamp = now();
+      this.db.transaction(() => {
+        const inferenceRequests = this.db
+          .prepare(
+            `UPDATE inference_requests
+             SET status = 'failed', error = COALESCE(error, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, row.run_id);
+        const toolCalls = this.db
+          .prepare(
+            `UPDATE tool_calls
+             SET status = 'failed', ok = 0, error_text = COALESCE(error_text, ?), completed_at = ?
+             WHERE run_id = ? AND status = 'running'`,
+          )
+          .run('Interrupted by server restart', timestamp, row.run_id);
+        totals.inferenceRequests += inferenceRequests.changes;
+        totals.toolCalls += toolCalls.changes;
+        if (inferenceRequests.changes + toolCalls.changes > 0) {
+          this.appendEvent({
+            runId: row.run_id,
+            type: 'run.recovery.observability_reconciled',
+            payload: {
+              inferenceRequests: inferenceRequests.changes,
+              toolCalls: toolCalls.changes,
+              nextStatus: null,
             },
           });
         }
@@ -1943,6 +2221,417 @@ export class Store {
     return { operations: rows.length, runs: [...byRun.keys()] };
   }
 
+  beginInferenceRequest(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    purpose: string;
+    request: unknown;
+  }): InferenceRequestRecord {
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `INSERT INTO inference_requests (
+          run_id, agent_id, task_id, attempt_id, purpose, request_json, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.purpose,
+        JSON.stringify(redactValue(input.request)),
+        timestamp,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM inference_requests WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as InferenceRequestRow | undefined;
+    if (!row) throw new Error('Inference request insert failed');
+    return mapInferenceRequest(row);
+  }
+
+  finishInferenceRequest(
+    id: number,
+    input: {
+      status: 'succeeded' | 'failed';
+      response?: unknown;
+      model?: string | null;
+      finishReason?: string | null;
+      usage?: TaskUsage;
+      durationMs?: number | null;
+      error?: string | null;
+    },
+  ): InferenceRequestRecord {
+    const usage = input.usage ?? EMPTY_TASK_USAGE;
+    this.db
+      .prepare(
+        `UPDATE inference_requests
+         SET response_json = ?, model = ?, status = ?, finish_reason = ?,
+             input_tokens = ?, output_tokens = ?, reasoning_tokens = ?, cached_tokens = ?,
+             total_tokens = ?, duration_ms = ?, error = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        input.response === undefined ? null : JSON.stringify(redactValue(input.response)),
+        input.model ?? null,
+        input.status,
+        input.finishReason ?? null,
+        usage.inputTokens,
+        usage.outputTokens,
+        usage.reasoningTokens,
+        usage.cachedTokens,
+        usage.totalTokens,
+        input.durationMs ?? null,
+        input.error ? redactText(input.error) : null,
+        now(),
+        id,
+      );
+    const row = this.db.prepare('SELECT * FROM inference_requests WHERE id = ?').get(id) as
+      InferenceRequestRow | undefined;
+    if (!row) throw new Error(`Inference request not found: ${id}`);
+    return mapInferenceRequest(row);
+  }
+
+  listInferenceRequests(runId: string, filter: RunHistoryFilter = {}): InferenceRequestRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM inference_requests WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as InferenceRequestRow[];
+    return rows.map(mapInferenceRequest);
+  }
+
+  appendConversationMessage(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    sessionId?: string | null;
+    inferenceRequestId?: number | null;
+    role: ConversationMessageRole;
+    content?: string | null;
+    name?: string | null;
+    toolCallId?: string | null;
+    toolCalls?: unknown[];
+  }): ConversationMessageRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO conversation_messages (
+          run_id, agent_id, task_id, attempt_id, session_id, inference_request_id, role,
+          content, name, tool_call_id, tool_calls_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.sessionId ?? null,
+        input.inferenceRequestId ?? null,
+        input.role,
+        input.content === null || input.content === undefined ? null : redactText(input.content),
+        input.name ?? null,
+        input.toolCallId ?? null,
+        JSON.stringify(redactValue(input.toolCalls ?? [])),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM conversation_messages WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as ConversationMessageRow | undefined;
+    if (!row) throw new Error('Conversation message insert failed');
+    return mapConversationMessage(row);
+  }
+
+  listConversationMessages(
+    runId: string,
+    filter: RunHistoryFilter = {},
+  ): ConversationMessageRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM conversation_messages WHERE ${conditions.join(' AND ')} ORDER BY id ASC`,
+      )
+      .all(...params) as ConversationMessageRow[];
+    return rows.map(mapConversationMessage);
+  }
+
+  beginToolCall(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    toolCallId: string;
+    toolName: string;
+    arguments: unknown;
+  }): ToolCallRecord {
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `INSERT INTO tool_calls (
+          run_id, agent_id, task_id, attempt_id, tool_call_id, tool_name,
+          arguments_json, status, started_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.toolCallId,
+        input.toolName,
+        JSON.stringify(redactValue(input.arguments ?? {})),
+        timestamp,
+        timestamp,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM tool_calls WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as ToolCallRow | undefined;
+    if (!row) throw new Error('Tool call insert failed');
+    return mapToolCall(row);
+  }
+
+  finishToolCall(
+    id: number,
+    input: {
+      outcome: {
+        ok: boolean;
+        output?: string;
+        error?: string;
+        exitCode?: number;
+        commit?: string;
+        completion?: unknown;
+        test?: { command: string; exitCode: number; stdout: string; stderr: string };
+      };
+      durationMs?: number | null;
+    },
+  ): ToolCallRecord {
+    const outcome = input.outcome;
+    const output = outcome.test?.stdout ?? outcome.output ?? null;
+    const error = outcome.test?.stderr ?? outcome.error ?? null;
+    const exitCode = outcome.test?.exitCode ?? outcome.exitCode ?? null;
+    this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = ?, ok = ?, result_json = ?, output_text = ?, error_text = ?,
+             exit_code = ?, commit_sha = ?, duration_ms = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        outcome.ok ? 'completed' : 'failed',
+        outcome.ok ? 1 : 0,
+        JSON.stringify(redactValue(outcome)),
+        output === null ? null : redactText(output),
+        error === null ? null : redactText(error),
+        exitCode,
+        outcome.commit ?? null,
+        input.durationMs ?? null,
+        now(),
+        id,
+      );
+    const row = this.db.prepare('SELECT * FROM tool_calls WHERE id = ?').get(id) as
+      ToolCallRow | undefined;
+    if (!row) throw new Error(`Tool call not found: ${id}`);
+    return mapToolCall(row);
+  }
+
+  listToolCalls(runId: string, filter: RunHistoryFilter = {}): ToolCallRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM tool_calls WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as ToolCallRow[];
+    return rows.map(mapToolCall);
+  }
+
+  listTerminalCommands(runId: string, filter: RunHistoryFilter = {}): TerminalCommandRecord[] {
+    const conditions = ['run_id = ?', "tool_name IN ('shell', 'tests_run')"];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM tool_calls WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as ToolCallRow[];
+    return rows.map((row) => {
+      const args = JSON.parse(row.arguments_json) as { command?: unknown };
+      const result = row.result_json
+        ? (JSON.parse(row.result_json) as {
+            test?: { command?: unknown; stdout?: unknown; stderr?: unknown; exitCode?: unknown };
+          })
+        : null;
+      const test = result?.test;
+      return {
+        id: row.id,
+        runId: row.run_id,
+        agentId: row.agent_id,
+        taskId: row.task_id,
+        attemptId: row.attempt_id,
+        toolCallId: row.tool_call_id,
+        toolName: row.tool_name,
+        command:
+          typeof test?.command === 'string'
+            ? test.command
+            : typeof args.command === 'string'
+              ? args.command
+              : '',
+        exitCode: row.exit_code,
+        stdout: typeof test?.stdout === 'string' ? test.stdout : row.output_text,
+        stderr: typeof test?.stderr === 'string' ? test.stderr : row.error_text,
+        ok: row.ok === null ? null : row.ok === 1,
+        startedAt: row.started_at,
+        completedAt: row.completed_at,
+      };
+    });
+  }
+
+  appendCheckpoint(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    sessionId?: string | null;
+    label: string;
+    toolCallId?: string | null;
+    state: unknown;
+  }): RunCheckpointRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO run_checkpoints (
+          run_id, agent_id, task_id, attempt_id, session_id, label, tool_call_id,
+          state_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.sessionId ?? null,
+        input.label,
+        input.toolCallId ?? null,
+        JSON.stringify(redactValue(input.state)),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM run_checkpoints WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as RunCheckpointRow | undefined;
+    if (!row) throw new Error('Checkpoint insert failed');
+    return mapRunCheckpoint(row);
+  }
+
+  listCheckpoints(runId: string, filter: RunHistoryFilter = {}): RunCheckpointRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM run_checkpoints WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as RunCheckpointRow[];
+    return rows.map(mapRunCheckpoint);
+  }
+
+  appendArtifact(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    kind: string;
+    name: string;
+    mediaType?: string | null;
+    path?: string | null;
+    content?: string | null;
+    metadata?: unknown;
+  }): RunArtifactRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO run_artifacts (
+          run_id, agent_id, task_id, attempt_id, kind, name, media_type, path,
+          content_text, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.kind,
+        input.name,
+        input.mediaType ?? null,
+        input.path ?? null,
+        input.content === null || input.content === undefined ? null : redactText(input.content),
+        JSON.stringify(redactValue(input.metadata ?? {})),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM run_artifacts WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as RunArtifactRow | undefined;
+    if (!row) throw new Error('Artifact insert failed');
+    return mapRunArtifact(row);
+  }
+
+  listArtifacts(runId: string, filter: RunHistoryFilter = {}): RunArtifactRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM run_artifacts WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as RunArtifactRow[];
+    return rows.map(mapRunArtifact);
+  }
+
+  private appendHistoryFilter(
+    conditions: string[],
+    params: unknown[],
+    filter: RunHistoryFilter,
+  ): void {
+    if (filter.agentId !== undefined) {
+      if (filter.agentId === null) {
+        conditions.push('agent_id IS NULL');
+      } else {
+        conditions.push('agent_id = ?');
+        params.push(filter.agentId);
+      }
+    }
+    if (filter.taskId !== undefined) {
+      if (filter.taskId === null) {
+        conditions.push('task_id IS NULL');
+      } else {
+        conditions.push('task_id = ?');
+        params.push(filter.taskId);
+      }
+    }
+    if (filter.attemptId !== undefined) {
+      if (filter.attemptId === null) {
+        conditions.push('attempt_id IS NULL');
+      } else {
+        conditions.push('attempt_id = ?');
+        params.push(filter.attemptId);
+      }
+    }
+  }
+
+  /**
+   * Subscribes to newly appended events for a run. Used by the SSE transport;
+   * listener failures never affect event persistence.
+   */
+  subscribeRunEvents(runId: string, listener: (event: RunEvent) => void): () => void {
+    let listeners = this.eventListeners.get(runId);
+    if (!listeners) {
+      listeners = new Set();
+      this.eventListeners.set(runId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.eventListeners.get(runId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.eventListeners.delete(runId);
+    };
+  }
+
   appendEvent(input: {
     runId: string;
     type: string;
@@ -1961,7 +2650,7 @@ export class Store {
         input.type,
         input.agentId ?? null,
         input.taskId ?? null,
-        JSON.stringify(input.payload ?? null),
+        JSON.stringify(redactValue(input.payload ?? null)),
         timestamp,
       );
 
@@ -1969,7 +2658,18 @@ export class Store {
     const event = this.db.prepare('SELECT * FROM events WHERE seq = ?').get(seq) as
       EventRow | undefined;
     if (!event) throw new Error('Event insert failed');
-    return mapEvent(event);
+    const mapped = mapEvent(event);
+    const listeners = this.eventListeners.get(input.runId);
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(mapped);
+        } catch {
+          // Event subscribers are best-effort and must not break persistence.
+        }
+      }
+    }
+    return mapped;
   }
 
   listEvents(runId: string, afterSeq = 0, limit = 1_000): RunEvent[] {

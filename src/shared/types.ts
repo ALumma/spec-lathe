@@ -120,6 +120,134 @@ export interface RunAgentConfig extends RunAgent {
 export type GitOperationKind = 'push' | 'merge' | 'pr_create' | 'pr_update' | 'pr_merge';
 export type GitOperationStatus = 'pending' | 'running' | 'succeeded' | 'failed';
 
+export type InferenceRequestStatus = 'running' | 'succeeded' | 'failed';
+
+export interface InferenceRequestRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  purpose: string;
+  model: string | null;
+  request: unknown;
+  response: unknown | null;
+  status: InferenceRequestStatus;
+  finishReason: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  durationMs: number | null;
+  error: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export type ConversationMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
+
+export interface ConversationMessageRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  sessionId: string | null;
+  inferenceRequestId: number | null;
+  role: ConversationMessageRole;
+  content: string | null;
+  name: string | null;
+  toolCallId: string | null;
+  toolCalls: unknown[];
+  createdAt: string;
+}
+
+export type ToolCallStatus = 'running' | 'completed' | 'failed';
+
+export interface ToolCallRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  toolCallId: string;
+  toolName: string;
+  arguments: unknown;
+  status: ToolCallStatus;
+  ok: boolean | null;
+  result: unknown | null;
+  output: string | null;
+  error: string | null;
+  exitCode: number | null;
+  commit: string | null;
+  durationMs: number | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface TerminalCommandRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  toolCallId: string;
+  toolName: string;
+  command: string;
+  exitCode: number | null;
+  stdout: string | null;
+  stderr: string | null;
+  ok: boolean | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface RunCheckpointRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  sessionId: string | null;
+  label: string;
+  toolCallId: string | null;
+  state: unknown;
+  createdAt: string;
+}
+
+export interface RunArtifactRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  kind: string;
+  name: string;
+  mediaType: string | null;
+  path: string | null;
+  content: string | null;
+  metadata: unknown;
+  createdAt: string;
+}
+
+export interface RunHistoryFilter {
+  agentId?: string | null;
+  taskId?: string | null;
+  attemptId?: number | null;
+}
+
+export interface RunExecutionHistory {
+  runId: string;
+  inferenceRequests: InferenceRequestRecord[];
+  messages: ConversationMessageRecord[];
+  toolCalls: ToolCallRecord[];
+  terminalCommands: TerminalCommandRecord[];
+  checkpoints: RunCheckpointRecord[];
+  artifacts: RunArtifactRecord[];
+  usage: UsageLedgerEntry[];
+}
+
 export interface GitOperation {
   id: string;
   runId: string;

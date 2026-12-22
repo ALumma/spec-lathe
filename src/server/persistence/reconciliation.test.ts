@@ -171,6 +171,106 @@ describe('Store.reconcileInterruptedRuns', () => {
     expect(store.getRun(run.id)?.status).toBe('stopped');
   });
 
+  it('marks interrupted inference requests and tool calls failed during run reconciliation', () => {
+    const { run } = createRunningAttempt();
+    const inference = store.beginInferenceRequest({
+      runId: run.id,
+      purpose: 'task',
+      request: { messages: [] },
+    });
+    const toolCall = store.beginToolCall({
+      runId: run.id,
+      toolCallId: 'call-1',
+      toolName: 'shell',
+      arguments: { command: 'npm test' },
+    });
+
+    const reconciled = store.reconcileInterruptedRuns();
+
+    expect(reconciled).toMatchObject({
+      runs: 1,
+      inferenceRequests: 1,
+      toolCalls: 1,
+    });
+    expect(store.listInferenceRequests(run.id)[0]).toMatchObject({
+      id: inference.id,
+      status: 'failed',
+      error: 'Interrupted by server restart',
+      completedAt: expect.any(String),
+    });
+    expect(store.listToolCalls(run.id)[0]).toMatchObject({
+      id: toolCall.id,
+      status: 'failed',
+      ok: false,
+      error: 'Interrupted by server restart',
+      completedAt: expect.any(String),
+    });
+    const reconciledEvent = store
+      .listEvents(run.id)
+      .find((entry) => entry.type === 'run.recovery.reconciled');
+    expect(reconciledEvent?.payload).toMatchObject({
+      inferenceRequests: 1,
+      toolCalls: 1,
+    });
+  });
+
+  it('reconciles running observability records for non-executing runs', () => {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'Planning project',
+      prdMarkdown: '# PRD',
+      prdHash: 'hash',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: { repository: null },
+      roster: [worker()],
+    });
+    store.startRun(run.id);
+    const inference = store.beginInferenceRequest({
+      runId: run.id,
+      purpose: 'planner_chat',
+      request: { messages: [] },
+    });
+    const toolCall = store.beginToolCall({
+      runId: run.id,
+      toolCallId: 'planner-call-1',
+      toolName: 'repo_read',
+      arguments: { path: 'README.md' },
+    });
+
+    const reconciled = store.reconcileInterruptedRuns();
+
+    expect(reconciled).toMatchObject({
+      runs: 0,
+      inferenceRequests: 1,
+      toolCalls: 1,
+    });
+    expect(store.listInferenceRequests(run.id)[0]).toMatchObject({
+      id: inference.id,
+      status: 'failed',
+      error: 'Interrupted by server restart',
+      completedAt: expect.any(String),
+    });
+    expect(store.listToolCalls(run.id)[0]).toMatchObject({
+      id: toolCall.id,
+      status: 'failed',
+      ok: false,
+      error: 'Interrupted by server restart',
+      completedAt: expect.any(String),
+    });
+    expect(
+      store
+        .listEvents(run.id)
+        .some((event) => event.type === 'run.recovery.observability_reconciled'),
+    ).toBe(true);
+  });
+
   it('records Git operation intents idempotently and reconciles interrupted ones', () => {
     const { run } = createRunningAttempt();
     const first = store.beginGitOperation({

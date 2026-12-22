@@ -291,6 +291,151 @@ describe('planner chat and plan synthesis', () => {
 
     const eventTypes = body.events.map((event: { type: string }) => event.type);
     expect(eventTypes).toContain('planner.chat.completed');
+
+    const requestsResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/inference-requests`,
+    });
+    expect(requestsResponse.statusCode).toBe(200);
+    expect(requestsResponse.json().inferenceRequests).toEqual([
+      expect.objectContaining({
+        purpose: 'planner_chat',
+        status: 'succeeded',
+        model: 'fake-model',
+        totalTokens: 15,
+        response: expect.objectContaining({
+          content: 'What authentication provider should we use?',
+        }),
+      }),
+    ]);
+    const historyResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/history`,
+    });
+    expect(historyResponse.statusCode).toBe(200);
+    expect(historyResponse.json()).toMatchObject({
+      runId,
+      inferenceRequests: [expect.objectContaining({ purpose: 'planner_chat' })],
+      usage: [expect.objectContaining({ model: 'fake-model', totalTokens: 15 })],
+    });
+
+    const plannerId = body.roster.find((agent: { role: string }) => agent.role === 'planner').id;
+    const messagesResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+    });
+    expect(messagesResponse.statusCode).toBe(200);
+    const plannerMessages = messagesResponse.json().messages as Array<{
+      role: string;
+      content: string | null;
+      agentId: string;
+    }>;
+    expect(plannerMessages.map((message) => message.role)).toEqual(['system', 'user', 'assistant']);
+    expect(plannerMessages[1]?.content).toBe('What do you need from me?');
+    expect(plannerMessages[2]?.content).toContain('authentication provider');
+    expect(plannerMessages.every((message) => message.agentId === plannerId)).toBe(true);
+
+    const agentHistory = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/agents/${plannerId}/history`,
+    });
+    expect(agentHistory.statusCode).toBe(200);
+    expect(agentHistory.json().messages).toHaveLength(3);
+  });
+
+  it('does not duplicate reconstructed planner messages across consecutive chat turns', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse('First answer'), chatResponse('Second answer'));
+
+    const first = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/messages`,
+      payload: { message: 'First question' },
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/messages`,
+      payload: { message: 'Second question' },
+    });
+    expect(second.statusCode).toBe(200);
+
+    const plannerId = (second.json().roster as Array<{ id: string; role: string }>).find(
+      (agent) => agent.role === 'planner',
+    )!.id;
+    const messagesResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+    });
+    expect(messagesResponse.statusCode).toBe(200);
+    const messages = messagesResponse.json().messages as Array<{
+      role: string;
+      content: string | null;
+    }>;
+    expect(messages.map((message) => message.role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+    ]);
+    expect(messages.filter((message) => message.role === 'system')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'First question')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'First answer')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'Second question')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'Second answer')).toHaveLength(1);
+
+    const agentHistory = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/agents/${plannerId}/history`,
+    });
+    expect(agentHistory.statusCode).toBe(200);
+    expect(agentHistory.json().messages).toHaveLength(5);
+  });
+
+  it('does not re-persist prior chat history during plan synthesis', async () => {
+    const runId = await startRun();
+    inference.responses.push(chatResponse('Chat answer'), chatResponse(JSON.stringify(plan())));
+
+    const chat = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/messages`,
+      payload: { message: 'Chat question' },
+    });
+    expect(chat.statusCode).toBe(200);
+    const planned = await app.inject({
+      method: 'POST',
+      url: `/api/runs/${runId}/planner/plan`,
+    });
+    expect(planned.statusCode).toBe(200);
+
+    const plannerId = (chat.json().roster as Array<{ id: string; role: string }>).find(
+      (agent) => agent.role === 'planner',
+    )!.id;
+    const messagesResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+    });
+    const messages = messagesResponse.json().messages as Array<{
+      role: string;
+      content: string | null;
+    }>;
+    expect(messages.filter((message) => message.role === 'system')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'Chat question')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'Chat answer')).toHaveLength(1);
+    expect(messages.filter((message) => message.content === 'Chat question')).not.toHaveLength(0);
+    expect(
+      messages.some(
+        (message) =>
+          message.role === 'assistant' && message.content?.includes('Build a project intake flow'),
+      ),
+    ).toBe(true);
+
+    const agentHistory = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/agents/${plannerId}/history`,
+    });
+    expect(agentHistory.json().messages).toHaveLength(messages.length);
   });
 
   it('includes bounded repository inspection in planner context', async () => {
@@ -411,6 +556,28 @@ describe('planner chat and plan synthesis', () => {
       expect(eventTypes).toContain('planner.repository.tool');
       expect(eventTypes).toContain('planner.chat.tool_round');
       expect(eventTypes).toContain('planner.chat.completed');
+
+      const plannerId = body.roster.find((agent: { role: string }) => agent.role === 'planner').id;
+      const plannerMessagesResponse = await inspectedApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}/messages?agentId=${plannerId}`,
+      });
+      const plannerMessages = plannerMessagesResponse.json().messages as Array<{
+        role: string;
+        name: string | null;
+        content: string | null;
+      }>;
+      expect(plannerMessages.map((message) => message.role)).toEqual([
+        'system',
+        'user',
+        'assistant',
+        'tool',
+        'tool',
+        'assistant',
+      ]);
+      expect(plannerMessages.filter((message) => message.role === 'system')).toHaveLength(1);
+      expect(plannerMessages.filter((message) => message.role === 'tool')).toHaveLength(2);
+      expect(plannerMessages.at(-1)?.content).toContain('answer 42');
     } finally {
       await inspectedApp.close();
     }
@@ -559,6 +726,13 @@ describe('planner chat and plan synthesis', () => {
         'planner.plan.generated',
       ]),
     );
+    const requestsResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/inference-requests`,
+    });
+    expect(requestsResponse.json().inferenceRequests).toEqual([
+      expect.objectContaining({ purpose: 'planner_plan', status: 'succeeded' }),
+    ]);
   });
 
   it('repairs an invalid JSON response without exposing it in chat', async () => {

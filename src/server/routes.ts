@@ -7,6 +7,7 @@ import {
   isValidGitHubPatToken,
   repoAccessSchema,
 } from '../shared/repository';
+import type { RunEvent, RunHistoryFilter } from '../shared/types';
 import { AppError, badRequest } from './errors';
 import type { PlannerService } from './services/planner-service';
 import type { RepoCredentialService } from './services/repo-credential-service';
@@ -51,6 +52,17 @@ const eventsQuerySchema = z.object({
   after: z.coerce.number().int().min(0).default(0),
 });
 
+const historyQuerySchema = z.object({
+  agentId: z.string().trim().min(1).max(120).optional(),
+  taskId: z.string().trim().min(1).max(120).optional(),
+  attemptId: z.coerce.number().int().positive().optional(),
+});
+
+const agentHistoryParamsSchema = z.object({
+  id: z.string().uuid(),
+  agentId: z.string().trim().min(1).max(120),
+});
+
 const plannerMessageSchema = z.object({
   message: z.string().trim().min(1).max(20_000),
 });
@@ -86,6 +98,14 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
     );
   }
   return parsed.data;
+}
+
+function toHistoryFilter(query: z.infer<typeof historyQuerySchema>): RunHistoryFilter {
+  return {
+    ...(query.agentId !== undefined ? { agentId: query.agentId } : {}),
+    ...(query.taskId !== undefined ? { taskId: query.taskId } : {}),
+    ...(query.attemptId !== undefined ? { attemptId: query.attemptId } : {}),
+  };
 }
 
 function requireRepoCredentials(credentials: RepoCredentialService | null): RepoCredentialService {
@@ -183,6 +203,138 @@ export async function registerApi(
     const detail = service.getRunDetail(id);
     return {
       events: detail.events.filter((event) => event.seq > query.after),
+    };
+  });
+
+  app.get('/runs/:id/events/stream', async (request, reply) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(eventsQuerySchema, request.query, 'event query');
+    let after = query.after;
+    const lastEventId = request.headers['last-event-id'];
+    if (typeof lastEventId === 'string' && /^\d+$/.test(lastEventId.trim())) {
+      after = Math.max(after, Number(lastEventId.trim()));
+    }
+    service.getRunRecord(id);
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    raw.write('retry: 2000\n\n');
+
+    let closed = false;
+    let lastSeq = after;
+    let unsubscribe: () => void = () => undefined;
+    let heartbeat: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      unsubscribe();
+    };
+    const writeEvent = (event: RunEvent) => {
+      if (closed || event.seq <= lastSeq) return;
+      lastSeq = event.seq;
+      try {
+        raw.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`);
+      } catch {
+        cleanup();
+      }
+    };
+
+    request.raw.on('close', cleanup);
+    raw.on('error', cleanup);
+    unsubscribe = service.subscribeRunEvents(id, writeEvent);
+    if (closed) {
+      unsubscribe();
+      return reply;
+    }
+
+    try {
+      let cursor = after;
+      while (!closed) {
+        const batch = service.listRunEvents(id, cursor, 1_000);
+        for (const event of batch) {
+          writeEvent(event);
+          if (closed) break;
+        }
+        if (closed || batch.length < 1_000) break;
+        cursor = batch[batch.length - 1]!.seq;
+      }
+    } catch {
+      cleanup();
+      raw.end();
+      return reply;
+    }
+
+    heartbeat = setInterval(() => {
+      if (closed) return;
+      try {
+        raw.write(': heartbeat\n\n');
+      } catch {
+        cleanup();
+      }
+    }, 15_000);
+    heartbeat.unref?.();
+    return reply;
+  });
+
+  app.get('/runs/:id/history', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return service.getExecutionHistory(id, toHistoryFilter(query));
+  });
+
+  app.get('/runs/:id/inference-requests', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { inferenceRequests: service.listInferenceRequests(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/messages', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { messages: service.listConversationMessages(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/tool-calls', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { toolCalls: service.listToolCalls(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/terminal', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { terminalCommands: service.listTerminalCommands(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/checkpoints', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { checkpoints: service.listCheckpoints(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/artifacts', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { artifacts: service.listArtifacts(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/usage', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    return { usage: service.listUsage(id) };
+  });
+
+  app.get('/runs/:id/agents/:agentId/history', async (request) => {
+    const { id, agentId } = parse(agentHistoryParamsSchema, request.params, 'agent history');
+    return {
+      agentId,
+      ...service.getExecutionHistory(id, { agentId }),
     };
   });
 
