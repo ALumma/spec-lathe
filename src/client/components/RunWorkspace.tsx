@@ -3,6 +3,7 @@ import { AGENT_STATUS_LABELS, RUN_STATUS_LABELS } from '../../shared/status';
 import type { RunDetail } from '../../shared/types';
 import { AgentGraph } from './AgentGraph';
 import { BlockingQuestionsPanel } from './BlockingQuestionsPanel';
+import { ExecutionObservabilityPanel } from './ExecutionObservabilityPanel';
 import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
@@ -290,6 +291,13 @@ export function RunWorkspace({
           ) : null}
         </section>
       ) : null}
+
+      <ExecutionObservabilityPanel
+        runId={run.id}
+        selectedAgentId={selectedAgentId ?? selectedAgent?.id ?? null}
+        latestEventSeq={events.at(-1)?.seq ?? 0}
+        tasks={detail.tasks}
+      />
 
       <div className="workspace-grid">
         <section className="panel graph-panel" aria-labelledby="graph-title">

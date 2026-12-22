@@ -265,6 +265,7 @@ export class PlannerService {
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
+        purpose: 'planner_chat',
         messages,
         tools: this.plannerRepositoryTools(),
         turns: { count: 0 },
@@ -351,6 +352,7 @@ export class PlannerService {
         response = await this.requestWithPlannerTools({
           runId,
           agentId: planner.agent.id,
+          purpose: 'planner_plan',
           messages,
           // Some OpenAI-compatible servers reject tools alongside a strict
           // response_format, and models bound to a fixed JSON schema may never
@@ -653,6 +655,7 @@ export class PlannerService {
   private async requestWithPlannerTools(input: {
     runId: string;
     agentId: string;
+    purpose: string;
     messages: InferenceMessage[];
     tools: InferenceFunctionTool[];
     turns: { count: number };
@@ -671,13 +674,84 @@ export class PlannerService {
         );
       }
 
-      const response = await this.inference.chat({
+      const request: InferenceChatRequest = {
         messages: input.messages,
         temperature: input.temperature,
         ...(input.tools.length > 0 ? { tools: input.tools, toolChoice: 'auto' as const } : {}),
         ...(input.responseFormat ? { responseFormat: input.responseFormat } : {}),
+      };
+      const requestRecord = this.store.beginInferenceRequest({
+        runId: input.runId,
+        agentId: input.agentId,
+        purpose: input.purpose,
+        request,
       });
+      const startedAt = Date.now();
+      let response: InferenceChatResponse;
+      try {
+        response = await this.inference.chat(request);
+      } catch (error) {
+        const durationMs = Date.now() - startedAt;
+        const message = error instanceof Error ? error.message : String(error);
+        this.store.finishInferenceRequest(requestRecord.id, {
+          status: 'failed',
+          durationMs,
+          error: message,
+        });
+        this.store.appendEvent({
+          runId: input.runId,
+          type: 'planner.inference.failed',
+          agentId: input.agentId,
+          payload: { inferenceRequestId: requestRecord.id, purpose: input.purpose, error: message },
+        });
+        throw error;
+      }
+      const durationMs = Date.now() - startedAt;
       input.turns.count += 1;
+      const taskUsage = {
+        inputTokens: response.usage.inputTokens,
+        outputTokens: response.usage.outputTokens,
+        reasoningTokens: response.usage.reasoningTokens ?? 0,
+        cachedTokens: response.usage.cachedInputTokens ?? 0,
+        totalTokens: response.usage.totalTokens,
+      };
+      this.store.finishInferenceRequest(requestRecord.id, {
+        status: 'succeeded',
+        response: {
+          id: response.id,
+          model: response.model,
+          content: response.content,
+          reasoning: response.reasoning,
+          toolCalls: response.toolCalls,
+          finishReason: response.finishReason,
+          usage: response.usage,
+        },
+        model: response.model,
+        finishReason: response.finishReason,
+        usage: taskUsage,
+        durationMs,
+      });
+      this.store.appendUsage({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: null,
+        model: response.model,
+        usage: taskUsage,
+        requestDurationMs: durationMs,
+      });
+      this.store.appendEvent({
+        runId: input.runId,
+        type: 'planner.inference.completed',
+        agentId: input.agentId,
+        payload: {
+          inferenceRequestId: requestRecord.id,
+          purpose: input.purpose,
+          model: response.model,
+          finishReason: response.finishReason,
+          usage: taskUsage,
+          durationMs,
+        },
+      });
 
       if (response.toolCalls.length === 0) return response;
 
@@ -689,13 +763,62 @@ export class PlannerService {
 
       const toolResults: { name: string; ok: boolean; error: string | null }[] = [];
       for (const call of response.toolCalls) {
+        const toolStartedAt = Date.now();
+        const toolRecord = this.store.beginToolCall({
+          runId: input.runId,
+          agentId: input.agentId,
+          toolCallId: call.id,
+          toolName: call.name,
+          arguments: call.arguments,
+        });
         const outcome = await this.executePlannerTool(input.runId, input.agentId, call);
+        const toolDurationMs = Date.now() - toolStartedAt;
+        this.store.finishToolCall(toolRecord.id, {
+          outcome,
+          durationMs: toolDurationMs,
+        });
+        this.store.appendEvent({
+          runId: input.runId,
+          type: 'agent.tool.completed',
+          agentId: input.agentId,
+          payload: {
+            toolRecordId: toolRecord.id,
+            toolCallId: call.id,
+            toolName: call.name,
+            ok: outcome.ok,
+            exitCode: null,
+            purpose: input.purpose,
+            durationMs: toolDurationMs,
+          },
+        });
         toolResults.push({ name: call.name, ok: outcome.ok, error: outcome.error ?? null });
         input.messages.push({
           role: 'tool',
           name: call.name,
           toolCallId: call.id,
           content: serializePlannerToolOutcome(outcome),
+        });
+        const checkpoint = this.store.appendCheckpoint({
+          runId: input.runId,
+          agentId: input.agentId,
+          label: 'after_tool_call',
+          toolCallId: call.id,
+          state: {
+            turn: input.turns.count,
+            purpose: input.purpose,
+            messages: input.messages,
+          },
+        });
+        this.store.appendEvent({
+          runId: input.runId,
+          type: 'run.checkpoint.created',
+          agentId: input.agentId,
+          payload: {
+            checkpointId: checkpoint.id,
+            label: checkpoint.label,
+            toolCallId: call.id,
+            purpose: input.purpose,
+          },
         });
       }
 

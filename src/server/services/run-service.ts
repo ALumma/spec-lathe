@@ -16,8 +16,12 @@ import type {
   RepoCredential,
   Run,
   RunAgent,
+  RunArtifactRecord,
+  RunCheckpointRecord,
   RunDetail,
   RunEvent,
+  RunExecutionHistory,
+  RunHistoryFilter,
   RunIntegrationResult,
   RunWorktree,
   UpdateProjectRepositoryInput,
@@ -262,6 +266,69 @@ export class RunService {
       integrationResult: parseIntegrationResult(latestIntegration),
       gitOperations: this.store.listGitOperations(runId),
     };
+  }
+
+  getRunRecord(runId: string): Run {
+    return this.requireRun(runId);
+  }
+
+  getExecutionHistory(runId: string, filter: RunHistoryFilter = {}): RunExecutionHistory {
+    this.requireRun(runId);
+    return {
+      runId,
+      inferenceRequests: this.store.listInferenceRequests(runId, filter),
+      messages: this.store.listConversationMessages(runId, filter),
+      toolCalls: this.store.listToolCalls(runId, filter),
+      terminalCommands: this.store.listTerminalCommands(runId, filter),
+      checkpoints: this.store.listCheckpoints(runId, filter),
+      artifacts: this.store.listArtifacts(runId, filter),
+      usage: this.store.listUsageLedger(runId),
+    };
+  }
+
+  listInferenceRequests(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listInferenceRequests(runId, filter);
+  }
+
+  listConversationMessages(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listConversationMessages(runId, filter);
+  }
+
+  listToolCalls(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listToolCalls(runId, filter);
+  }
+
+  listTerminalCommands(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listTerminalCommands(runId, filter);
+  }
+
+  listCheckpoints(runId: string, filter: RunHistoryFilter = {}): RunCheckpointRecord[] {
+    this.requireRun(runId);
+    return this.store.listCheckpoints(runId, filter);
+  }
+
+  listArtifacts(runId: string, filter: RunHistoryFilter = {}): RunArtifactRecord[] {
+    this.requireRun(runId);
+    return this.store.listArtifacts(runId, filter);
+  }
+
+  listUsage(runId: string) {
+    this.requireRun(runId);
+    return this.store.listUsageLedger(runId);
+  }
+
+  listRunEvents(runId: string, afterSeq = 0, limit = 1_000): RunEvent[] {
+    this.requireRun(runId);
+    return this.store.listEvents(runId, afterSeq, limit);
+  }
+
+  subscribeRunEvents(runId: string, listener: (event: RunEvent) => void): () => void {
+    this.requireRun(runId);
+    return this.store.subscribeRunEvents(runId, listener);
   }
 
   getQuestionState(runId: string): BlockingQuestionState {

@@ -341,6 +341,166 @@ describe('control-plane API', () => {
     );
   });
 
+  it('exposes execution history endpoints and agent-filtered history', async () => {
+    const project = await createProject('History project');
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/start` });
+
+    const history = await app.inject({ method: 'GET', url: `/api/runs/${created.run.id}/history` });
+    expect(history.statusCode).toBe(200);
+    expect(history.json()).toEqual({
+      runId: created.run.id,
+      inferenceRequests: [],
+      messages: [],
+      toolCalls: [],
+      terminalCommands: [],
+      checkpoints: [],
+      artifacts: [],
+      usage: [],
+    });
+
+    for (const [path, key] of [
+      ['inference-requests', 'inferenceRequests'],
+      ['messages', 'messages'],
+      ['tool-calls', 'toolCalls'],
+      ['terminal', 'terminalCommands'],
+      ['checkpoints', 'checkpoints'],
+      ['artifacts', 'artifacts'],
+      ['usage', 'usage'],
+    ] as const) {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/api/runs/${created.run.id}/${path}?agentId=${created.roster[0]!.id}`,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()[key]).toEqual([]);
+    }
+
+    const agentHistory = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${created.run.id}/agents/${created.roster[0]!.id}/history`,
+    });
+    expect(agentHistory.statusCode).toBe(200);
+    expect(agentHistory.json()).toMatchObject({
+      agentId: created.roster[0]!.id,
+      runId: created.run.id,
+      messages: [],
+      toolCalls: [],
+    });
+
+    const missing = await app.inject({
+      method: 'GET',
+      url: '/api/runs/00000000-0000-4000-8000-000000000999/history',
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+
+  it('streams SSE events with replay, live events, and Last-Event-ID handling', async () => {
+    const project = await createProject('SSE project');
+    const created = await createRun(project.id);
+    const runId = created.run.id;
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      const response = await fetch(`${baseUrl}/api/runs/${runId}/events/stream?after=0`, {
+        signal: controller.signal,
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toContain('text/event-stream');
+      reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const readUntil = async (needle: string) => {
+        const deadline = Date.now() + 3_000;
+        while (!buffer.includes(needle)) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error(`Timed out waiting for SSE data: ${needle}`);
+          const result = await new Promise<ReadableStreamReadResult<Uint8Array>>(
+            (resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error('SSE read timeout')), remaining);
+              reader!.read().then(
+                (value) => {
+                  clearTimeout(timer);
+                  resolve(value);
+                },
+                (error) => {
+                  clearTimeout(timer);
+                  reject(error);
+                },
+              );
+            },
+          );
+          if (result.done) throw new Error('SSE stream ended before expected event');
+          buffer += decoder.decode(result.value, { stream: true });
+        }
+        return buffer;
+      };
+
+      await readUntil('run.started');
+      expect(buffer).toContain('id:');
+      expect(buffer).toContain('retry: 2000');
+
+      const stopped = await app.inject({ method: 'POST', url: `/api/runs/${runId}/stop` });
+      expect(stopped.statusCode).toBe(200);
+      await readUntil('run.stopped');
+
+      const stoppedEvent = stopped.json().run;
+      expect(stoppedEvent.status).toBe('stopped');
+    } finally {
+      controller.abort();
+      await reader?.cancel().catch(() => undefined);
+    }
+
+    const invalidStream = await app.inject({
+      method: 'GET',
+      url: '/api/runs/00000000-0000-4000-8000-000000000999/events/stream',
+    });
+    expect(invalidStream.statusCode).toBe(404);
+  });
+
+  it('replays SSE events strictly after the requested sequence', async () => {
+    const project = await createProject('SSE replay project');
+    const created = await createRun(project.id);
+    const runId = created.run.id;
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    const existing = await app.inject({ method: 'GET', url: `/api/runs/${runId}/events?after=0` });
+    const lastSeq = Math.max(
+      ...existing.json().events.map((event: { seq: number }) => event.seq),
+      0,
+    );
+    const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+    const controller = new AbortController();
+    const readerRef: { current: ReadableStreamDefaultReader<Uint8Array> | null } = {
+      current: null,
+    };
+    try {
+      const response = await fetch(`${baseUrl}/api/runs/${runId}/events/stream`, {
+        headers: { 'Last-Event-ID': String(lastSeq) },
+        signal: controller.signal,
+      });
+      readerRef.current = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const stopped = await app.inject({ method: 'POST', url: `/api/runs/${runId}/stop` });
+      expect(stopped.statusCode).toBe(200);
+      const deadline = Date.now() + 3_000;
+      while (!buffer.includes('run.stopped')) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for filtered SSE event');
+        const result = await readerRef.current.read();
+        if (result.done) throw new Error('SSE stream ended before stop event');
+        buffer += decoder.decode(result.value, { stream: true });
+      }
+      expect(buffer).toContain('run.stopped');
+      expect(buffer).not.toContain('run.created');
+      expect(buffer).not.toContain('run.started');
+    } finally {
+      controller.abort();
+      await readerRef.current?.cancel().catch(() => undefined);
+    }
+  });
+
   it('keeps materialized tasks across stop, resume, and a second execution start', async () => {
     const runId = await createApprovedRun(app, 'Resumed execution project');
     await app.inject({ method: 'POST', url: `/api/runs/${runId}/execution/start` });

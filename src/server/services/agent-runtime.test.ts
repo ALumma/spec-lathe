@@ -326,6 +326,117 @@ describe('AgentRuntime', () => {
     expect(inference.requests[0]?.messages[1]?.content).toContain('Task T-1');
   });
 
+  it('persists full inference, conversation, tool, terminal, checkpoint, and artifact history with redaction', async () => {
+    const secret = 'github_pat_runtime_secret_1234567890';
+    const { run, agent, task, runtime } = await createRun();
+    inference.responses.push(
+      response(
+        [{ name: 'shell', args: { command: `printf '${secret}'` } }],
+        `Inspecting with ${secret}`,
+      ),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Captured observability history.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified history persistence.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    await runtime.runTask(run.id, task.id);
+
+    const requests = store.listInferenceRequests(run.id);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({
+      runId: run.id,
+      agentId: agent.id,
+      taskId: task.id,
+      purpose: 'task',
+      status: 'succeeded',
+      model: 'fake-model',
+      finishReason: 'tool_calls',
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+    });
+    expect(requests[0]?.response).toMatchObject({
+      content: 'Inspecting with [redacted]',
+    });
+    expect(JSON.stringify(requests)).not.toContain(secret);
+
+    const messages = store.listConversationMessages(run.id);
+    expect(messages.map((message) => message.role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'tool',
+    ]);
+    expect(messages[2]?.content).toContain('[redacted]');
+    expect(messages[2]?.toolCalls).toEqual([
+      expect.objectContaining({ id: 'call-1', name: 'shell' }),
+    ]);
+    expect(messages[3]?.name).toBe('shell');
+    expect(JSON.stringify(messages)).not.toContain(secret);
+    expect(store.listConversationMessages(run.id, { agentId: agent.id })).toHaveLength(6);
+
+    const toolCalls = store.listToolCalls(run.id);
+    expect(toolCalls.map((call) => call.toolName)).toEqual(['shell', 'task_complete']);
+    expect(toolCalls[0]).toMatchObject({
+      status: 'completed',
+      ok: true,
+      exitCode: 0,
+    });
+    expect(toolCalls[0]?.output).toContain('[redacted]');
+    expect(JSON.stringify(toolCalls)).not.toContain(secret);
+
+    const terminal = store.listTerminalCommands(run.id);
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]).toMatchObject({
+      toolName: 'shell',
+      exitCode: 0,
+      ok: true,
+    });
+    expect(JSON.stringify(terminal)).not.toContain(secret);
+    expect(terminal[0]?.stdout).toContain('[redacted]');
+
+    const checkpoints = store.listCheckpoints(run.id);
+    expect(checkpoints).toHaveLength(2);
+    expect(checkpoints.every((checkpoint) => checkpoint.label === 'after_tool_call')).toBe(true);
+    expect(checkpoints.map((checkpoint) => checkpoint.toolCallId)).toEqual(['call-1', 'call-1']);
+    expect(JSON.stringify(checkpoints)).not.toContain(secret);
+
+    const artifacts = store.listArtifacts(run.id);
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({
+      kind: 'completion',
+      name: 'task-T-1-completion.json',
+      mediaType: 'application/json',
+    });
+    expect(artifacts[0]?.content).toContain('Captured observability history.');
+
+    const eventTypes = store.listEvents(run.id).map((event) => event.type);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining([
+        'agent.inference.completed',
+        'agent.tool.completed',
+        'run.checkpoint.created',
+        'run.artifact.created',
+      ]),
+    );
+    expect(JSON.stringify(store.listEvents(run.id))).not.toContain(secret);
+  });
+
   it('blocks destructive shell commands and continues with evidence', async () => {
     const { run, task, runtime } = await createRun();
     inference.responses.push(

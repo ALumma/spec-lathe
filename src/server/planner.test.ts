@@ -291,6 +291,33 @@ describe('planner chat and plan synthesis', () => {
 
     const eventTypes = body.events.map((event: { type: string }) => event.type);
     expect(eventTypes).toContain('planner.chat.completed');
+
+    const requestsResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/inference-requests`,
+    });
+    expect(requestsResponse.statusCode).toBe(200);
+    expect(requestsResponse.json().inferenceRequests).toEqual([
+      expect.objectContaining({
+        purpose: 'planner_chat',
+        status: 'succeeded',
+        model: 'fake-model',
+        totalTokens: 15,
+        response: expect.objectContaining({
+          content: 'What authentication provider should we use?',
+        }),
+      }),
+    ]);
+    const historyResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/history`,
+    });
+    expect(historyResponse.statusCode).toBe(200);
+    expect(historyResponse.json()).toMatchObject({
+      runId,
+      inferenceRequests: [expect.objectContaining({ purpose: 'planner_chat' })],
+      usage: [expect.objectContaining({ model: 'fake-model', totalTokens: 15 })],
+    });
   });
 
   it('includes bounded repository inspection in planner context', async () => {
@@ -559,6 +586,13 @@ describe('planner chat and plan synthesis', () => {
         'planner.plan.generated',
       ]),
     );
+    const requestsResponse = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/inference-requests`,
+    });
+    expect(requestsResponse.json().inferenceRequests).toEqual([
+      expect.objectContaining({ purpose: 'planner_plan', status: 'succeeded' }),
+    ]);
   });
 
   it('repairs an invalid JSON response without exposing it in chat', async () => {

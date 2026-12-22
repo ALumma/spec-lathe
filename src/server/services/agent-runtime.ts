@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types';
 import { AppError, conflict, notFound } from '../errors';
 import type {
+  InferenceChatResponse,
   InferenceClient,
   InferenceFunctionTool,
   InferenceMessage,
@@ -540,6 +541,35 @@ export class AgentRuntime {
       throw error;
     }
 
+    const completionArtifact = this.options.store.appendArtifact({
+      runId,
+      agentId: agent.id,
+      taskId,
+      attemptId: attempt.id,
+      kind: 'completion',
+      name: `task-${task.planTaskId}-completion.json`,
+      mediaType: 'application/json',
+      content: JSON.stringify(completion, null, 2),
+      metadata: {
+        summary: completion.summary,
+        commit: state.commit,
+        tests: completion.tests.length,
+        unresolvedIssues: completion.unresolvedIssues,
+      },
+    });
+    this.options.store.appendEvent({
+      runId,
+      type: 'run.artifact.created',
+      agentId: agent.id,
+      taskId,
+      payload: {
+        artifactId: completionArtifact.id,
+        kind: completionArtifact.kind,
+        name: completionArtifact.name,
+        attemptNumber: attempt.attemptNumber,
+      },
+    });
+
     const finishedAttempt = this.options.store.finishTaskAttempt(attempt.id, {
       status: 'succeeded',
       usage: state.usage,
@@ -585,6 +615,26 @@ export class AgentRuntime {
     return config;
   }
 
+  private persistMessage(
+    context: LoopContext,
+    message: InferenceMessage,
+    inferenceRequestId: number | null = null,
+  ): void {
+    this.options.store.appendConversationMessage({
+      runId: context.runId,
+      agentId: context.agent.id,
+      taskId: context.task.id,
+      attemptId: context.attempt.id,
+      sessionId: context.session.id,
+      inferenceRequestId,
+      role: message.role,
+      content: message.content,
+      name: message.name ?? null,
+      toolCallId: message.toolCallId ?? null,
+      toolCalls: message.toolCalls ?? [],
+    });
+  }
+
   private async executeLoop(
     context: LoopContext,
     projectName: string,
@@ -606,6 +656,9 @@ export class AgentRuntime {
         }),
       },
     ];
+    for (const message of messages) {
+      this.persistMessage(context, message);
+    }
 
     const maxTurns = Math.max(1, context.agent.maxTurns);
     let noToolNudges = 0;
@@ -614,35 +667,101 @@ export class AgentRuntime {
       if (!run || run.status !== 'executing') {
         throw new AppError(409, 'RUN_STOPPED', 'Execution was stopped before the next turn');
       }
-      const startedAt = Date.now();
-      const response = await this.options.inference.chat({
+      const request = {
         messages,
         tools: context.tools,
-        toolChoice: 'auto',
+        toolChoice: 'auto' as const,
+      };
+      const requestRecord = this.options.store.beginInferenceRequest({
+        runId: context.runId,
+        agentId: context.agent.id,
+        taskId: context.task.id,
+        attemptId: context.attempt.id,
+        purpose: 'task',
+        request,
       });
+      const startedAt = Date.now();
+      let response: InferenceChatResponse;
+      try {
+        response = await this.options.inference.chat(request);
+      } catch (error) {
+        const durationMs = Date.now() - startedAt;
+        const message = errorMessage(error);
+        this.options.store.finishInferenceRequest(requestRecord.id, {
+          status: 'failed',
+          durationMs,
+          error: message,
+        });
+        this.options.store.appendEvent({
+          runId: context.runId,
+          type: 'agent.inference.failed',
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          payload: {
+            inferenceRequestId: requestRecord.id,
+            attemptNumber: context.attempt.attemptNumber,
+            error: message,
+            durationMs,
+          },
+        });
+        throw error;
+      }
       const durationMs = Date.now() - startedAt;
+      const taskUsage: TaskUsage = {
+        inputTokens: response.usage.inputTokens,
+        outputTokens: response.usage.outputTokens,
+        reasoningTokens: response.usage.reasoningTokens ?? 0,
+        cachedTokens: response.usage.cachedInputTokens ?? 0,
+        totalTokens: response.usage.totalTokens,
+      };
       context.state.usage = addUsage(context.state.usage, response.usage);
+      this.options.store.finishInferenceRequest(requestRecord.id, {
+        status: 'succeeded',
+        response: {
+          id: response.id,
+          model: response.model,
+          content: response.content,
+          reasoning: response.reasoning,
+          toolCalls: response.toolCalls,
+          finishReason: response.finishReason,
+          usage: response.usage,
+        },
+        model: response.model,
+        finishReason: response.finishReason,
+        usage: taskUsage,
+        durationMs,
+      });
       this.options.store.appendUsage({
         runId: context.runId,
         agentId: context.agent.id,
         taskId: context.task.id,
         model: response.model,
-        usage: {
-          inputTokens: response.usage.inputTokens,
-          outputTokens: response.usage.outputTokens,
-          reasoningTokens: response.usage.reasoningTokens ?? 0,
-          cachedTokens: response.usage.cachedInputTokens ?? 0,
-          totalTokens: response.usage.totalTokens,
-        },
+        usage: taskUsage,
         requestDurationMs: durationMs,
+      });
+      this.options.store.appendEvent({
+        runId: context.runId,
+        type: 'agent.inference.completed',
+        agentId: context.agent.id,
+        taskId: context.task.id,
+        payload: {
+          inferenceRequestId: requestRecord.id,
+          attemptNumber: context.attempt.attemptNumber,
+          model: response.model,
+          finishReason: response.finishReason,
+          usage: taskUsage,
+          durationMs,
+        },
       });
       this.options.store.touchAgentSession(context.session.id);
 
-      messages.push({
+      const assistantMessage: InferenceMessage = {
         role: 'assistant',
         content: response.content,
         toolCalls: response.toolCalls,
-      });
+      };
+      messages.push(assistantMessage);
+      this.persistMessage(context, assistantMessage, requestRecord.id);
 
       if (response.toolCalls.length === 0) {
         if (noToolNudges >= MAX_NO_TOOL_NUDGES) {
@@ -653,22 +772,85 @@ export class AgentRuntime {
           );
         }
         noToolNudges += 1;
-        messages.push({
+        const nudge: InferenceMessage = {
           role: 'user',
           content:
             'You must call one of the provided tools. Continue the task with tool calls and finish with task_complete; do not reply with prose only.',
-        });
+        };
+        messages.push(nudge);
+        this.persistMessage(context, nudge, requestRecord.id);
         continue;
       }
 
       for (const call of response.toolCalls) {
+        const toolStartedAt = Date.now();
+        const toolRecord = this.options.store.beginToolCall({
+          runId: context.runId,
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          attemptId: context.attempt.id,
+          toolCallId: call.id,
+          toolName: call.name,
+          arguments: call.arguments,
+        });
         const outcome = await this.executeTool(call, context);
-        messages.push({
+        const toolDurationMs = Date.now() - toolStartedAt;
+        const finishedTool = this.options.store.finishToolCall(toolRecord.id, {
+          outcome,
+          durationMs: toolDurationMs,
+        });
+        this.options.store.appendEvent({
+          runId: context.runId,
+          type: 'agent.tool.completed',
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          payload: {
+            toolRecordId: finishedTool.id,
+            toolCallId: call.id,
+            toolName: call.name,
+            ok: outcome.ok,
+            exitCode: outcome.exitCode ?? outcome.test?.exitCode ?? null,
+            attemptNumber: context.attempt.attemptNumber,
+            durationMs: toolDurationMs,
+          },
+        });
+        const toolMessage: InferenceMessage = {
           role: 'tool',
           name: call.name,
           toolCallId: call.id,
           content: serializeOutcome(outcome),
+        };
+        messages.push(toolMessage);
+        this.persistMessage(context, toolMessage, requestRecord.id);
+
+        const checkpoint = this.options.store.appendCheckpoint({
+          runId: context.runId,
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          attemptId: context.attempt.id,
+          sessionId: context.session.id,
+          label: 'after_tool_call',
+          toolCallId: call.id,
+          state: {
+            turn: turn + 1,
+            messages,
+            usage: context.state.usage,
+            commit: context.state.commit,
+          },
         });
+        this.options.store.appendEvent({
+          runId: context.runId,
+          type: 'run.checkpoint.created',
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          payload: {
+            checkpointId: checkpoint.id,
+            label: checkpoint.label,
+            toolCallId: call.id,
+            attemptNumber: context.attempt.attemptNumber,
+          },
+        });
+
         if (call.name === 'task_complete' && outcome.completion) {
           return outcome.completion;
         }

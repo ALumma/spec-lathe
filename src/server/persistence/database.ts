@@ -373,6 +373,114 @@ ALTER TABLE git_operations_v7 RENAME TO git_operations;
 CREATE INDEX git_operations_run_idx ON git_operations(run_id);
 `;
 
+const EXECUTION_OBSERVABILITY_MIGRATION = `
+CREATE TABLE IF NOT EXISTS inference_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  purpose TEXT NOT NULL,
+  model TEXT,
+  request_json TEXT NOT NULL,
+  response_json TEXT,
+  status TEXT NOT NULL,
+  finish_reason TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS inference_requests_run_idx
+  ON inference_requests(run_id, id);
+CREATE INDEX IF NOT EXISTS inference_requests_agent_idx
+  ON inference_requests(run_id, agent_id, id);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  inference_request_id INTEGER REFERENCES inference_requests(id) ON DELETE SET NULL,
+  role TEXT NOT NULL,
+  content TEXT,
+  name TEXT,
+  tool_call_id TEXT,
+  tool_calls_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS conversation_messages_run_idx
+  ON conversation_messages(run_id, id);
+CREATE INDEX IF NOT EXISTS conversation_messages_agent_idx
+  ON conversation_messages(run_id, agent_id, id);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  arguments_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL,
+  ok INTEGER,
+  result_json TEXT,
+  output_text TEXT,
+  error_text TEXT,
+  exit_code INTEGER,
+  commit_sha TEXT,
+  duration_ms INTEGER,
+  started_at TEXT NOT NULL,
+  completed_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS tool_calls_run_idx ON tool_calls(run_id, id);
+CREATE INDEX IF NOT EXISTS tool_calls_agent_idx ON tool_calls(run_id, agent_id, id);
+
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  label TEXT NOT NULL,
+  tool_call_id TEXT,
+  state_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS run_checkpoints_run_idx ON run_checkpoints(run_id, id);
+
+CREATE TABLE IF NOT EXISTS run_artifacts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  media_type TEXT,
+  path TEXT,
+  content_text TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS run_artifacts_run_idx ON run_artifacts(run_id, id);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -381,6 +489,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 5, name: 'blocking_question_state', sql: BLOCKING_QUESTIONS_MIGRATION },
   { version: 6, name: 'remediation_decisions', sql: REMEDIATION_DECISION_MIGRATION },
   { version: 7, name: 'git_integration_operations', sql: GIT_INTEGRATION_MIGRATION },
+  { version: 8, name: 'execution_observability', sql: EXECUTION_OBSERVABILITY_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;
