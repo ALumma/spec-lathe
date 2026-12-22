@@ -189,6 +189,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     if (reconciledGit.operations > 0) {
       app.log.warn(reconciledGit, 'Reconciled interrupted Git/PR operations');
     }
+    const reconciledConfirmations = store.reconcilePendingWorktreeCleanupConfirmations();
+    if (reconciledConfirmations > 0) {
+      app.log.warn(
+        { confirmations: reconciledConfirmations },
+        'Reconciled interrupted worktree cleanup confirmations',
+      );
+    }
   });
 
   app.setErrorHandler((error, request, reply) => {

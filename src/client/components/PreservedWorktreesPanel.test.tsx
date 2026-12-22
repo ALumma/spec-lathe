@@ -69,6 +69,7 @@ describe('PreservedWorktreesPanel', () => {
 
     render(
       <PreservedWorktreesPanel
+        runStatus="waiting_for_user"
         worktrees={[worktree]}
         tasks={[task]}
         confirmations={[]}
@@ -93,6 +94,7 @@ describe('PreservedWorktreesPanel', () => {
 
     render(
       <PreservedWorktreesPanel
+        runStatus="waiting_for_user"
         worktrees={[worktree]}
         tasks={[task]}
         confirmations={[confirmation()]}
@@ -115,6 +117,7 @@ describe('PreservedWorktreesPanel', () => {
   it('shows a previous cleanup failure and allows a new request', async () => {
     render(
       <PreservedWorktreesPanel
+        runStatus="waiting_for_user"
         worktrees={[worktree]}
         tasks={[task]}
         confirmations={[
@@ -140,11 +143,20 @@ describe('PreservedWorktreesPanel', () => {
     expect(screen.getByRole('button', { name: 'Request cleanup' })).toBeEnabled();
   });
 
-  it('hides active and already removed worktrees', () => {
+  it('hides active, succeeded, and already removed worktrees', () => {
     const { container } = render(
       <PreservedWorktreesPanel
-        worktrees={[worktree, { ...worktree, id: 'worktree-2', status: 'removed' }]}
-        tasks={[{ ...task, status: 'running' }]}
+        runStatus="waiting_for_user"
+        worktrees={[
+          worktree,
+          { ...worktree, id: 'worktree-2', taskId: 'task-2', status: 'removed' },
+          { ...worktree, id: 'worktree-3', taskId: 'task-3' },
+        ]}
+        tasks={[
+          { ...task, status: 'running' },
+          { ...task, id: 'task-2', status: 'failed' },
+          { ...task, id: 'task-3', planTaskId: 'T-3', status: 'succeeded' },
+        ]}
         confirmations={[]}
         busy={null}
         onRequestCleanup={vi.fn()}
@@ -154,5 +166,44 @@ describe('PreservedWorktreesPanel', () => {
     );
 
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it('disables confirm cleanup and explains why while the run is executing', () => {
+    render(
+      <PreservedWorktreesPanel
+        runStatus="executing"
+        worktrees={[worktree]}
+        tasks={[task]}
+        confirmations={[confirmation()]}
+        busy={null}
+        onRequestCleanup={vi.fn()}
+        onConfirmCleanup={vi.fn()}
+        onCancelCleanup={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Cleanup is blocked while the run is executing/,
+    );
+    expect(screen.getByRole('button', { name: 'Confirm cleanup' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+  });
+
+  it('disables requesting cleanup while the run is executing', () => {
+    render(
+      <PreservedWorktreesPanel
+        runStatus="executing"
+        worktrees={[worktree]}
+        tasks={[task]}
+        confirmations={[]}
+        busy={null}
+        onRequestCleanup={vi.fn()}
+        onConfirmCleanup={vi.fn()}
+        onCancelCleanup={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent(/Cleanup is blocked/);
+    expect(screen.getByRole('button', { name: 'Request cleanup' })).toBeDisabled();
   });
 });

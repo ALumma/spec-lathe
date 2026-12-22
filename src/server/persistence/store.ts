@@ -1522,6 +1522,95 @@ export class Store {
     return rows.map(mapRunConfirmation);
   }
 
+  invalidatePendingWorktreeCleanupConfirmations(
+    runId: string,
+    reason: string,
+    taskId?: string,
+  ): number {
+    const timestamp = now();
+    const result = taskId
+      ? this.db
+          .prepare(
+            `UPDATE confirmations
+             SET status = 'cancelled',
+                 payload_json = json_set(payload_json, '$.invalidatedReason', ?),
+                 resolved_at = ?
+             WHERE run_id = ? AND status = 'pending' AND kind = 'worktree_cleanup'
+               AND json_extract(payload_json, '$.taskId') = ?`,
+          )
+          .run(reason, timestamp, runId, taskId)
+      : this.db
+          .prepare(
+            `UPDATE confirmations
+             SET status = 'cancelled',
+                 payload_json = json_set(payload_json, '$.invalidatedReason', ?),
+                 resolved_at = ?
+             WHERE run_id = ? AND status = 'pending' AND kind = 'worktree_cleanup'`,
+          )
+          .run(reason, timestamp, runId);
+    return result.changes;
+  }
+
+  /**
+   * Repairs the crash window between worktree removal and confirmation
+   * resolution. A pending cleanup confirmation whose worktree is already
+   * removed (or whose cleanup evidence exists) is resolved as confirmed.
+   */
+  reconcilePendingWorktreeCleanupConfirmations(runId?: string): number {
+    const rows = (
+      runId
+        ? this.db
+            .prepare(
+              `SELECT * FROM confirmations
+               WHERE run_id = ? AND status = 'pending' AND kind = 'worktree_cleanup'
+               ORDER BY rowid ASC`,
+            )
+            .all(runId)
+        : this.db
+            .prepare(
+              `SELECT * FROM confirmations
+               WHERE status = 'pending' AND kind = 'worktree_cleanup'
+               ORDER BY rowid ASC`,
+            )
+            .all()
+    ) as RunConfirmationRow[];
+    let reconciled = 0;
+    for (const row of rows) {
+      const confirmation = mapRunConfirmation(row);
+      const worktreeId =
+        typeof confirmation.payload.worktreeId === 'string'
+          ? confirmation.payload.worktreeId
+          : null;
+      const worktree = worktreeId
+        ? (this.db
+            .prepare('SELECT * FROM run_worktrees WHERE id = ? AND run_id = ?')
+            .get(worktreeId, confirmation.runId) as RunWorktreeRow | undefined)
+        : undefined;
+      const evidence = this.db
+        .prepare(
+          `SELECT id FROM task_evidence
+           WHERE kind = 'worktree_cleanup'
+             AND json_extract(payload_json, '$.confirmationId') = ?
+           LIMIT 1`,
+        )
+        .get(confirmation.id) as { id: number } | undefined;
+      if (worktree?.status !== 'removed' && !evidence) continue;
+      const result = {
+        branch:
+          worktree?.branch ??
+          (typeof confirmation.payload.branch === 'string' ? confirmation.payload.branch : ''),
+        path:
+          worktree?.path ??
+          (typeof confirmation.payload.path === 'string' ? confirmation.payload.path : ''),
+        removed: true,
+        alreadyRemoved: false,
+      };
+      const resolved = this.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+      if (resolved) reconciled += 1;
+    }
+    return reconciled;
+  }
+
   resolveRunConfirmation(
     id: string,
     status: Exclude<RunConfirmationStatus, 'pending'>,
@@ -1593,8 +1682,9 @@ export class Store {
 
     this.db.transaction(() => {
       const task = this.db
-        .prepare('SELECT attempt_count, status FROM tasks WHERE id = ?')
-        .get(input.taskId) as { attempt_count: number; status: TaskStatus } | undefined;
+        .prepare('SELECT run_id, attempt_count, status FROM tasks WHERE id = ?')
+        .get(input.taskId) as
+        { run_id: string; attempt_count: number; status: TaskStatus } | undefined;
       if (!task || (task.status !== 'queued' && task.status !== 'failed')) {
         throw conflict(
           'TASK_NOT_RUNNABLE',
@@ -1613,6 +1703,23 @@ export class Store {
         .run(attemptNumber, input.agentId, timestamp, input.taskId, task.attempt_count);
       if (taskClaim.changes === 0) {
         throw conflict('TASK_NOT_RUNNABLE', `Task ${input.taskId} was claimed by another runtime`);
+      }
+
+      const invalidated = this.invalidatePendingWorktreeCleanupConfirmations(
+        task.run_id,
+        'Task was retried after the cleanup confirmation was requested',
+        input.taskId,
+      );
+      if (invalidated > 0) {
+        this.appendEvent({
+          runId: task.run_id,
+          taskId: input.taskId,
+          type: 'run.worktree.cleanup_invalidated',
+          payload: {
+            count: invalidated,
+            reason: 'Task was retried after the cleanup confirmation was requested',
+          },
+        });
       }
 
       const agentClaim = this.db

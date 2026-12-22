@@ -334,7 +334,7 @@ describe('WorktreeService with real git', () => {
     expect(repeated).toMatchObject({ removed: false, alreadyRemoved: true });
   });
 
-  it('refuses confirmed cleanup while a task is still active', async () => {
+  it('refuses confirmed cleanup for active or succeeded task worktrees', async () => {
     const { run, tasks } = await createRepoRun();
     const service = new WorktreeService({
       store,
@@ -348,6 +348,12 @@ describe('WorktreeService with real git', () => {
     await expect(
       service.cleanupPreservedTaskWorktree(run.id, task.id, 'confirmation-1'),
     ).rejects.toMatchObject({ code: 'TASK_WORKTREE_ACTIVE' });
+    expect(store.getRunWorktree(run.id, taskBranchName(run.id, task))?.status).toBe('ready');
+
+    store.setTaskStatus(task.id, 'succeeded');
+    await expect(
+      service.cleanupPreservedTaskWorktree(run.id, task.id, 'confirmation-2'),
+    ).rejects.toMatchObject({ code: 'TASK_WORKTREE_NOT_ELIGIBLE' });
     expect(store.getRunWorktree(run.id, taskBranchName(run.id, task))?.status).toBe('ready');
   });
 });

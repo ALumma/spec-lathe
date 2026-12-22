@@ -83,6 +83,8 @@ function singleTaskPlan(): PlanContent {
 class FakeWorktrees implements RunWorktreeProvisioner {
   readonly cleanupCalls: { runId: string; taskId: string; confirmationId: string }[] = [];
   failNext: Error | null = null;
+  cleanupGate: Promise<void> | null = null;
+  onCleanup: ((runId: string, taskId: string) => void) | null = null;
 
   async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
     throw new Error(`Unexpected integration worktree creation for ${runId}`);
@@ -94,6 +96,8 @@ class FakeWorktrees implements RunWorktreeProvisioner {
     confirmationId: string,
   ): Promise<{ branch: string; path: string; removed: boolean; alreadyRemoved: boolean }> {
     this.cleanupCalls.push({ runId, taskId, confirmationId });
+    this.onCleanup?.(runId, taskId);
+    if (this.cleanupGate) await this.cleanupGate;
     if (this.failNext) {
       const error = this.failNext;
       this.failNext = null;
@@ -113,11 +117,15 @@ class FakeFinalizer implements RunFinalizer {
   readonly calls: string[] = [];
   result: RunIntegrationResult = MERGED_RESULT;
   error: Error | null = null;
+  gate: Promise<void> | null = null;
+  onFinalize: ((runId: string) => void) | null = null;
 
   constructor(private readonly store: Store) {}
 
   async finalizeRun(runId: string): Promise<RunIntegrationResult> {
     this.calls.push(runId);
+    this.onFinalize?.(runId);
+    if (this.gate) await this.gate;
     if (this.error) throw this.error;
     this.store.appendEvent({
       runId,
@@ -127,6 +135,14 @@ class FakeFinalizer implements RunFinalizer {
     });
     return this.result;
   }
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+  return { promise, resolve };
 }
 
 describe('recovery controls', () => {
@@ -427,5 +443,208 @@ describe('recovery controls', () => {
     await expect(
       createService({ finalizer: new FakeFinalizer(store) }).retryFinalization(blocked.run.id),
     ).rejects.toMatchObject({ code: 'RUN_NOT_WAITING_FOR_INTEGRATION_RETRY' });
+  });
+
+  it('rejects forced cleanup of a succeeded task worktree that may still be recoverable', () => {
+    const { run, worktree } = createFixture({ taskStatus: 'succeeded' });
+    const service = createService({ worktrees: new FakeWorktrees(store) });
+
+    expect(() => service.requestWorktreeCleanup(run.id, worktree.id)).toThrow(
+      expect.objectContaining({ code: 'TASK_WORKTREE_NOT_ELIGIBLE' }),
+    );
+    expect(service.getRunDetail(run.id).confirmations).toEqual([]);
+    expect(store.getRunWorktree(run.id, worktree.branch)?.status).toBe('ready');
+  });
+
+  it('invalidates a pending cleanup confirmation when the task is retried', async () => {
+    const { run, task, worktree } = createFixture();
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    expect(confirmation.payload).toMatchObject({
+      taskAttemptCount: 0,
+      taskStatus: 'failed',
+      worktreeUpdatedAt: worktree.updatedAt,
+    });
+    const agent = store.listRunAgents(run.id)[0]!;
+
+    store.createTaskAttempt({ taskId: task.id, agentId: agent.id });
+
+    expect(store.getRunConfirmation(confirmation.id)).toMatchObject({
+      status: 'cancelled',
+      payload: {
+        invalidatedReason: 'Task was retried after the cleanup confirmation was requested',
+      },
+    });
+    await expect(service.confirmRunConfirmation(run.id, confirmation.id)).rejects.toMatchObject({
+      code: 'CONFIRMATION_NOT_PENDING',
+    });
+    expect(worktrees.cleanupCalls).toEqual([]);
+    expect(store.getRunWorktree(run.id, worktree.branch)?.status).toBe('ready');
+  });
+
+  it('rejects a stale confirmation when task or worktree state changes after request', async () => {
+    const { run, task, worktree } = createFixture();
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    store.setTaskStatus(task.id, 'blocked', 'Blocked by dependency');
+
+    await expect(service.confirmRunConfirmation(run.id, confirmation.id)).rejects.toMatchObject({
+      code: 'CONFIRMATION_STALE',
+    });
+    expect(worktrees.cleanupCalls).toEqual([]);
+    expect(store.getRunWorktree(run.id, worktree.branch)?.status).toBe('ready');
+    expect(store.getRunConfirmation(confirmation.id)).toMatchObject({
+      status: 'failed',
+      payload: { error: expect.stringContaining('status changed') },
+    });
+  });
+
+  it('reconciles a pending confirmation when cleanup finished before confirmation resolution', async () => {
+    const { run, task, worktree } = createFixture();
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    store.markRunWorktreeRemoved(run.id, worktree.branch);
+    store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: null,
+      kind: 'worktree_cleanup',
+      summary: 'Removed before crash',
+      payload: { confirmationId: confirmation.id },
+    });
+
+    const result = await service.confirmRunConfirmation(run.id, confirmation.id);
+
+    expect(result.confirmation).toMatchObject({
+      status: 'confirmed',
+      payload: {
+        result: { branch: worktree.branch, path: worktree.path, removed: true },
+      },
+    });
+    expect(result.confirmation.resolvedAt).toBeTruthy();
+    expect(worktrees.cleanupCalls).toEqual([]);
+  });
+
+  it('reconciles a crash-window confirmation on run detail read and startup', () => {
+    const { run, task, worktree } = createFixture();
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    store.markRunWorktreeRemoved(run.id, worktree.branch);
+    store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: null,
+      kind: 'worktree_cleanup',
+      summary: 'Removed before crash',
+      payload: { confirmationId: confirmation.id },
+    });
+
+    const detail = service.getRunDetail(run.id);
+
+    expect(detail.confirmations).toEqual([
+      expect.objectContaining({
+        id: confirmation.id,
+        status: 'confirmed',
+        payload: expect.objectContaining({
+          result: expect.objectContaining({ branch: worktree.branch, path: worktree.path }),
+        }),
+      }),
+    ]);
+    expect(store.reconcilePendingWorktreeCleanupConfirmations()).toBe(0);
+  });
+
+  it('rejects lifecycle transitions while cleanup confirmation is in flight', async () => {
+    const { run, worktree } = createFixture();
+    store.stopRun(run.id);
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    const gate = deferred();
+    worktrees.cleanupGate = gate.promise;
+
+    const pending = service.confirmRunConfirmation(run.id, confirmation.id);
+    expect(worktrees.cleanupCalls).toHaveLength(1);
+    expect(() => service.resumeRun(run.id)).toThrow(
+      expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
+    );
+    expect(() => service.stopRun(run.id)).toThrow(
+      expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
+    );
+    await expect(service.startExecution(run.id)).rejects.toMatchObject({
+      code: 'RUN_ACTION_IN_PROGRESS',
+    });
+
+    gate.resolve();
+    const result = await pending;
+    expect(result.confirmation.status).toBe('confirmed');
+    expect(store.getRun(run.id)?.status).toBe('stopped');
+  });
+
+  it('does not confirm cleanup if run state changes during the awaited cleanup', async () => {
+    const { run, worktree } = createFixture();
+    store.stopRun(run.id);
+    const worktrees = new FakeWorktrees(store);
+    worktrees.onCleanup = () => {
+      store.setRunStatus(run.id, 'executing', { fromStatus: 'stopped' });
+    };
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+
+    await expect(service.confirmRunConfirmation(run.id, confirmation.id)).rejects.toMatchObject({
+      code: 'RUN_STATE_CHANGED',
+    });
+    expect(store.getRunConfirmation(confirmation.id)).toMatchObject({
+      status: 'failed',
+      payload: { error: expect.stringContaining('state changed') },
+    });
+  });
+
+  it('rejects stopping or completing while integration retry is in flight', async () => {
+    const { run } = createFixture({ taskStatus: 'succeeded' });
+    markIntegrationBlocked(run.id);
+    const finalizer = new FakeFinalizer(store);
+    const gate = deferred();
+    finalizer.gate = gate.promise;
+    const service = createService({ finalizer });
+
+    const pending = service.retryFinalization(run.id);
+    expect(finalizer.calls).toHaveLength(1);
+    expect(() => service.stopRun(run.id)).toThrow(
+      expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
+    );
+    expect(() => service.completeRun(run.id)).toThrow(
+      expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
+    );
+
+    gate.resolve();
+    const result = await pending;
+    expect(result.run.status).toBe('waiting_for_user');
+    expect(result.run.error).toBeNull();
+    expect(result.integrationResult.status).toBe('merged');
+  });
+
+  it('does not overwrite a concurrent external stop after finalization awaits', async () => {
+    const { run } = createFixture({ taskStatus: 'succeeded' });
+    markIntegrationBlocked(run.id);
+    const finalizer = new FakeFinalizer(store);
+    finalizer.onFinalize = (runId) => {
+      store.stopRun(runId);
+    };
+    const service = createService({ finalizer });
+
+    const result = await service.retryFinalization(run.id);
+
+    expect(result.run.status).toBe('stopped');
+    expect(result.integrationResult.status).toBe('merged');
+    const retried = store
+      .listEvents(run.id)
+      .findLast((event) => event.type === 'run.integration.retried');
+    expect(retried?.payload).toMatchObject({
+      status: 'merged',
+      runStatus: 'stopped',
+      stateChanged: true,
+    });
   });
 });

@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { isWorktreeCleanupEligibleTaskStatus } from '../../shared/status';
 import type { RunTask, RunWorktree, RunWorkspace } from '../../shared/types';
 import { AppError, notFound, unprocessable } from '../errors';
 import type { Store } from '../persistence/store';
@@ -294,6 +295,14 @@ export class WorktreeService implements TaskWorktreeCleaner, PreservedTaskWorktr
         409,
         'TASK_WORKTREE_ACTIVE',
         `Task ${task.planTaskId} is still active and its worktree cannot be removed`,
+      );
+    }
+    if (!isWorktreeCleanupEligibleTaskStatus(task.status)) {
+      throw new AppError(
+        409,
+        'TASK_WORKTREE_NOT_ELIGIBLE',
+        `Task ${task.planTaskId} is ${task.status}; only failed or blocked preserved worktrees can be force-cleaned`,
+        { status: task.status },
       );
     }
 
