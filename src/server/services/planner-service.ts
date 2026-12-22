@@ -262,12 +262,18 @@ export class PlannerService {
     try {
       const repositoryContext = await this.repositoryContext(runId);
       const messages = this.buildChatMessages(run, project, planner, repositoryContext);
+      const conversation = { pending: [] as InferenceMessage[] };
+      if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
+        conversation.pending.push(messages[0]);
+      }
+      const currentUserMessage = messages.at(-1);
+      if (currentUserMessage) conversation.pending.push(currentUserMessage);
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
         purpose: 'planner_chat',
         messages,
-        conversation: { persistedCount: 0 },
+        conversation,
         tools: this.plannerRepositoryTools(),
         turns: { count: 0 },
         maxTurns: this.plannerMaxTurns(runId, planner.agent.id),
@@ -329,7 +335,10 @@ export class PlannerService {
 
     const repositoryContext = await this.repositoryContext(runId);
     const messages = this.buildPlanMessages(run, project, planner, repositoryContext);
-    const conversation = { persistedCount: 0 };
+    const conversation = { pending: [] as InferenceMessage[] };
+    if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
+      conversation.pending.push(messages[0]);
+    }
     const tools = this.plannerRepositoryTools();
     const turns = { count: 0 };
     const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
@@ -476,8 +485,10 @@ export class PlannerService {
 
       lastIssues = issues;
       // requestWithPlannerTools already appended the assistant response to the
-      // conversation messages for the repair turn.
-      messages.push({ role: 'user', content: repairPrompt(issues) });
+      // model messages; persist only the new repair instruction as a turn.
+      const repairMessage: InferenceMessage = { role: 'user', content: repairPrompt(issues) };
+      messages.push(repairMessage);
+      conversation.pending.push(repairMessage);
     }
 
     this.store.appendEvent({
@@ -654,17 +665,22 @@ export class PlannerService {
     return outcome;
   }
 
-  private persistPlannerConversationMessages(
+  private plannerHasSystemMessage(runId: string, agentId: string): boolean {
+    return this.store
+      .listConversationMessages(runId, { agentId })
+      .some((message) => message.role === 'system');
+  }
+
+  private persistPendingPlannerMessages(
     input: {
       runId: string;
       agentId: string;
-      messages: InferenceMessage[];
-      conversation: { persistedCount: number };
+      conversation: { pending: InferenceMessage[] };
     },
     inferenceRequestId: number,
   ): void {
-    for (let index = input.conversation.persistedCount; index < input.messages.length; index += 1) {
-      const message = input.messages[index]!;
+    const pending = input.conversation.pending.splice(0);
+    for (const message of pending) {
       this.store.appendConversationMessage({
         runId: input.runId,
         agentId: input.agentId,
@@ -676,7 +692,6 @@ export class PlannerService {
         toolCalls: message.toolCalls ?? [],
       });
     }
-    input.conversation.persistedCount = input.messages.length;
   }
 
   private async requestWithPlannerTools(input: {
@@ -684,7 +699,7 @@ export class PlannerService {
     agentId: string;
     purpose: string;
     messages: InferenceMessage[];
-    conversation: { persistedCount: number };
+    conversation: { pending: InferenceMessage[] };
     tools: InferenceFunctionTool[];
     turns: { count: number };
     maxTurns: number;
@@ -714,7 +729,7 @@ export class PlannerService {
         purpose: input.purpose,
         request,
       });
-      this.persistPlannerConversationMessages(input, requestRecord.id);
+      this.persistPendingPlannerMessages(input, requestRecord.id);
       const startedAt = Date.now();
       let response: InferenceChatResponse;
       try {
@@ -782,12 +797,14 @@ export class PlannerService {
         },
       });
 
-      input.messages.push({
+      const assistantMessage: InferenceMessage = {
         role: 'assistant',
         content: response.content,
         toolCalls: response.toolCalls,
-      });
-      this.persistPlannerConversationMessages(input, requestRecord.id);
+      };
+      input.messages.push(assistantMessage);
+      input.conversation.pending.push(assistantMessage);
+      this.persistPendingPlannerMessages(input, requestRecord.id);
       if (response.toolCalls.length === 0) return response;
 
       const toolResults: { name: string; ok: boolean; error: string | null }[] = [];
@@ -821,13 +838,15 @@ export class PlannerService {
           },
         });
         toolResults.push({ name: call.name, ok: outcome.ok, error: outcome.error ?? null });
-        input.messages.push({
+        const toolMessage: InferenceMessage = {
           role: 'tool',
           name: call.name,
           toolCallId: call.id,
           content: serializePlannerToolOutcome(outcome),
-        });
-        this.persistPlannerConversationMessages(input, requestRecord.id);
+        };
+        input.messages.push(toolMessage);
+        input.conversation.pending.push(toolMessage);
+        this.persistPendingPlannerMessages(input, requestRecord.id);
         const checkpoint = this.store.appendCheckpoint({
           runId: input.runId,
           agentId: input.agentId,
