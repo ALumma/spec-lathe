@@ -22,12 +22,15 @@ import type {
   RunAgent,
   RunArtifactRecord,
   RunCheckpointRecord,
+  RunConfigVersionSummary,
+  RunConfigurationState,
   RunConfirmation,
   RunDetail,
   RunEvent,
   RunExecutionHistory,
   RunHistoryFilter,
   RunIntegrationResult,
+  RunRepositorySnapshot,
   RunReport,
   RunWorktree,
   UpdateProjectRepositoryInput,
@@ -67,6 +70,102 @@ function toAgentTemplateSummary(template: AgentTemplate): AgentTemplateSummary {
     hash: template.hash,
     systemPrompt: template.systemPrompt,
   };
+}
+
+interface EffectiveTemplateSnapshot {
+  key: string;
+  name: string;
+  role: string;
+  description: string;
+  locked: boolean;
+  tools: string[];
+  permissions: string[];
+  maxTurns: number;
+  systemPrompt: string;
+  hash: string;
+  sourcePath: string;
+}
+
+interface RunConfigurationSnapshot {
+  [key: string]: unknown;
+  maxAgents: number;
+  agentCounts: Record<string, number>;
+  templateHashes: Record<string, string>;
+  templates: Record<string, EffectiveTemplateSnapshot>;
+  inference: string;
+  repository: RunRepositorySnapshot | null;
+  communicationTopology: unknown[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeAgentCounts(
+  templates: AgentTemplate[],
+  counts: Record<string, number>,
+): Record<string, number> {
+  const normalized: Record<string, number> = {};
+  for (const template of templates) {
+    if (template.role === 'planner') continue;
+    normalized[template.key] = counts[template.key] ?? 0;
+  }
+  return normalized;
+}
+
+function buildRunConfigurationSnapshot(input: {
+  maxAgents: number;
+  templates: AgentTemplate[];
+  agentCounts: Record<string, number>;
+  inference: string;
+  repository: RunRepositorySnapshot | null;
+}): RunConfigurationSnapshot {
+  return {
+    maxAgents: input.maxAgents,
+    agentCounts: normalizeAgentCounts(input.templates, input.agentCounts),
+    templateHashes: Object.fromEntries(
+      input.templates.map((template) => [template.key, template.hash]),
+    ),
+    templates: Object.fromEntries(
+      input.templates.map((template) => [
+        template.key,
+        {
+          key: template.key,
+          name: template.name,
+          role: template.role,
+          description: template.description,
+          locked: template.locked,
+          tools: [...template.tools],
+          permissions: [...template.permissions],
+          maxTurns: template.maxTurns,
+          systemPrompt: template.systemPrompt,
+          hash: template.hash,
+          sourcePath: template.sourcePath,
+        },
+      ]),
+    ),
+    inference: input.inference,
+    repository: input.repository,
+    communicationTopology: [],
+  };
+}
+
+function numericRecord(value: unknown): Record<string, number> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number',
+    ),
+  );
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string',
+    ),
+  );
 }
 
 export interface CreateRunResult {
@@ -133,12 +232,25 @@ export class RunService {
     return templates.map(toAgentTemplateSummary);
   }
 
+  private assertTemplateEditingAllowed(): void {
+    const activeRun = this.store.findActiveRun();
+    if (activeRun) {
+      throw conflict(
+        'ACTIVE_RUN_CONFIGURATION_FROZEN',
+        `Stop run ${activeRun.id.slice(0, 8)} before editing agent templates`,
+        { runId: activeRun.id, status: activeRun.status },
+      );
+    }
+  }
+
   async createTemplate(input: CreateAgentTemplateInput): Promise<AgentTemplateSummary> {
+    this.assertTemplateEditingAllowed();
     const template = await createAgentTemplate(this.agentsDir, input);
     return toAgentTemplateSummary(template);
   }
 
   async updateTemplate(key: string, input: AgentTemplateInput): Promise<AgentTemplateSummary> {
+    this.assertTemplateEditingAllowed();
     const template = await updateAgentTemplate(this.agentsDir, key, input);
     return toAgentTemplateSummary(template);
   }
@@ -261,26 +373,31 @@ export class RunService {
     const templates = await loadAgentTemplates(this.agentsDir);
     const roster = buildRoster(templates, agentCounts, { maxAgents: this.maxAgents });
     const runId = randomUUID();
-    const config = {
-      maxAgents: this.maxAgents,
-      agentCounts,
-      templateHashes: Object.fromEntries(
-        templates.map((template) => [template.key, template.hash]),
-      ),
-      inference: 'standard',
-      repository: {
-        repoUrl: project.repoUrl,
-        baseBranch: project.baseBranch,
-        repoAccess: project.repoAccess,
-        credentialRef: project.credentialRef,
-      },
+    const repository: RunRepositorySnapshot = {
+      repoUrl: project.repoUrl,
+      baseBranch: project.baseBranch,
+      repoAccess: project.repoAccess,
+      credentialRef: project.credentialRef,
     };
+    const config = buildRunConfigurationSnapshot({
+      maxAgents: this.maxAgents,
+      templates,
+      agentCounts,
+      inference: 'standard',
+      repository,
+    });
 
     const run = this.store.createRunWithAgents({
       id: runId,
       projectId,
       config,
       roster,
+    });
+    this.store.createRunConfigVersion({
+      runId,
+      version: 1,
+      reason: 'run_created',
+      config,
     });
     this.store.appendEvent({
       runId,
@@ -289,6 +406,7 @@ export class RunService {
         projectId,
         agentCount: roster.length,
         maxAgents: this.maxAgents,
+        configVersion: 1,
       },
     });
 
@@ -324,6 +442,150 @@ export class RunService {
       integrationResult: resolveIntegrationResult(this.store, runId),
       gitOperations: this.store.listGitOperations(runId),
       confirmations: this.store.listRunConfirmations(runId),
+      configuration: this.getRunConfigurationState(run),
+    };
+  }
+
+  private getRunConfigurationState(run: Run): RunConfigurationState {
+    const config = this.store.getRunConfig(run.id) ?? {};
+    const versions = this.store.listRunConfigVersions(run.id);
+    const latest = versions.at(-1);
+    const stagedCounts = numericRecord(config.agentCounts);
+    const appliedCounts = numericRecord(latest?.config.agentCounts);
+    const templateHashes = stringRecord(latest?.config.templateHashes ?? config.templateHashes);
+    return {
+      version: latest?.version ?? 1,
+      agentCounts: stagedCounts,
+      appliedAgentCounts:
+        Object.keys(appliedCounts).length > 0 ? appliedCounts : { ...stagedCounts },
+      templateHashes,
+      versions: versions.map<RunConfigVersionSummary>((version) => ({
+        version: version.version,
+        reason: version.reason,
+        agentCounts: numericRecord(version.config.agentCounts),
+        templateHashes: stringRecord(version.config.templateHashes),
+        createdAt: version.createdAt,
+      })),
+      canEdit: run.status === 'draft' || run.status === 'stopped',
+    };
+  }
+
+  async updateRunConfiguration(
+    runId: string,
+    input: { agentCounts: Record<string, number> },
+  ): Promise<RunDetail> {
+    const initial = this.requireRun(runId);
+    return this.withRunActionLock(runId, 'update configuration', async () => {
+      const run = this.requireRun(initial.id);
+      if (run.status !== 'draft' && run.status !== 'stopped') {
+        throw conflict(
+          'RUN_CONFIGURATION_FROZEN',
+          `Stop run ${runId} before changing its configuration`,
+          { status: run.status },
+        );
+      }
+      const templates = await loadAgentTemplates(this.agentsDir);
+      buildRoster(templates, input.agentCounts, { maxAgents: this.maxAgents });
+      const normalized = normalizeAgentCounts(templates, input.agentCounts);
+      this.store.stageRunConfiguration(runId, normalized);
+      this.store.appendEvent({
+        runId,
+        type: 'run.configuration.staged',
+        payload: {
+          agentCounts: normalized,
+          status: run.status,
+        },
+      });
+      return this.getRunDetail(runId);
+    });
+  }
+
+  async applyEffectiveConfiguration(
+    runId: string,
+    reason: 'start' | 'resume',
+  ): Promise<{
+    migrated: boolean;
+    version: number;
+    inserted: number;
+    updated: number;
+    retired: number;
+  }> {
+    const run = this.requireRun(runId);
+    const config = this.store.getRunConfig(runId) ?? {};
+    const templates = await loadAgentTemplates(this.agentsDir);
+    const stagedCounts = numericRecord(config.agentCounts);
+    const normalizedCounts = normalizeAgentCounts(templates, stagedCounts);
+    const desiredBase = buildRoster(templates, normalizedCounts, {
+      maxAgents: this.maxAgents,
+      idFactory: () => randomUUID(),
+    });
+    const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
+    const snapshot = buildRunConfigurationSnapshot({
+      maxAgents: this.maxAgents,
+      templates,
+      agentCounts: normalizedCounts,
+      inference: typeof config.inference === 'string' ? config.inference : 'standard',
+      repository: repository as RunRepositorySnapshot | null,
+    });
+    const versions = this.store.listRunConfigVersions(runId);
+    const latest = versions.at(-1);
+    if (latest && JSON.stringify(latest.config) === JSON.stringify(snapshot)) {
+      return {
+        migrated: false,
+        version: latest.version,
+        inserted: 0,
+        updated: 0,
+        retired: 0,
+      };
+    }
+
+    const existingAgents = this.store.listRunAgents(runId);
+    const existingBySlot = new Map(
+      existingAgents.map((agent) => [`${agent.templateKey}:${agent.ordinal}`, agent]),
+    );
+    const desiredAgents = desiredBase.map((agent) => {
+      const existing = existingBySlot.get(`${agent.templateKey}:${agent.ordinal}`);
+      if (!existing) return agent;
+      return {
+        ...agent,
+        id: existing.id,
+        status:
+          existing.status === 'retired' || existing.status === 'running' ? 'idle' : existing.status,
+      };
+    });
+    const desiredIds = new Set(desiredAgents.map((agent) => agent.id));
+    const retiredAgentIds = existingAgents
+      .filter((agent) => !desiredIds.has(agent.id) && agent.status !== 'retired')
+      .map((agent) => agent.id);
+    const nextVersion = (latest?.version ?? 0) + 1;
+    const applied = this.store.applyRunConfigurationVersion({
+      runId,
+      version: nextVersion,
+      reason: reason === 'start' ? 'start_migration' : 'resume_migration',
+      config: snapshot,
+      desiredAgents,
+      retiredAgentIds,
+    });
+    this.store.appendEvent({
+      runId,
+      type: 'run.configuration.versioned',
+      payload: {
+        version: nextVersion,
+        previousVersion: latest?.version ?? null,
+        reason: reason === 'start' ? 'start_migration' : 'resume_migration',
+        insertedAgents: applied.inserted,
+        updatedAgents: applied.updated,
+        retiredAgents: applied.retired,
+        agentCounts: snapshot.agentCounts,
+        templateHashes: snapshot.templateHashes,
+      },
+    });
+    return {
+      migrated: true,
+      version: nextVersion,
+      inserted: applied.inserted,
+      updated: applied.updated,
+      retired: applied.retired,
     };
   }
 
@@ -923,6 +1185,7 @@ export class RunService {
       }
       this.assertNoOtherActiveRun(runId);
 
+      const migration = await this.applyEffectiveConfiguration(runId, 'start');
       const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
       const updated = this.store.startRun(runId);
       this.store.appendEvent({
@@ -932,6 +1195,8 @@ export class RunService {
           status: updated.status,
           workspacePath: workspace?.vmWorkspacePath ?? null,
           baseCommit: workspace?.baseCommit ?? null,
+          configVersion: migration.version,
+          configurationMigrated: migration.migrated,
         },
       });
       return updated;
@@ -943,7 +1208,12 @@ export class RunService {
     const validation = validatePlanContent(rawPlan);
     const issues: PlanIssue[] = [...validation.issues];
     if (validation.plan) {
-      issues.push(...validatePlanAgainstRoster(validation.plan, this.store.listRunAgents(runId)));
+      issues.push(
+        ...validatePlanAgainstRoster(
+          validation.plan,
+          this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
+        ),
+      );
     }
     return {
       plan: issues.length === 0 ? validation.plan : undefined,
@@ -1019,7 +1289,10 @@ export class RunService {
     if (run.status !== 'plan_review') {
       throw conflict('PLAN_NOT_IN_REVIEW', `Run ${runId} is not awaiting plan approval`);
     }
-    const issues = validatePlanAgainstRoster(plan, this.store.listRunAgents(runId));
+    const issues = validatePlanAgainstRoster(
+      plan,
+      this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
+    );
     if (issues.length > 0) {
       throw unprocessable('PLAN_INVALID', 'The plan cannot be approved', { issues });
     }
@@ -1231,47 +1504,54 @@ export class RunService {
     return updated;
   }
 
-  resumeRun(runId: string): Run {
-    const run = this.requireRun(runId);
-    this.assertRunActionAvailable(runId, 'resume run');
-    if (run.status !== 'stopped') {
-      throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
-    }
-    this.assertNoOtherActiveRun(runId);
+  async resumeRun(runId: string): Promise<Run> {
+    const initial = this.requireRun(runId);
+    return this.withRunActionLock(runId, 'resume run', async () => {
+      const run = this.requireRun(initial.id);
+      if (run.status !== 'stopped') {
+        throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
+      }
+      this.assertNoOtherActiveRun(runId);
 
-    let nextStatus: RunStatus;
-    if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
-      nextStatus = 'approved';
-    } else if (run.planVersion > 0) {
-      const plan = this.store.getPlan(runId);
-      const hasUnresolved = plan
-        ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
-        : false;
-      nextStatus = hasUnresolved ? 'awaiting_answers' : 'plan_review';
-    } else {
-      nextStatus = 'planning';
-    }
-    const updated = this.store.resumeRun(runId, nextStatus);
-    const invalidated = this.store.invalidatePendingWorktreeCleanupConfirmations(
-      runId,
-      'Run was resumed after the cleanup confirmation was requested',
-    );
-    if (invalidated > 0) {
+      let nextStatus: RunStatus;
+      if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
+        nextStatus = 'approved';
+      } else if (run.planVersion > 0) {
+        const plan = this.store.getPlan(runId);
+        const hasUnresolved = plan
+          ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
+          : false;
+        nextStatus = hasUnresolved ? 'awaiting_answers' : 'plan_review';
+      } else {
+        nextStatus = 'planning';
+      }
+      const migration = await this.applyEffectiveConfiguration(runId, 'resume');
+      const updated = this.store.resumeRun(runId, nextStatus);
+      const invalidated = this.store.invalidatePendingWorktreeCleanupConfirmations(
+        runId,
+        'Run was resumed after the cleanup confirmation was requested',
+      );
+      if (invalidated > 0) {
+        this.store.appendEvent({
+          runId,
+          type: 'run.worktree.cleanup_invalidated',
+          payload: {
+            count: invalidated,
+            reason: 'Run was resumed after the cleanup confirmation was requested',
+          },
+        });
+      }
       this.store.appendEvent({
         runId,
-        type: 'run.worktree.cleanup_invalidated',
+        type: 'run.resumed',
         payload: {
-          count: invalidated,
-          reason: 'Run was resumed after the cleanup confirmation was requested',
+          status: nextStatus,
+          configVersion: migration.version,
+          configurationMigrated: migration.migrated,
         },
       });
-    }
-    this.store.appendEvent({
-      runId,
-      type: 'run.resumed',
-      payload: { status: nextStatus },
+      return updated;
     });
-    return updated;
   }
 
   async startExecution(runId: string): Promise<Run> {

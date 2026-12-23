@@ -237,6 +237,29 @@ export default function App() {
     }
   };
 
+  const handleSaveConfiguration = async (agentCounts: Record<string, number>) => {
+    if (!runDetail) return;
+    const runId = runDetail.run.id;
+    setBusy('configuration');
+    setError(null);
+    setNotice(null);
+    try {
+      const detail = await api.updateRunConfiguration(runId, { agentCounts });
+      setRunDetail(detail);
+      replaceRun(detail.run);
+      setNotice(
+        detail.run.status === 'stopped'
+          ? 'Configuration saved. Resume the run to apply and version the changes.'
+          : 'Configuration saved. Start the run to apply and version the changes.',
+      );
+    } catch (caught) {
+      setError(formatError(caught));
+      await refreshRun(runId).catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleGenerateRepoCredential = async () => {
     if (!selectedProjectId) return;
     setBusy('credential');
@@ -801,6 +824,7 @@ export default function App() {
               {runDetail ? (
                 <RunWorkspace
                   detail={runDetail}
+                  templates={templates}
                   busy={busy}
                   selectedAgentId={selectedAgentId}
                   onSelectAgent={setSelectedAgentId}
@@ -836,6 +860,7 @@ export default function App() {
                   onRequestCleanup={handleRequestCleanup}
                   onConfirmCleanup={handleConfirmCleanup}
                   onCancelCleanup={handleCancelCleanup}
+                  onSaveConfiguration={handleSaveConfiguration}
                   onRefreshRun={() => {
                     if (runDetail) {
                       void refreshRun(runDetail.run.id).catch(() => undefined);
@@ -883,7 +908,9 @@ export default function App() {
           {!loading ? (
             <AgentTemplateEditor
               templates={templates}
-              busy={busy !== null}
+              busy={
+                busy !== null || (runDetail !== null && isActiveRunStatus(runDetail.run.status))
+              }
               onCreate={handleCreateTemplate}
               onUpdate={handleUpdateTemplate}
             />

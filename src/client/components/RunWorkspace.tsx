@@ -1,6 +1,6 @@
 import type { PlanContent } from '../../shared/plan';
 import { AGENT_STATUS_LABELS, RUN_STATUS_LABELS } from '../../shared/status';
-import type { RunDetail } from '../../shared/types';
+import type { AgentTemplateSummary, RunDetail } from '../../shared/types';
 import { AgentGraph } from './AgentGraph';
 import { BlockingQuestionsPanel } from './BlockingQuestionsPanel';
 import { ExecutionObservabilityPanel } from './ExecutionObservabilityPanel';
@@ -9,11 +9,13 @@ import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
 import { PreservedWorktreesPanel } from './PreservedWorktreesPanel';
 import { RemediationDecisionPanel } from './RemediationDecisionPanel';
+import { RunConfigurationPanel } from './RunConfigurationPanel';
 import { RunReportPanel } from './RunReportPanel';
 import { StatusBadge } from './StatusBadge';
 
 interface RunWorkspaceProps {
   detail: RunDetail;
+  templates: AgentTemplateSummary[];
   busy: string | null;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
@@ -33,6 +35,7 @@ interface RunWorkspaceProps {
   onRequestCleanup: (worktreeId: string) => Promise<void>;
   onConfirmCleanup: (confirmationId: string) => Promise<void>;
   onCancelCleanup: (confirmationId: string) => Promise<void>;
+  onSaveConfiguration: (agentCounts: Record<string, number>) => Promise<void>;
   onRefreshRun: () => void | Promise<void>;
 }
 
@@ -47,6 +50,7 @@ const ACTIVE_STATUSES = new Set([
 
 export function RunWorkspace({
   detail,
+  templates,
   busy,
   selectedAgentId,
   onSelectAgent,
@@ -66,6 +70,7 @@ export function RunWorkspace({
   onRequestCleanup,
   onConfirmCleanup,
   onCancelCleanup,
+  onSaveConfiguration,
   onRefreshRun,
 }: RunWorkspaceProps) {
   const {
@@ -127,6 +132,7 @@ export function RunWorkspace({
               </span>
             ) : null}
             <span>plan v{run.planVersion}</span>
+            <span>config v{detail.configuration.version}</span>
             {run.designApprovedAt ? (
               <span>approved {new Date(run.designApprovedAt).toLocaleString()}</span>
             ) : null}
@@ -197,6 +203,16 @@ export function RunWorkspace({
           This run is a draft. Starting it activates the planner slot and makes it the single active
           project run.
         </p>
+      ) : null}
+
+      {detail.configuration.canEdit ? (
+        <RunConfigurationPanel
+          runStatus={run.status}
+          configuration={detail.configuration}
+          templates={templates}
+          busy={busy !== null}
+          onSave={onSaveConfiguration}
+        />
       ) : null}
 
       <PlannerChat

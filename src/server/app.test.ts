@@ -1311,4 +1311,67 @@ describe('control-plane API', () => {
       await rm(join(agentsDir, 'race-template.md'), { force: true });
     }
   });
+
+  it('stages draft configuration edits and versions them when planning starts', async () => {
+    const project = await createProject('Configuration versioning project');
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    const runId = created.run.id;
+
+    const draftDetail = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect(draftDetail.json().configuration).toMatchObject({
+      version: 1,
+      canEdit: true,
+      agentCounts: { worker: 1, reviewer: 1 },
+      appliedAgentCounts: { worker: 1, reviewer: 1 },
+    });
+    expect(draftDetail.json().configuration.versions).toEqual([
+      expect.objectContaining({ version: 1, reason: 'run_created' }),
+    ]);
+
+    const staged = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: { agentCounts: { worker: 1, reviewer: 2 } },
+    });
+    expect(staged.statusCode).toBe(200);
+    expect(staged.json().configuration.agentCounts).toMatchObject({ worker: 1, reviewer: 2 });
+    expect(staged.json().configuration.version).toBe(1);
+
+    const started = await app.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    expect(started.statusCode).toBe(200);
+    expect(started.json().run.status).toBe('planning');
+
+    const activeDetail = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect(activeDetail.json().configuration).toMatchObject({
+      version: 2,
+      canEdit: false,
+    });
+    expect(
+      activeDetail.json().configuration.versions.map((v: { reason: string }) => v.reason),
+    ).toEqual(['run_created', 'start_migration']);
+
+    const blocked = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: { agentCounts: { worker: 2, reviewer: 1 } },
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().error.code).toBe('RUN_CONFIGURATION_FROZEN');
+
+    const templateBlocked = await app.inject({
+      method: 'PUT',
+      url: '/api/templates/worker',
+      payload: {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Blocked edit',
+        tools: ['repo_read'],
+        permissions: [],
+        maxTurns: 80,
+        systemPrompt: 'Blocked while active.',
+      },
+    });
+    expect(templateBlocked.statusCode).toBe(409);
+    expect(templateBlocked.json().error.code).toBe('ACTIVE_RUN_CONFIGURATION_FROZEN');
+  });
 });

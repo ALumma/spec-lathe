@@ -52,7 +52,7 @@ describe('database migrations', () => {
   it('creates the complete schema from an empty database', () => {
     const db = openDatabase(':memory:');
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(db.pragma('user_version', { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
     expect(tableNames(db)).toEqual(
       expect.arrayContaining([
@@ -67,6 +67,7 @@ describe('database migrations', () => {
         'repo_credentials',
         'run_artifacts',
         'run_checkpoints',
+        'run_config_versions',
         'run_workspaces',
         'run_worktrees',
         'runs',
@@ -85,7 +86,10 @@ describe('database migrations', () => {
     expect(columnNames(db, 'tasks')).toEqual(
       expect.arrayContaining(['task_kind', 'remediation_round', 'supersedes_task_id']),
     );
-    expect(columnNames(db, 'runs')).toEqual(expect.arrayContaining(['remediation_decision_json']));
+    expect(columnNames(db, 'runs')).toEqual(
+      expect.arrayContaining(['remediation_decision_json', 'config_version']),
+    );
+    expect(tableNames(db)).toContain('run_config_versions');
     expect(columnNames(db, 'repo_credentials')).toEqual(
       expect.arrayContaining(['pull_request_access']),
     );
@@ -110,7 +114,7 @@ describe('database migrations', () => {
 
     const db = openDatabase(path);
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(tableNames(db)).toEqual(expect.arrayContaining(['tasks', 'vm_instances', 'runs']));
     expect(
       db
@@ -136,7 +140,7 @@ describe('database migrations', () => {
     first.close();
     const second = openDatabase(path);
 
-    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(tableNames(second)).toContain('schema_migrations');
     second.close();
   });

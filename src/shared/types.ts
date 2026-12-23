@@ -465,6 +465,26 @@ export interface RemediationExhaustion {
   issues: string[];
 }
 
+export interface RunConfigVersionSummary {
+  version: number;
+  reason: string;
+  agentCounts: Record<string, number>;
+  templateHashes: Record<string, string>;
+  createdAt: string;
+}
+
+export interface RunConfigurationState {
+  version: number;
+  /** Staged/effective instance counts for the next resume. */
+  agentCounts: Record<string, number>;
+  /** Instance counts from the latest applied configuration version. */
+  appliedAgentCounts: Record<string, number>;
+  /** Template hashes from the latest applied configuration version. */
+  templateHashes: Record<string, string>;
+  versions: RunConfigVersionSummary[];
+  canEdit: boolean;
+}
+
 export interface RunDetail {
   run: Run;
   roster: RunAgent[];
@@ -482,6 +502,7 @@ export interface RunDetail {
   integrationResult: RunIntegrationResult | null;
   gitOperations: GitOperation[];
   confirmations: RunConfirmation[];
+  configuration: RunConfigurationState;
 }
 
 export interface TaskCompletionEvidence {

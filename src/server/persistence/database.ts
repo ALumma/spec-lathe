@@ -481,6 +481,23 @@ CREATE TABLE IF NOT EXISTS run_artifacts (
 CREATE INDEX IF NOT EXISTS run_artifacts_run_idx ON run_artifacts(run_id, id);
 `;
 
+const RUN_CONFIGURATION_VERSIONING_MIGRATION = `
+ALTER TABLE runs ADD COLUMN config_version INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS run_config_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(run_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS run_config_versions_run_idx
+  ON run_config_versions(run_id, version);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -490,6 +507,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 6, name: 'remediation_decisions', sql: REMEDIATION_DECISION_MIGRATION },
   { version: 7, name: 'git_integration_operations', sql: GIT_INTEGRATION_MIGRATION },
   { version: 8, name: 'execution_observability', sql: EXECUTION_OBSERVABILITY_MIGRATION },
+  { version: 9, name: 'run_configuration_versioning', sql: RUN_CONFIGURATION_VERSIONING_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

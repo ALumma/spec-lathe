@@ -40,6 +40,10 @@ const createRunSchema = z.object({
   agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
 });
 
+const updateRunConfigurationSchema = z.object({
+  agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
+});
+
 const runIdParamsSchema = z.object({
   id: z.string().uuid(),
 });
@@ -235,6 +239,12 @@ export async function registerApi(
   app.get('/runs/:id/report', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return service.getRunReport(id);
+  });
+
+  app.put('/runs/:id/configuration', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const body = parse(updateRunConfigurationSchema, request.body, 'run configuration');
+    return service.updateRunConfiguration(id, body);
   });
 
   app.get('/runs/:id/events', async (request) => {
@@ -434,7 +444,7 @@ export async function registerApi(
 
   app.post('/runs/:id/resume', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
-    return { run: service.resumeRun(id) };
+    return { run: await service.resumeRun(id) };
   });
 
   app.post('/runs/:id/execution/start', async (request) => {

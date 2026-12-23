@@ -566,9 +566,9 @@ describe('recovery controls', () => {
 
     const pending = service.confirmRunConfirmation(run.id, confirmation.id);
     expect(worktrees.cleanupCalls).toHaveLength(1);
-    expect(() => service.resumeRun(run.id)).toThrow(
-      expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
-    );
+    await expect(service.resumeRun(run.id)).rejects.toMatchObject({
+      code: 'RUN_ACTION_IN_PROGRESS',
+    });
     expect(() => service.stopRun(run.id)).toThrow(
       expect.objectContaining({ code: 'RUN_ACTION_IN_PROGRESS' }),
     );

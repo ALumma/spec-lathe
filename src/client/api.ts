@@ -161,6 +161,16 @@ export const api = {
     return request(`/runs/${runId}/report`);
   },
 
+  updateRunConfiguration(
+    runId: string,
+    input: { agentCounts: Record<string, number> },
+  ): Promise<RunDetail> {
+    return request(`/runs/${runId}/configuration`, {
+      method: 'PUT',
+      body: jsonBody(input),
+    });
+  },
+
   getActiveRun(): Promise<{ run: Run | null }> {
     return request('/active-run');
   },

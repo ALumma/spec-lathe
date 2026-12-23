@@ -696,7 +696,10 @@ export class ExecutionScheduler {
   private selectRemediationRole(runId: string, tasks: RunTask[], reviewer: RunTask): string | null {
     const agents = this.options.store
       .listRunAgents(runId)
-      .filter((agent) => agent.role !== 'planner' && agent.role !== 'reviewer');
+      .filter(
+        (agent) =>
+          agent.role !== 'planner' && agent.role !== 'reviewer' && agent.status !== 'retired',
+      );
     const writableRoles = new Set<string>();
     for (const agent of agents) {
       const config = this.options.store.getRunAgentConfig(runId, agent.id);

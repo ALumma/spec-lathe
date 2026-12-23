@@ -29,6 +29,7 @@ export const AGENT_STATUSES = [
   'blocked',
   'completed',
   'failed',
+  'retired',
 ] as const;
 
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
@@ -76,4 +77,5 @@ export const AGENT_STATUS_LABELS: Record<AgentStatus, string> = {
   blocked: 'Blocked',
   completed: 'Done',
   failed: 'Failed',
+  retired: 'Retired',
 };
