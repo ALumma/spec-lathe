@@ -41,6 +41,21 @@ export function isActiveRunStatus(status: RunStatus): boolean {
   return ACTIVE_RUN_STATUSES.includes(status);
 }
 
+export const WORKTREE_CLEANUP_RUN_STATUSES: readonly RunStatus[] = [
+  'waiting_for_user',
+  'stopped',
+  'completed',
+  'failed',
+];
+
+export function isWorktreeCleanupAllowedForRunStatus(status: RunStatus): boolean {
+  return WORKTREE_CLEANUP_RUN_STATUSES.includes(status);
+}
+
+export function isWorktreeCleanupEligibleTaskStatus(status: TaskStatus): boolean {
+  return status === 'failed' || status === 'blocked';
+}
+
 export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
   draft: 'Draft',
   planning: 'Planning',

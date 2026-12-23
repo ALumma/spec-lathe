@@ -244,6 +244,7 @@ export function RunWorkspace({
       />
 
       <PreservedWorktreesPanel
+        runStatus={run.status}
         worktrees={detail.worktrees}
         tasks={detail.tasks}
         confirmations={detail.confirmations}

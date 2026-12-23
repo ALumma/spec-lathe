@@ -4,8 +4,9 @@ This repository is Spec Lathe, a local-first, single-user multi-agent software w
 
 ## Git and user control
 
-- **At the start of any implementation or documentation task, create and switch to a new topic branch yourself** (`git switch -c <type>/<short-name>`), unless the user explicitly says to use the current branch.
-- **Follow-up fixes for review comments belong on the same topic branch as the original work.** Do not create a separate fix branch; continue on the existing topic branch for that task.
+- **Only two branches should be active at a time: `main` and the current topic branch.** Do not create additional topic or fix branches.
+- If there is no existing topic branch, create and switch to one yourself (`git switch -c <type>/<short-name>`), unless the user explicitly says to use the current branch.
+- **All follow-up requests, review fixes, and documentation updates belong on the same current topic branch as the original work.** Do not create a separate branch for follow-ups; continue on the existing topic branch.
 - **Do not commit, push, merge, create pull requests, delete branches, or rewrite history yourself.** Give the user the exact commands to run for those operations.
 - Only inspect git state when the user explicitly asks, except for the branch switch needed to start work.
 - Do not take irreversible actions without explicit confirmation. This includes push, merge, delete, and paid inference calls.

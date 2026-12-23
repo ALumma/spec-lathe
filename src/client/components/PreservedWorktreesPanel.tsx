@@ -1,8 +1,14 @@
-import type { TaskStatus } from '../../shared/status';
+import {
+  isWorktreeCleanupAllowedForRunStatus,
+  isWorktreeCleanupEligibleTaskStatus,
+  type RunStatus,
+  type TaskStatus,
+} from '../../shared/status';
 import type { RunConfirmation, RunTask, RunWorktree } from '../../shared/types';
 import { StatusBadge } from './StatusBadge';
 
 interface PreservedWorktreesPanelProps {
+  runStatus: RunStatus;
   worktrees: RunWorktree[];
   tasks: RunTask[];
   confirmations: RunConfirmation[];
@@ -21,6 +27,7 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 export function PreservedWorktreesPanel({
+  runStatus,
   worktrees,
   tasks,
   confirmations,
@@ -30,10 +37,11 @@ export function PreservedWorktreesPanel({
   onCancelCleanup,
 }: PreservedWorktreesPanelProps) {
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
+  const cleanupAllowed = isWorktreeCleanupAllowedForRunStatus(runStatus);
   const preserved = worktrees.filter((worktree) => {
     if (!worktree.taskId || worktree.status === 'removed') return false;
     const task = tasksById.get(worktree.taskId);
-    return !task || (task.status !== 'queued' && task.status !== 'running');
+    return Boolean(task && isWorktreeCleanupEligibleTaskStatus(task.status));
   });
   if (preserved.length === 0) return null;
 
@@ -47,10 +55,16 @@ export function PreservedWorktreesPanel({
         <span className="count">{preserved.length}</span>
       </div>
       <p className="fine-print">
-        Failed, blocked, or un-cleaned task worktrees are kept for inspection. Confirmed cleanup
-        removes the task worktree and local task branch, including uncommitted changes. Remote
-        branches, the integration branch, and the base branch are never removed.
+        Failed or blocked task worktrees are kept for inspection. Confirmed cleanup removes the task
+        worktree and local task branch, including uncommitted changes. Remote branches,
+        integration/base branches, and unintegrated succeeded worktrees are never removed.
       </p>
+      {!cleanupAllowed ? (
+        <p className="notice notice--info" role="status">
+          Cleanup is blocked while the run is {runStatus}. Stop execution first; cleanup is
+          available when the run is waiting for user action, stopped, completed, or failed.
+        </p>
+      ) : null}
       <ul className="observability-list preserved-worktrees__list">
         {preserved.map((worktree) => {
           const task = worktree.taskId ? tasksById.get(worktree.taskId) : undefined;
@@ -92,7 +106,7 @@ export function PreservedWorktreesPanel({
                       className="button button--danger"
                       type="button"
                       onClick={() => void onConfirmCleanup(pending.id)}
-                      disabled={busy !== null}
+                      disabled={busy !== null || !cleanupAllowed}
                     >
                       {busy === 'confirm-cleanup' ? 'Removing…' : 'Confirm cleanup'}
                     </button>
@@ -112,7 +126,7 @@ export function PreservedWorktreesPanel({
                     className="button"
                     type="button"
                     onClick={() => void onRequestCleanup(worktree.id)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || !cleanupAllowed}
                   >
                     {busy === 'request-cleanup' ? 'Requesting…' : 'Request cleanup'}
                   </button>
