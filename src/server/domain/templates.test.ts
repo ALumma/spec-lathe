@@ -218,6 +218,59 @@ describe('agent templates', () => {
     );
   });
 
+  it('refuses to overwrite an existing template file whose filename differs from its key', async () => {
+    const existingPath = join(editingDir, 'legacy-file.md');
+    await writeFile(
+      existingPath,
+      templateMarkdown({ key: 'legacy', name: 'Legacy', role: 'worker' }),
+    );
+    try {
+      await expect(
+        createAgentTemplate(editingDir, {
+          key: 'legacy-file',
+          name: 'New Legacy',
+          role: 'worker',
+          description: '',
+          tools: [],
+          permissions: [],
+          maxTurns: 40,
+          systemPrompt: 'Replacement.',
+        }),
+      ).rejects.toMatchObject({ code: 'AGENT_TEMPLATE_EXISTS' });
+      expect(await readFile(existingPath, 'utf8')).toContain('key: legacy');
+    } finally {
+      await rm(existingPath, { force: true });
+    }
+  });
+
+  it('serializes concurrent creates so only one succeeds', async () => {
+    const input = {
+      key: 'concurrent-worker',
+      name: 'Concurrent Worker',
+      role: 'worker',
+      description: 'Concurrent create test.',
+      tools: ['repo_read'],
+      permissions: [],
+      maxTurns: 40,
+      systemPrompt: 'Work concurrently.',
+    };
+    try {
+      const results = await Promise.allSettled([
+        createAgentTemplate(editingDir, input),
+        createAgentTemplate(editingDir, input),
+      ]);
+      const fulfilled = results.filter((result) => result.status === 'fulfilled');
+      const rejected = results.filter((result) => result.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]?.reason).toMatchObject({ code: 'AGENT_TEMPLATE_EXISTS' });
+      const templates = await loadAgentTemplates(editingDir);
+      expect(templates.filter((template) => template.key === 'concurrent-worker')).toHaveLength(1);
+    } finally {
+      await rm(join(editingDir, 'concurrent-worker.md'), { force: true });
+    }
+  });
+
   it('rejects duplicate keys, planner-role writes, locked templates, and missing updates', async () => {
     await expect(
       createAgentTemplate(editingDir, {

@@ -1286,4 +1286,29 @@ describe('control-plane API', () => {
       await rm(join(agentsDir, 'builder.md'), { force: true });
     }
   });
+
+  it('rejects one of two concurrent template creates for the same key', async () => {
+    const payload = {
+      key: 'race-template',
+      name: 'Race Template',
+      role: 'worker',
+      description: 'Concurrent create.',
+      tools: ['repo_read'],
+      permissions: [],
+      maxTurns: 40,
+      systemPrompt: 'Race carefully.',
+    };
+    try {
+      const responses = await Promise.all([
+        app.inject({ method: 'POST', url: '/api/templates', payload }),
+        app.inject({ method: 'POST', url: '/api/templates', payload }),
+      ]);
+      const statuses = responses.map((response) => response.statusCode).sort();
+      expect(statuses).toEqual([201, 409]);
+      const rejected = responses.find((response) => response.statusCode === 409);
+      expect(rejected?.json().error.code).toBe('AGENT_TEMPLATE_EXISTS');
+    } finally {
+      await rm(join(agentsDir, 'race-template.md'), { force: true });
+    }
+  });
 });

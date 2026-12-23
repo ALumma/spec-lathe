@@ -94,6 +94,49 @@ describe('AgentTemplateEditor', () => {
     await waitFor(() => expect(screen.queryByText('New agent template')).not.toBeInTheDocument());
   });
 
+  it('rejects empty, fractional, and out-of-range maxTurns instead of coercing them', async () => {
+    const onUpdate = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(
+      <AgentTemplateEditor
+        templates={templates}
+        busy={false}
+        onCreate={vi.fn().mockResolvedValue(true)}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Edit Worker template' }));
+    const maxTurns = screen.getByLabelText('Max turns');
+    await user.clear(maxTurns);
+    await user.click(screen.getByRole('button', { name: 'Save template' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Max turns must be a whole number between 1 and 1000.',
+    );
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    await user.type(maxTurns, '12.5');
+    await user.click(screen.getByRole('button', { name: 'Save template' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Max turns must be a whole number between 1 and 1000.',
+    );
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    await user.clear(maxTurns);
+    await user.type(maxTurns, '1001');
+    await user.click(screen.getByRole('button', { name: 'Save template' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Max turns must be a whole number between 1 and 1000.',
+    );
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    await user.clear(maxTurns);
+    await user.type(maxTurns, '50');
+    await user.click(screen.getByRole('button', { name: 'Save template' }));
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(onUpdate.mock.calls[0]?.[1]).toMatchObject({ maxTurns: 50 });
+  });
+
   it('updates an editable template and keeps the form open when saving fails', async () => {
     const onUpdate = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     const user = userEvent.setup();

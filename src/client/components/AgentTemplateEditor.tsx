@@ -59,16 +59,32 @@ function parseList(value: string): string[] {
   ];
 }
 
-function draftInput(draft: Draft): AgentTemplateInput {
-  const parsedMaxTurns = Number.parseInt(draft.maxTurns, 10);
+function parseDraft(draft: Draft): { input: AgentTemplateInput | null; error: string | null } {
+  const maxTurnsText = draft.maxTurns.trim();
+  const parsedMaxTurns = Number(maxTurnsText);
+  if (
+    maxTurnsText === '' ||
+    !Number.isFinite(parsedMaxTurns) ||
+    !Number.isInteger(parsedMaxTurns) ||
+    parsedMaxTurns < 1 ||
+    parsedMaxTurns > 1000
+  ) {
+    return {
+      input: null,
+      error: 'Max turns must be a whole number between 1 and 1000.',
+    };
+  }
   return {
-    name: draft.name.trim(),
-    role: draft.role.trim(),
-    description: draft.description.trim(),
-    tools: parseList(draft.tools),
-    permissions: parseList(draft.permissions),
-    maxTurns: Number.isFinite(parsedMaxTurns) && parsedMaxTurns > 0 ? parsedMaxTurns : 40,
-    systemPrompt: draft.systemPrompt,
+    input: {
+      name: draft.name.trim(),
+      role: draft.role.trim(),
+      description: draft.description.trim(),
+      tools: parseList(draft.tools),
+      permissions: parseList(draft.permissions),
+      maxTurns: parsedMaxTurns,
+      systemPrompt: draft.systemPrompt,
+    },
+    error: null,
   };
 }
 
@@ -80,38 +96,51 @@ export function AgentTemplateEditor({
 }: AgentTemplateEditorProps) {
   const [mode, setMode] = useState<EditorMode>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const updateDraft = (field: keyof Draft, value: string) => {
     setDraft((current) => ({ ...current, [field]: value }));
+    if (formError) setFormError(null);
   };
 
   const startCreate = () => {
     setDraft(emptyDraft());
+    setFormError(null);
     setMode({ kind: 'create' });
   };
 
   const startEdit = (template: AgentTemplateSummary) => {
     setDraft(draftFromTemplate(template));
+    setFormError(null);
     setMode({ kind: 'edit', key: template.key });
   };
 
   const cancel = () => {
+    setFormError(null);
     setMode(null);
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!mode || busy) return;
-    const input = draftInput(draft);
+    const parsed = parseDraft(draft);
+    if (!parsed.input) {
+      setFormError(parsed.error);
+      return;
+    }
+    setFormError(null);
     const saved =
       mode.kind === 'create'
-        ? await onCreate({ key: draft.key.trim(), ...input })
-        : await onUpdate(mode.key, input);
-    if (saved) setMode(null);
+        ? await onCreate({ key: draft.key.trim(), ...parsed.input })
+        : await onUpdate(mode.key, parsed.input);
+    if (saved) {
+      setFormError(null);
+      setMode(null);
+    }
   };
 
   const form = (
-    <form className="template-editor__form" onSubmit={(event) => void submit(event)}>
+    <form className="template-editor__form" noValidate onSubmit={(event) => void submit(event)}>
       {mode?.kind === 'create' ? (
         <div className="field">
           <label className="field__label" htmlFor="template-key">
@@ -173,8 +202,19 @@ export function AgentTemplateEditor({
           step={1}
           value={draft.maxTurns}
           disabled={busy}
+          aria-invalid={formError ? true : undefined}
+          aria-describedby={formError ? 'template-max-turns-error' : undefined}
           onChange={(event) => updateDraft('maxTurns', event.target.value)}
         />
+        {formError ? (
+          <p
+            id="template-max-turns-error"
+            className="form-message form-message--error"
+            role="alert"
+          >
+            {formError}
+          </p>
+        ) : null}
       </div>
       <div className="field">
         <label className="field__label" htmlFor="template-tools">
