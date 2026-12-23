@@ -25,6 +25,8 @@ import type {
   RunAgentConfig,
   RunArtifactRecord,
   RunCheckpointRecord,
+  RunConfirmation,
+  RunConfirmationStatus,
   RunEvent,
   RunHistoryFilter,
   RunRepositorySnapshot,
@@ -301,6 +303,16 @@ interface RunWorktreeRow {
   status: RunWorktreeStatus;
   created_at: string;
   updated_at: string;
+}
+
+interface RunConfirmationRow {
+  id: string;
+  run_id: string;
+  kind: string;
+  status: RunConfirmationStatus;
+  payload_json: string;
+  created_at: string;
+  resolved_at: string | null;
 }
 
 interface TaskAttemptRow {
@@ -632,6 +644,22 @@ function mapRunWorktree(row: RunWorktreeRow): RunWorktree {
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapRunConfirmation(row: RunConfirmationRow): RunConfirmation {
+  const payload = JSON.parse(row.payload_json) as unknown;
+  return {
+    id: row.id,
+    runId: row.run_id,
+    kind: row.kind,
+    status: row.status,
+    payload:
+      typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : {},
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
   };
 }
 
@@ -1462,6 +1490,55 @@ export class Store {
       )
       .run(now(), runId, branch);
     return this.getRunWorktree(runId, branch);
+  }
+
+  createRunConfirmation(input: {
+    runId: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): RunConfirmation {
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO confirmations (id, run_id, kind, status, payload_json, created_at)
+         VALUES (?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(id, input.runId, input.kind, JSON.stringify(redactValue(input.payload)), now());
+    const confirmation = this.getRunConfirmation(id);
+    if (!confirmation) throw new Error('Run confirmation insert failed');
+    return confirmation;
+  }
+
+  getRunConfirmation(id: string): RunConfirmation | null {
+    const row = this.db.prepare('SELECT * FROM confirmations WHERE id = ?').get(id) as
+      RunConfirmationRow | undefined;
+    return row ? mapRunConfirmation(row) : null;
+  }
+
+  listRunConfirmations(runId: string): RunConfirmation[] {
+    const rows = this.db
+      .prepare('SELECT * FROM confirmations WHERE run_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(runId) as RunConfirmationRow[];
+    return rows.map(mapRunConfirmation);
+  }
+
+  resolveRunConfirmation(
+    id: string,
+    status: Exclude<RunConfirmationStatus, 'pending'>,
+    payloadPatch: Record<string, unknown> = {},
+  ): RunConfirmation | null {
+    const existing = this.getRunConfirmation(id);
+    if (!existing || existing.status !== 'pending') return null;
+    const payload = redactValue({ ...existing.payload, ...payloadPatch });
+    const result = this.db
+      .prepare(
+        `UPDATE confirmations
+         SET status = ?, payload_json = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(status, JSON.stringify(payload), now(), id);
+    if (result.changes === 0) return null;
+    return this.getRunConfirmation(id);
   }
 
   getTaskAttempt(id: number): TaskAttempt | null {

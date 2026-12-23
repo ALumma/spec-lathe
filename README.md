@@ -124,7 +124,12 @@ Implemented:
   - `GET /api/runs/:id/report` reconstructs task attempts, evidence, diffs, automated tests, reviewer verdicts, outstanding issues, usage, and PR/integration state from SQLite
   - `POST /api/runs/:id/complete` performs a guarded, idempotent `waiting_for_user` → `completed` transition that records the acceptance note and `run.completed` audit event
   - the run UI renders task attempts, evidence and diff viewers, full PR checks/reviews/comments, and an acceptance panel with visible completion blockers
-- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, and event inspection
+- Recovery and cleanup controls:
+  - `POST /api/runs/:id/worktrees/:worktreeId/cleanup-confirmations` creates a durable pending confirmation for a preserved task worktree; confirm/cancel endpoints resolve it
+  - confirmed cleanup removes the preserved worktree and local task branch, including dirty/unmerged worktrees, while preserving integration/base/remote refs and recording evidence/events
+  - `POST /api/runs/:id/integration/retry` explicitly reruns idempotent PR push/PR/merge finalization for a blocked integration and keeps visible errors when still blocked
+  - the run UI renders preserved-worktree confirmation controls and a blocked-integration retry action
+- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
@@ -132,7 +137,7 @@ Not implemented yet:
 
 - Write-permission verification beyond `git ls-remote` read access
 - Planner tool-driven file inspection beyond the bounded snapshot
-- Workspace and worktree cleanup and retention policy
+- Run workspace cleanup and retention policy for workspaces and integration worktrees
 - Policy-gated push and merge integration
 - UI editing of agent templates
 - Editable communication topology

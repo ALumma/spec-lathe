@@ -27,6 +27,14 @@ export interface TaskWorktreeCleaner {
   ): Promise<TaskWorktreeCleanupResult>;
 }
 
+export interface PreservedTaskWorktreeCleaner {
+  cleanupPreservedTaskWorktree(
+    runId: string,
+    taskId: string,
+    confirmationId: string,
+  ): Promise<TaskWorktreeCleanupResult>;
+}
+
 const WORKTREE_CREATE_TIMEOUT_MS = 2 * 60_000;
 const WORKTREE_CLEANUP_TIMEOUT_MS = 60_000;
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
@@ -86,7 +94,7 @@ interface MaterializeInput {
  * orchestrator owns these worktrees; this service deliberately exposes no
  * force-push, rebase, reset, or branch-deletion operations.
  */
-export class WorktreeService implements TaskWorktreeCleaner {
+export class WorktreeService implements TaskWorktreeCleaner, PreservedTaskWorktreeCleaner {
   constructor(private readonly options: WorktreeServiceOptions) {}
 
   async ensureIntegrationWorktree(runId: string): Promise<RunWorktree> {
@@ -260,6 +268,139 @@ export class WorktreeService implements TaskWorktreeCleaner {
         branch,
         path: existing.path,
         mergeCommit: mergeCommit ?? null,
+      },
+    });
+    return { branch, path: existing.path, removed: true, alreadyRemoved: false };
+  }
+
+  /**
+   * Explicitly confirmed cleanup of a preserved failed/blocked task worktree.
+   * Unlike merged-task cleanup this may discard uncommitted changes and delete
+   * an unmerged local task branch, because the user has confirmed the
+   * destructive action. Remote refs, the integration branch, and the base
+   * branch are never touched.
+   */
+  async cleanupPreservedTaskWorktree(
+    runId: string,
+    taskId: string,
+    confirmationId: string,
+  ): Promise<TaskWorktreeCleanupResult> {
+    const task = this.options.store.getTask(taskId);
+    if (!task || task.runId !== runId) {
+      throw notFound('TASK_NOT_FOUND', `Task ${taskId} was not found in run ${runId}`);
+    }
+    if (task.status === 'queued' || task.status === 'running') {
+      throw new AppError(
+        409,
+        'TASK_WORKTREE_ACTIVE',
+        `Task ${task.planTaskId} is still active and its worktree cannot be removed`,
+      );
+    }
+
+    const branch = taskBranchName(runId, task);
+    const integrationBranch = integrationBranchName(runId);
+    if (branch === integrationBranch) {
+      throw unprocessable(
+        'WORKTREE_CLEANUP_FORBIDDEN',
+        'The integration branch cannot be removed by task cleanup',
+      );
+    }
+    const existing = this.options.store.getRunWorktree(runId, branch);
+    if (!existing || existing.status === 'removed') {
+      return {
+        branch,
+        path: existing?.path ?? taskWorktreePath(this.options.workspaceRoot, runId, task),
+        removed: false,
+        alreadyRemoved: true,
+      };
+    }
+
+    const workspace = this.options.store.getRunWorkspace(runId);
+    const baseBranch = workspace?.baseBranch ?? '';
+    if (!workspace || workspace.cloneStatus !== 'ready') {
+      throw new AppError(
+        409,
+        'RUN_WORKSPACE_NOT_READY',
+        `Run ${runId} needs a ready repository workspace before a preserved worktree can be removed`,
+      );
+    }
+    if (branch === baseBranch) {
+      throw unprocessable(
+        'WORKTREE_CLEANUP_FORBIDDEN',
+        'The base branch cannot be removed by task cleanup',
+      );
+    }
+
+    const script = [
+      'set -e',
+      `repo=${shellQuote(workspace.vmWorkspacePath)}`,
+      `worktree_path=${shellQuote(existing.path)}`,
+      `branch=${shellQuote(branch)}`,
+      `integration_branch=${shellQuote(integrationBranch)}`,
+      `base_branch=${shellQuote(baseBranch)}`,
+      'if [ "$branch" = "$integration_branch" ] || [ "$branch" = "$base_branch" ]; then',
+      '  echo WORKTREE_CLEANUP_FORBIDDEN',
+      '  exit 6',
+      'fi',
+      'if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then',
+      '  if [ -d "$worktree_path" ]; then',
+      '    git -C "$repo" worktree remove --force "$worktree_path"',
+      '  fi',
+      '  git -C "$repo" branch -D "$branch"',
+      'else',
+      '  if [ -d "$worktree_path" ]; then',
+      '    git -C "$repo" worktree remove --force "$worktree_path"',
+      '  fi',
+      'fi',
+      'git -C "$repo" worktree prune',
+      'echo PRESERVED_WORKTREE_REMOVED',
+    ].join('\n');
+
+    const result = await this.options.vm.run(script, {
+      timeoutMs: WORKTREE_CLEANUP_TIMEOUT_MS,
+    });
+    if (result.exitCode === 6 || result.stdout.includes('WORKTREE_CLEANUP_FORBIDDEN')) {
+      throw unprocessable(
+        'WORKTREE_CLEANUP_FORBIDDEN',
+        'Integration and base branches cannot be removed by preserved task cleanup',
+      );
+    }
+    if (result.exitCode !== 0 || !result.stdout.includes('PRESERVED_WORKTREE_REMOVED')) {
+      const message =
+        result.stderr.trim() ||
+        `Preserved worktree cleanup failed with exit code ${result.exitCode}`;
+      throw new AppError(502, 'PRESERVED_WORKTREE_CLEANUP_FAILED', message, {
+        branch,
+        path: existing.path,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      });
+    }
+
+    this.options.store.markRunWorktreeRemoved(runId, branch);
+    const attemptId = this.options.store.listTaskAttempts(task.id).at(-1)?.id ?? null;
+    this.options.store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: attemptId,
+      kind: 'worktree_cleanup',
+      summary: `Removed preserved task worktree ${existing.path} and local branch ${branch}`,
+      payload: {
+        branch,
+        path: existing.path,
+        manual: true,
+        confirmationId,
+      },
+    });
+    this.options.store.appendEvent({
+      runId,
+      taskId: task.id,
+      type: 'run.task.worktree_removed',
+      payload: {
+        branch,
+        path: existing.path,
+        mergeCommit: null,
+        manual: true,
+        confirmationId,
       },
     });
     return { branch, path: existing.path, removed: true, alreadyRemoved: false };

@@ -288,6 +288,45 @@ describe('RunReportPanel', () => {
     await waitFor(() => expect(apiMocks.getRunReport).toHaveBeenCalledTimes(2));
   });
 
+  it('offers an explicit retry when integration is blocked', async () => {
+    const blockedReport = report({
+      integration: {
+        policy: 'auto-merge',
+        autoMergeAllowed: true,
+        status: 'blocked',
+        branch: 'spec-lathe/run-integration',
+        baseBranch: 'main',
+        headCommit: null,
+        prNumber: null,
+        prUrl: null,
+        prState: null,
+        mergeCommit: null,
+        error: 'Branch protection rejected the merge',
+        feedback: null,
+      },
+    });
+    apiMocks.getRunReport.mockResolvedValue(blockedReport);
+    const onRetryIntegration = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+
+    render(
+      <RunReportPanel
+        runId="run-1"
+        runStatus="waiting_for_user"
+        latestEventSeq={3}
+        disabled={false}
+        completing={false}
+        onComplete={vi.fn()}
+        onRetryIntegration={onRetryIntegration}
+      />,
+    );
+
+    expect(await screen.findByText('Branch protection rejected the merge')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Retry integration' }));
+
+    expect(onRetryIntegration).toHaveBeenCalledOnce();
+  });
+
   it('shows the recorded acceptance after completion', async () => {
     apiMocks.getRunReport.mockResolvedValue(
       report({

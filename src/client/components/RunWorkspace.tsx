@@ -7,6 +7,7 @@ import { ExecutionObservabilityPanel } from './ExecutionObservabilityPanel';
 import { PlanImport } from './PlanImport';
 import { PlanReview } from './PlanReview';
 import { PlannerChat } from './PlannerChat';
+import { PreservedWorktreesPanel } from './PreservedWorktreesPanel';
 import { RemediationDecisionPanel } from './RemediationDecisionPanel';
 import { RunReportPanel } from './RunReportPanel';
 import { StatusBadge } from './StatusBadge';
@@ -28,6 +29,10 @@ interface RunWorkspaceProps {
   onOverrideQuestions: (reason: string) => Promise<void>;
   onProceedWithoutAutoMerge: (reason: string) => Promise<void>;
   onCompleteRun: (note: string) => Promise<void>;
+  onRetryIntegration: () => Promise<void>;
+  onRequestCleanup: (worktreeId: string) => Promise<void>;
+  onConfirmCleanup: (confirmationId: string) => Promise<void>;
+  onCancelCleanup: (confirmationId: string) => Promise<void>;
   onRefreshRun: () => void | Promise<void>;
 }
 
@@ -57,6 +62,10 @@ export function RunWorkspace({
   onOverrideQuestions,
   onProceedWithoutAutoMerge,
   onCompleteRun,
+  onRetryIntegration,
+  onRequestCleanup,
+  onConfirmCleanup,
+  onCancelCleanup,
   onRefreshRun,
 }: RunWorkspaceProps) {
   const {
@@ -234,6 +243,16 @@ export function RunWorkspace({
         onRefresh={onRefreshRun}
       />
 
+      <PreservedWorktreesPanel
+        worktrees={detail.worktrees}
+        tasks={detail.tasks}
+        confirmations={detail.confirmations}
+        busy={busy}
+        onRequestCleanup={onRequestCleanup}
+        onConfirmCleanup={onConfirmCleanup}
+        onCancelCleanup={onCancelCleanup}
+      />
+
       {run.status === 'waiting_for_user' ||
       run.status === 'completed' ||
       detail.tasks.length > 0 ? (
@@ -244,6 +263,8 @@ export function RunWorkspace({
           disabled={busy !== null}
           completing={busy === 'complete'}
           onComplete={onCompleteRun}
+          onRetryIntegration={onRetryIntegration}
+          retryingIntegration={busy === 'retry-integration'}
         />
       ) : null}
 

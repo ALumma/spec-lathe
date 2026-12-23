@@ -110,6 +110,18 @@ export interface RunWorktree {
   updatedAt: string;
 }
 
+export type RunConfirmationStatus = 'pending' | 'confirmed' | 'cancelled' | 'failed';
+
+export interface RunConfirmation {
+  id: string;
+  runId: string;
+  kind: string;
+  status: RunConfirmationStatus;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
 export interface RunAgentConfig extends RunAgent {
   systemPrompt: string;
   tools: string[];
@@ -469,6 +481,7 @@ export interface RunDetail {
   effectiveIntegrationPolicy: IntegrationPolicy | null;
   integrationResult: RunIntegrationResult | null;
   gitOperations: GitOperation[];
+  confirmations: RunConfirmation[];
 }
 
 export interface TaskCompletionEvidence {

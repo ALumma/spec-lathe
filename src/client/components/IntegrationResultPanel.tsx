@@ -2,9 +2,17 @@ import type { RunIntegrationResult } from '../../shared/types';
 
 interface IntegrationResultPanelProps {
   result: RunIntegrationResult;
+  onRetry?: () => Promise<void> | void;
+  retrying?: boolean;
+  disabled?: boolean;
 }
 
-export function IntegrationResultPanel({ result }: IntegrationResultPanelProps) {
+export function IntegrationResultPanel({
+  result,
+  onRetry,
+  retrying = false,
+  disabled = false,
+}: IntegrationResultPanelProps) {
   const feedback = result.feedback;
   return (
     <section className="panel integration-result" aria-labelledby="integration-result-title">
@@ -62,6 +70,22 @@ export function IntegrationResultPanel({ result }: IntegrationResultPanelProps) 
         <p className="form-message form-message--error" role="alert">
           {result.error}
         </p>
+      ) : null}
+      {result.status === 'blocked' && onRetry ? (
+        <div className="integration-retry">
+          <p className="fine-print">
+            Retry reruns orchestrator-owned push, pull request, and merge finalization using the
+            persisted idempotency records.
+          </p>
+          <button
+            className="button button--primary"
+            type="button"
+            onClick={() => void onRetry()}
+            disabled={disabled || retrying}
+          >
+            {retrying ? 'Retrying…' : 'Retry integration'}
+          </button>
+        </div>
       ) : null}
       {feedback ? (
         <div className="integration-feedback">

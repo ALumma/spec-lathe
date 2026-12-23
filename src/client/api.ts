@@ -11,9 +11,12 @@ import type {
   RepositoryAccessVerification,
   Run,
   RunAgent,
+  RunConfirmation,
   RunDetail,
   RunExecutionHistory,
+  RunIntegrationResult,
   RunReport,
+  RunWorktree,
   UpdateProjectRepositoryInput,
 } from '../shared/types';
 
@@ -209,6 +212,37 @@ export const api = {
     return request(`/runs/${runId}/complete`, {
       method: 'POST',
       body: jsonBody(note ? { note } : {}),
+    });
+  },
+
+  retryIntegration(runId: string): Promise<{ run: Run; integrationResult: RunIntegrationResult }> {
+    return request(`/runs/${runId}/integration/retry`, { method: 'POST' });
+  },
+
+  requestWorktreeCleanup(
+    runId: string,
+    worktreeId: string,
+  ): Promise<{ confirmation: RunConfirmation }> {
+    return request(`/runs/${runId}/worktrees/${worktreeId}/cleanup-confirmations`, {
+      method: 'POST',
+    });
+  },
+
+  confirmWorktreeCleanup(
+    runId: string,
+    confirmationId: string,
+  ): Promise<{ confirmation: RunConfirmation; worktree: RunWorktree | null }> {
+    return request(`/runs/${runId}/confirmations/${confirmationId}/confirm`, {
+      method: 'POST',
+    });
+  },
+
+  cancelWorktreeCleanup(
+    runId: string,
+    confirmationId: string,
+  ): Promise<{ confirmation: RunConfirmation }> {
+    return request(`/runs/${runId}/confirmations/${confirmationId}/cancel`, {
+      method: 'POST',
     });
   },
 };

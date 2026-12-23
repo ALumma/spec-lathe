@@ -281,4 +281,73 @@ describe('WorktreeService with real git', () => {
       .find((event) => event.type === 'run.worktree.ready' && event.taskId === task.id);
     expect(taskReady?.payload).toMatchObject({ adopted: true, kind: 'task' });
   });
+
+  it('removes a dirty, unmerged preserved task worktree only through confirmed cleanup', async () => {
+    const { run, repoPath, tasks } = await createRepoRun();
+    const service = new WorktreeService({
+      store,
+      vm: new LocalVmExecutor(),
+      workspaceRoot,
+    });
+    await service.ensureIntegrationWorktree(run.id);
+    const task = tasks[0]!;
+    const worktree = await service.createTaskWorktree(run.id, task.id);
+    await writeFile(join(worktree.path, 'README.md'), 'committed task change\n');
+    git(worktree.path, ['add', 'README.md']);
+    git(worktree.path, ['commit', '-q', '-m', 'unmerged task change']);
+    await writeFile(join(worktree.path, 'dirty.txt'), 'uncommitted work\n');
+    store.setTaskStatus(task.id, 'failed', 'Agent failed before integration');
+
+    const result = await service.cleanupPreservedTaskWorktree(run.id, task.id, 'confirmation-1');
+
+    expect(result).toEqual({
+      branch: worktree.branch,
+      path: worktree.path,
+      removed: true,
+      alreadyRemoved: false,
+    });
+    expect(store.getRunWorktree(run.id, worktree.branch)?.status).toBe('removed');
+    const heads = git(repoPath, ['show-ref', '--heads']);
+    expect(heads).not.toContain(`refs/heads/${worktree.branch}`);
+    expect(heads).toContain(`refs/heads/${integrationBranchName(run.id)}`);
+    expect(git(repoPath, ['worktree', 'list', '--porcelain'])).not.toContain(worktree.path);
+    const cleanupEvidence = store
+      .listTaskEvidence(task.id)
+      .find((entry) => entry.kind === 'worktree_cleanup');
+    expect(cleanupEvidence?.payload).toMatchObject({
+      branch: worktree.branch,
+      path: worktree.path,
+      manual: true,
+      confirmationId: 'confirmation-1',
+    });
+    const removalEvent = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.task.worktree_removed');
+    expect(removalEvent?.payload).toMatchObject({
+      branch: worktree.branch,
+      path: worktree.path,
+      manual: true,
+      confirmationId: 'confirmation-1',
+    });
+
+    const repeated = await service.cleanupPreservedTaskWorktree(run.id, task.id, 'confirmation-2');
+    expect(repeated).toMatchObject({ removed: false, alreadyRemoved: true });
+  });
+
+  it('refuses confirmed cleanup while a task is still active', async () => {
+    const { run, tasks } = await createRepoRun();
+    const service = new WorktreeService({
+      store,
+      vm: new LocalVmExecutor(),
+      workspaceRoot,
+    });
+    await service.ensureIntegrationWorktree(run.id);
+    const task = tasks[0]!;
+    await service.createTaskWorktree(run.id, task.id);
+
+    await expect(
+      service.cleanupPreservedTaskWorktree(run.id, task.id, 'confirmation-1'),
+    ).rejects.toMatchObject({ code: 'TASK_WORKTREE_ACTIVE' });
+    expect(store.getRunWorktree(run.id, taskBranchName(run.id, task))?.status).toBe('ready');
+  });
 });
