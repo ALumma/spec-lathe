@@ -386,31 +386,14 @@ export class WorktreeService implements TaskWorktreeCleaner, PreservedTaskWorktr
       });
     }
 
-    this.options.store.markRunWorktreeRemoved(runId, branch);
     const attemptId = this.options.store.listTaskAttempts(task.id).at(-1)?.id ?? null;
-    this.options.store.appendTaskEvidence({
-      taskId: task.id,
-      taskAttemptId: attemptId,
-      kind: 'worktree_cleanup',
-      summary: `Removed preserved task worktree ${existing.path} and local branch ${branch}`,
-      payload: {
-        branch,
-        path: existing.path,
-        manual: true,
-        confirmationId,
-      },
-    });
-    this.options.store.appendEvent({
+    this.options.store.recordPreservedWorktreeCleanup({
       runId,
       taskId: task.id,
-      type: 'run.task.worktree_removed',
-      payload: {
-        branch,
-        path: existing.path,
-        mergeCommit: null,
-        manual: true,
-        confirmationId,
-      },
+      branch,
+      path: existing.path,
+      attemptId,
+      confirmationId,
     });
     return { branch, path: existing.path, removed: true, alreadyRemoved: false };
   }

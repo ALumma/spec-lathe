@@ -1552,9 +1552,59 @@ export class Store {
   }
 
   /**
+   * Atomically records post-VM cleanup bookkeeping: worktree removal, task
+   * evidence, and the removal event. A crash can no longer persist one without
+   * the others.
+   */
+  recordPreservedWorktreeCleanup(input: {
+    runId: string;
+    taskId: string;
+    branch: string;
+    path: string;
+    attemptId: number | null;
+    confirmationId: string;
+  }): TaskEvidence {
+    return this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE run_worktrees SET status = 'removed', updated_at = ?
+           WHERE run_id = ? AND branch = ?`,
+        )
+        .run(now(), input.runId, input.branch);
+      const evidence = this.appendTaskEvidence({
+        taskId: input.taskId,
+        taskAttemptId: input.attemptId,
+        kind: 'worktree_cleanup',
+        summary: `Removed preserved task worktree ${input.path} and local branch ${input.branch}`,
+        payload: {
+          branch: input.branch,
+          path: input.path,
+          manual: true,
+          confirmationId: input.confirmationId,
+        },
+      });
+      this.appendEvent({
+        runId: input.runId,
+        taskId: input.taskId,
+        type: 'run.task.worktree_removed',
+        payload: {
+          branch: input.branch,
+          path: input.path,
+          mergeCommit: null,
+          manual: true,
+          confirmationId: input.confirmationId,
+        },
+      });
+      return evidence;
+    })();
+  }
+
+  /**
    * Repairs the crash window between worktree removal and confirmation
    * resolution. A pending cleanup confirmation whose worktree is already
-   * removed (or whose cleanup evidence exists) is resolved as confirmed.
+   * removed (or whose cleanup evidence exists) is resolved as confirmed, and
+   * any missing idempotent cleanup evidence/removal event is synthesized from
+   * the confirmation payload in the same transaction.
    */
   reconcilePendingWorktreeCleanupConfirmations(runId?: string): number {
     const rows = (
@@ -1586,7 +1636,7 @@ export class Store {
             .prepare('SELECT * FROM run_worktrees WHERE id = ? AND run_id = ?')
             .get(worktreeId, confirmation.runId) as RunWorktreeRow | undefined)
         : undefined;
-      const evidence = this.db
+      const existingEvidence = this.db
         .prepare(
           `SELECT id FROM task_evidence
            WHERE kind = 'worktree_cleanup'
@@ -1594,7 +1644,8 @@ export class Store {
            LIMIT 1`,
         )
         .get(confirmation.id) as { id: number } | undefined;
-      if (worktree?.status !== 'removed' && !evidence) continue;
+      const removed = worktree?.status === 'removed';
+      if (!removed && !existingEvidence) continue;
       const result = {
         branch:
           worktree?.branch ??
@@ -1605,7 +1656,57 @@ export class Store {
         removed: true,
         alreadyRemoved: false,
       };
-      const resolved = this.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+      const taskId =
+        (typeof confirmation.payload.taskId === 'string' ? confirmation.payload.taskId : null) ??
+        worktree?.task_id ??
+        null;
+      const resolved = this.db.transaction(() => {
+        if (removed && !existingEvidence && taskId) {
+          const latestAttempt = this.db
+            .prepare(
+              `SELECT id FROM task_attempts WHERE task_id = ?
+               ORDER BY attempt_number DESC LIMIT 1`,
+            )
+            .get(taskId) as { id: number } | undefined;
+          this.appendTaskEvidence({
+            taskId,
+            taskAttemptId: latestAttempt?.id ?? null,
+            kind: 'worktree_cleanup',
+            summary: `Removed preserved task worktree ${result.path} and local branch ${result.branch}`,
+            payload: {
+              branch: result.branch,
+              path: result.path,
+              manual: true,
+              confirmationId: confirmation.id,
+              reconciled: true,
+            },
+          });
+        }
+        const existingEvent = this.db
+          .prepare(
+            `SELECT seq FROM events
+             WHERE run_id = ? AND type = 'run.task.worktree_removed'
+               AND json_extract(payload_json, '$.confirmationId') = ?
+             LIMIT 1`,
+          )
+          .get(confirmation.runId, confirmation.id) as { seq: number } | undefined;
+        if (!existingEvent) {
+          this.appendEvent({
+            runId: confirmation.runId,
+            taskId,
+            type: 'run.task.worktree_removed',
+            payload: {
+              branch: result.branch,
+              path: result.path,
+              mergeCommit: null,
+              manual: true,
+              confirmationId: confirmation.id,
+              reconciled: true,
+            },
+          });
+        }
+        return this.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+      })();
       if (resolved) reconciled += 1;
     }
     return reconciled;

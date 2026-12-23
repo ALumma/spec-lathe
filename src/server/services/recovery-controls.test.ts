@@ -582,7 +582,7 @@ describe('recovery controls', () => {
     expect(store.getRun(run.id)?.status).toBe('stopped');
   });
 
-  it('does not confirm cleanup if run state changes during the awaited cleanup', async () => {
+  it('records successful cleanup as confirmed with stale metadata if run state changes during cleanup', async () => {
     const { run, worktree } = createFixture();
     store.stopRun(run.id);
     const worktrees = new FakeWorktrees(store);
@@ -592,13 +592,86 @@ describe('recovery controls', () => {
     const service = createService({ worktrees });
     const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
 
-    await expect(service.confirmRunConfirmation(run.id, confirmation.id)).rejects.toMatchObject({
-      code: 'RUN_STATE_CHANGED',
+    const result = await service.confirmRunConfirmation(run.id, confirmation.id);
+
+    expect(result.confirmation).toMatchObject({
+      status: 'confirmed',
+      payload: {
+        stale: true,
+        staleReason: 'Run or task state changed while worktree cleanup was running',
+        runStatus: 'executing',
+        result: { branch: worktree.branch, path: worktree.path, removed: true },
+      },
     });
-    expect(store.getRunConfirmation(confirmation.id)).toMatchObject({
-      status: 'failed',
-      payload: { error: expect.stringContaining('state changed') },
+    expect(result.confirmation.resolvedAt).toBeTruthy();
+    expect(result.worktree?.status).toBe('removed');
+    expect(store.getRunWorktree(run.id, worktree.branch)?.status).toBe('removed');
+    const events = store.listEvents(run.id);
+    expect(events.some((event) => event.type === 'run.worktree.cleanup_completed_stale')).toBe(
+      true,
+    );
+    expect(events.some((event) => event.type === 'run.worktree.cleanup_failed')).toBe(false);
+  });
+
+  it('synthesizes missing cleanup evidence and removal event when reconciling a removed worktree', async () => {
+    const { run, task, worktree } = createFixture();
+    const worktrees = new FakeWorktrees(store);
+    const service = createService({ worktrees });
+    const confirmation = service.requestWorktreeCleanup(run.id, worktree.id);
+    // Simulate a crash immediately after the worktree status transition but
+    // before evidence/event bookkeeping existed.
+    store.markRunWorktreeRemoved(run.id, worktree.branch);
+
+    const detail = service.getRunDetail(run.id);
+
+    expect(detail.confirmations).toEqual([
+      expect.objectContaining({
+        id: confirmation.id,
+        status: 'confirmed',
+        payload: expect.objectContaining({
+          result: {
+            branch: worktree.branch,
+            path: worktree.path,
+            removed: true,
+            alreadyRemoved: false,
+          },
+        }),
+      }),
+    ]);
+    const evidence = store
+      .listTaskEvidence(task.id)
+      .filter(
+        (entry) =>
+          entry.kind === 'worktree_cleanup' &&
+          (entry.payload as { confirmationId?: unknown }).confirmationId === confirmation.id,
+      );
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.payload).toMatchObject({
+      branch: worktree.branch,
+      path: worktree.path,
+      manual: true,
+      confirmationId: confirmation.id,
+      reconciled: true,
     });
+    const removalEvents = store
+      .listEvents(run.id)
+      .filter(
+        (event) =>
+          event.type === 'run.task.worktree_removed' &&
+          (event.payload as { confirmationId?: unknown }).confirmationId === confirmation.id,
+      );
+    expect(removalEvents).toHaveLength(1);
+    expect(removalEvents[0]?.payload).toMatchObject({
+      branch: worktree.branch,
+      path: worktree.path,
+      manual: true,
+      confirmationId: confirmation.id,
+      reconciled: true,
+    });
+    expect(store.reconcilePendingWorktreeCleanupConfirmations()).toBe(0);
+    expect(
+      store.listTaskEvidence(task.id).filter((entry) => entry.kind === 'worktree_cleanup'),
+    ).toHaveLength(1);
   });
 
   it('rejects stopping or completing while integration retry is in flight', async () => {

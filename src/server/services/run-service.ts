@@ -479,36 +479,9 @@ export class RunService {
     runId: string,
     confirmation: RunConfirmation,
   ): RunConfirmation | null {
-    const worktreeId =
-      typeof confirmation.payload.worktreeId === 'string' ? confirmation.payload.worktreeId : null;
-    const taskId =
-      typeof confirmation.payload.taskId === 'string' ? confirmation.payload.taskId : null;
-    const worktree = worktreeId
-      ? this.store.listRunWorktrees(runId).find((entry) => entry.id === worktreeId)
-      : undefined;
-    const evidence = taskId
-      ? this.store
-          .listTaskEvidence(taskId)
-          .find(
-            (entry) =>
-              entry.kind === 'worktree_cleanup' &&
-              typeof entry.payload === 'object' &&
-              entry.payload !== null &&
-              (entry.payload as { confirmationId?: unknown }).confirmationId === confirmation.id,
-          )
-      : undefined;
-    if (worktree?.status !== 'removed' && !evidence) return null;
-    const result = {
-      branch:
-        worktree?.branch ??
-        (typeof confirmation.payload.branch === 'string' ? confirmation.payload.branch : ''),
-      path:
-        worktree?.path ??
-        (typeof confirmation.payload.path === 'string' ? confirmation.payload.path : ''),
-      removed: true,
-      alreadyRemoved: false,
-    };
-    return this.store.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+    this.store.reconcilePendingWorktreeCleanupConfirmations(runId);
+    const updated = this.store.getRunConfirmation(confirmation.id);
+    return updated?.status === 'confirmed' ? updated : null;
   }
 
   async confirmRunConfirmation(
@@ -661,35 +634,46 @@ export class RunService {
 
       const latestRun = this.requireRun(runId);
       const latestTask = this.store.getTask(task.id);
-      if (
+      const stateChanged =
         !isWorktreeCleanupAllowedForRunStatus(latestRun.status) ||
         !latestTask ||
         latestTask.attemptCount !== expectedTaskAttemptCount ||
-        latestTask.status !== expectedTaskStatus
-      ) {
-        const message = 'Run or task state changed while worktree cleanup was running';
-        this.store.resolveRunConfirmation(confirmation.id, 'failed', {
-          error: message,
-          result,
-        });
+        latestTask.status !== expectedTaskStatus;
+      const postCleanupStaleReason = stateChanged
+        ? 'Run or task state changed while worktree cleanup was running'
+        : null;
+      if (postCleanupStaleReason) {
         this.store.appendEvent({
           runId,
           taskId: task.id,
-          type: 'run.worktree.cleanup_failed',
+          type: 'run.worktree.cleanup_completed_stale',
           payload: {
             confirmationId: confirmation.id,
             worktreeId: worktree.id,
             branch: worktree.branch,
             path: worktree.path,
-            error: message,
+            result,
+            reason: postCleanupStaleReason,
+            runStatus: latestRun.status,
+            taskStatus: latestTask?.status ?? null,
+            taskAttemptCount: latestTask?.attemptCount ?? null,
             manual: true,
             stale: true,
           },
         });
-        throw conflict('RUN_STATE_CHANGED', message);
       }
-
-      const resolved = this.store.resolveRunConfirmation(confirmation.id, 'confirmed', { result });
+      const resolved = this.store.resolveRunConfirmation(confirmation.id, 'confirmed', {
+        result,
+        ...(postCleanupStaleReason
+          ? {
+              stale: true,
+              staleReason: postCleanupStaleReason,
+              runStatus: latestRun.status,
+              taskStatus: latestTask?.status ?? null,
+              taskAttemptCount: latestTask?.attemptCount ?? null,
+            }
+          : {}),
+      });
       return {
         confirmation: resolved ?? this.store.getRunConfirmation(confirmation.id) ?? confirmation,
         worktree: this.store.getRunWorktree(runId, worktree.branch) ?? worktree,
