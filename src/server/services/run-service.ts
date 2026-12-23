@@ -33,8 +33,15 @@ import type {
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
 import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
+import type { AgentTemplateInput, CreateAgentTemplateInput } from '../../shared/templates';
 import { AppError, conflict, notFound, unprocessable } from '../errors';
-import { buildRoster, loadAgentTemplates } from '../domain/templates';
+import {
+  buildRoster,
+  createAgentTemplate,
+  loadAgentTemplates,
+  updateAgentTemplate,
+  type AgentTemplate,
+} from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
@@ -45,6 +52,21 @@ import type { TaskWorktreeCleanupResult } from './worktree-service';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function toAgentTemplateSummary(template: AgentTemplate): AgentTemplateSummary {
+  return {
+    key: template.key,
+    name: template.name,
+    role: template.role,
+    description: template.description,
+    locked: template.locked,
+    tools: template.tools,
+    permissions: template.permissions,
+    maxTurns: template.maxTurns,
+    hash: template.hash,
+    systemPrompt: template.systemPrompt,
+  };
 }
 
 export interface CreateRunResult {
@@ -106,21 +128,19 @@ export class RunService {
     }
   }
 
-  listTemplates(): Promise<AgentTemplateSummary[]> {
-    return loadAgentTemplates(this.agentsDir).then((templates) =>
-      templates.map((template) => ({
-        key: template.key,
-        name: template.name,
-        role: template.role,
-        description: template.description,
-        locked: template.locked,
-        tools: template.tools,
-        permissions: template.permissions,
-        maxTurns: template.maxTurns,
-        hash: template.hash,
-        systemPrompt: template.systemPrompt,
-      })),
-    );
+  async listTemplates(): Promise<AgentTemplateSummary[]> {
+    const templates = await loadAgentTemplates(this.agentsDir);
+    return templates.map(toAgentTemplateSummary);
+  }
+
+  async createTemplate(input: CreateAgentTemplateInput): Promise<AgentTemplateSummary> {
+    const template = await createAgentTemplate(this.agentsDir, input);
+    return toAgentTemplateSummary(template);
+  }
+
+  async updateTemplate(key: string, input: AgentTemplateInput): Promise<AgentTemplateSummary> {
+    const template = await updateAgentTemplate(this.agentsDir, key, input);
+    return toAgentTemplateSummary(template);
   }
 
   createProject(input: CreateProjectInput): Project {

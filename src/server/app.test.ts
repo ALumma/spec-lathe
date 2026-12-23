@@ -1166,4 +1166,149 @@ describe('control-plane API', () => {
     expect(invalidWorktreeId.statusCode).toBe(400);
     expect(invalidWorktreeId.json().error.code).toBe('INVALID_REQUEST');
   });
+
+  it('creates and updates configurable agent templates while protecting the planner', async () => {
+    try {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/templates',
+        payload: {
+          key: 'builder',
+          name: 'Builder',
+          role: 'builder',
+          description: 'Builds scoped changes.',
+          tools: ['repo_read', 'repo_write'],
+          permissions: ['workspace.read'],
+          maxTurns: 42,
+          systemPrompt: 'You are a bounded builder.',
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.json().template).toMatchObject({
+        key: 'builder',
+        name: 'Builder',
+        role: 'builder',
+        locked: false,
+        tools: ['repo_read', 'repo_write'],
+        maxTurns: 42,
+      });
+
+      const listed = await app.inject({ method: 'GET', url: '/api/templates' });
+      expect(listed.json().templates.map((template: { key: string }) => template.key)).toContain(
+        'builder',
+      );
+
+      const updated = await app.inject({
+        method: 'PUT',
+        url: '/api/templates/builder',
+        payload: {
+          name: 'Builder Updated',
+          role: 'builder',
+          description: 'Builds updated changes.',
+          tools: ['repo_read'],
+          permissions: [],
+          maxTurns: 50,
+          systemPrompt: 'You are an updated builder.',
+        },
+      });
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json().template).toMatchObject({
+        key: 'builder',
+        name: 'Builder Updated',
+        maxTurns: 50,
+        systemPrompt: 'You are an updated builder.',
+      });
+      expect(updated.json().template.hash).not.toBe(created.json().template.hash);
+
+      const duplicate = await app.inject({
+        method: 'POST',
+        url: '/api/templates',
+        payload: {
+          key: 'builder',
+          name: 'Duplicate',
+          role: 'builder',
+          systemPrompt: 'Duplicate.',
+        },
+      });
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error.code).toBe('AGENT_TEMPLATE_EXISTS');
+
+      const plannerRole = await app.inject({
+        method: 'POST',
+        url: '/api/templates',
+        payload: {
+          key: 'planner-two',
+          name: 'Planner Two',
+          role: 'planner',
+          systemPrompt: 'Reserved.',
+        },
+      });
+      expect(plannerRole.statusCode).toBe(422);
+      expect(plannerRole.json().error.code).toBe('PLANNER_TEMPLATE_LOCKED');
+
+      const plannerEdit = await app.inject({
+        method: 'PUT',
+        url: '/api/templates/planner',
+        payload: {
+          name: 'Changed Planner',
+          role: 'planner',
+          systemPrompt: 'Changed.',
+        },
+      });
+      expect(plannerEdit.statusCode).toBe(409);
+      expect(plannerEdit.json().error.code).toBe('AGENT_TEMPLATE_LOCKED');
+
+      const missing = await app.inject({
+        method: 'PUT',
+        url: '/api/templates/missing-template',
+        payload: {
+          name: 'Missing',
+          role: 'worker',
+          systemPrompt: 'Missing.',
+        },
+      });
+      expect(missing.statusCode).toBe(404);
+      expect(missing.json().error.code).toBe('AGENT_TEMPLATE_NOT_FOUND');
+
+      const invalidKey = await app.inject({
+        method: 'POST',
+        url: '/api/templates',
+        payload: {
+          key: 'Bad Key',
+          name: 'Bad',
+          role: 'worker',
+          systemPrompt: 'Bad.',
+        },
+      });
+      expect(invalidKey.statusCode).toBe(400);
+      expect(invalidKey.json().error.code).toBe('INVALID_REQUEST');
+    } finally {
+      await rm(join(agentsDir, 'builder.md'), { force: true });
+    }
+  });
+
+  it('rejects one of two concurrent template creates for the same key', async () => {
+    const payload = {
+      key: 'race-template',
+      name: 'Race Template',
+      role: 'worker',
+      description: 'Concurrent create.',
+      tools: ['repo_read'],
+      permissions: [],
+      maxTurns: 40,
+      systemPrompt: 'Race carefully.',
+    };
+    try {
+      const responses = await Promise.all([
+        app.inject({ method: 'POST', url: '/api/templates', payload }),
+        app.inject({ method: 'POST', url: '/api/templates', payload }),
+      ]);
+      const statuses = responses.map((response) => response.statusCode).sort();
+      expect(statuses).toEqual([201, 409]);
+      const rejected = responses.find((response) => response.statusCode === 409);
+      expect(rejected?.json().error.code).toBe('AGENT_TEMPLATE_EXISTS');
+    } finally {
+      await rm(join(agentsDir, 'race-template.md'), { force: true });
+    }
+  });
 });

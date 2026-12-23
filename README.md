@@ -129,7 +129,12 @@ Implemented:
   - confirmed cleanup removes the preserved worktree and local task branch, including dirty/unmerged worktrees, while preserving integration/base/remote refs and recording evidence/events
   - `POST /api/runs/:id/integration/retry` explicitly reruns idempotent PR push/PR/merge finalization for a blocked integration and keeps visible errors when still blocked
   - the run UI renders preserved-worktree confirmation controls and a blocked-integration retry action
-- React UI for project intake, repository credential setup, roster setup, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
+- Agent template editing:
+  - `POST /api/templates` creates configurable Markdown templates with validation and atomic file writes
+  - `PUT /api/templates/:key` updates configurable templates; locked templates and the planner are inspect-only
+  - duplicate keys, planner-role writes, invalid keys, and invalid frontmatter are rejected with structured errors
+  - the UI renders an agent template editor with create/edit forms and inspect-only locked templates
+- React UI for project intake, repository credential setup, roster setup, agent template editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
@@ -139,7 +144,6 @@ Not implemented yet:
 - Planner tool-driven file inspection beyond the bounded snapshot
 - Run workspace cleanup and retention policy for workspaces and integration worktrees
 - Policy-gated push and merge integration
-- UI editing of agent templates
 - Editable communication topology
 - SSE/WebSocket event streaming
 - Automatic remediation tasks after a failed review; the run currently pauses for user action

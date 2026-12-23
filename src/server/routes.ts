@@ -7,6 +7,11 @@ import {
   isValidGitHubPatToken,
   repoAccessSchema,
 } from '../shared/repository';
+import {
+  agentTemplateInputSchema,
+  agentTemplateKeySchema,
+  createAgentTemplateSchema,
+} from '../shared/templates';
 import type { RunEvent, RunHistoryFilter } from '../shared/types';
 import { AppError, badRequest } from './errors';
 import type { PlannerService } from './services/planner-service';
@@ -37,6 +42,10 @@ const createRunSchema = z.object({
 
 const runIdParamsSchema = z.object({
   id: z.string().uuid(),
+});
+
+const templateKeyParamsSchema = z.object({
+  key: agentTemplateKeySchema,
 });
 
 const questionParamsSchema = z.object({
@@ -148,6 +157,18 @@ export async function registerApi(
   app.get('/templates', async () => ({
     templates: await service.listTemplates(),
   }));
+
+  app.post('/templates', async (request, reply) => {
+    const body = parse(createAgentTemplateSchema, request.body, 'agent template');
+    const template = await service.createTemplate(body);
+    return reply.code(201).send({ template });
+  });
+
+  app.put('/templates/:key', async (request) => {
+    const { key } = parse(templateKeyParamsSchema, request.params, 'template key');
+    const body = parse(agentTemplateInputSchema, request.body, 'agent template');
+    return { template: await service.updateTemplate(key, body) };
+  });
 
   app.get('/projects', async () => ({
     projects: service.listProjects(),

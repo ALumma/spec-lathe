@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { PlanContent } from '../shared/plan';
 import { isActiveRunStatus } from '../shared/status';
+import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
 import type {
   AgentTemplateSummary,
   CreateProjectInput,
@@ -12,6 +13,7 @@ import type {
   UpdateProjectRepositoryInput,
 } from '../shared/types';
 import { api, ApiRequestError } from './api';
+import { AgentTemplateEditor } from './components/AgentTemplateEditor';
 import { ProjectForm } from './components/ProjectForm';
 import { RepositoryCredentialPanel } from './components/RepositoryCredentialPanel';
 import { RosterBuilder } from './components/RosterBuilder';
@@ -189,6 +191,47 @@ export default function App() {
       setNotice('Project saved. Configure the roster, then create a run.');
     } catch (caught) {
       setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCreateTemplate = async (input: CreateAgentTemplateInput): Promise<boolean> => {
+    setBusy('template');
+    setError(null);
+    setNotice(null);
+    try {
+      const { template } = await api.createTemplate(input);
+      setTemplates((current) =>
+        [...current.filter((entry) => entry.key !== template.key), template].sort((left, right) =>
+          left.key.localeCompare(right.key),
+        ),
+      );
+      setCounts((current) => ({ ...current, [template.key]: current[template.key] ?? 0 }));
+      setNotice(`Agent template ${template.name} created.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleUpdateTemplate = async (key: string, input: AgentTemplateInput): Promise<boolean> => {
+    setBusy('template');
+    setError(null);
+    setNotice(null);
+    try {
+      const { template } = await api.updateTemplate(key, input);
+      setTemplates((current) =>
+        current.map((entry) => (entry.key === template.key ? template : entry)),
+      );
+      setNotice(`Agent template ${template.name} updated.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
     } finally {
       setBusy(null);
     }
@@ -835,6 +878,15 @@ export default function App() {
                 <p className="empty-state">Loading project…</p>
               )}
             </>
+          ) : null}
+
+          {!loading ? (
+            <AgentTemplateEditor
+              templates={templates}
+              busy={busy !== null}
+              onCreate={handleCreateTemplate}
+              onUpdate={handleUpdateTemplate}
+            />
           ) : null}
         </section>
       </main>
