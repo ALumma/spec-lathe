@@ -1,0 +1,125 @@
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import type { AgentTemplateSummary, RunConfigurationState } from '../../shared/types';
+import { RunConfigurationPanel } from './RunConfigurationPanel';
+
+const templates: AgentTemplateSummary[] = [
+  {
+    key: 'planner',
+    name: 'Planner',
+    role: 'planner',
+    description: 'Planner',
+    locked: true,
+    tools: [],
+    permissions: [],
+    maxTurns: 120,
+    hash: 'p'.repeat(64),
+    systemPrompt: 'Plan.',
+  },
+  {
+    key: 'worker',
+    name: 'Worker',
+    role: 'worker',
+    description: 'Worker',
+    locked: false,
+    tools: ['repo_read'],
+    permissions: [],
+    maxTurns: 80,
+    hash: 'w'.repeat(64),
+    systemPrompt: 'Work.',
+  },
+];
+
+function configuration(overrides: Partial<RunConfigurationState> = {}): RunConfigurationState {
+  return {
+    version: 1,
+    agentCounts: { worker: 1 },
+    appliedAgentCounts: { worker: 1 },
+    templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+    versions: [
+      {
+        version: 1,
+        reason: 'run_created',
+        agentCounts: { worker: 1 },
+        templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+        createdAt: '2026-12-21T00:00:00.000Z',
+      },
+    ],
+    canEdit: true,
+    ...overrides,
+  };
+}
+
+describe('RunConfigurationPanel', () => {
+  it('shows configuration versions and saves staged roster edits while stopped', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(
+      <RunConfigurationPanel
+        runStatus="stopped"
+        configuration={configuration()}
+        templates={templates}
+        busy={false}
+        onSave={onSave}
+      />,
+    );
+
+    expect(screen.getAllByText('v1').length).toBeGreaterThan(0);
+    expect(screen.getByText(/No pending configuration changes/)).toBeInTheDocument();
+    expect(screen.getByText('Configuration versions (1)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save configuration' })).toBeDisabled();
+
+    const workerInput = screen.getByLabelText('Worker instances');
+    await user.clear(workerInput);
+    await user.type(workerInput, '2');
+
+    expect(screen.getByRole('button', { name: 'Save configuration' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Save configuration' }));
+    expect(onSave).toHaveBeenCalledWith({ worker: 2 });
+  });
+
+  it('shows version history with disabled editing for active runs', () => {
+    render(
+      <RunConfigurationPanel
+        runStatus="executing"
+        configuration={configuration({ canEdit: false })}
+        templates={templates}
+        busy={false}
+        onSave={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Configuration versions (1)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Configuration is frozen while the run is executing/),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Worker instances')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Save configuration' })).not.toBeInTheDocument();
+  });
+
+  it('shows pending template changes and the next configuration version', () => {
+    render(
+      <RunConfigurationPanel
+        runStatus="stopped"
+        configuration={configuration({
+          appliedAgentCounts: { worker: 1 },
+        })}
+        templates={[
+          templates[0]!,
+          { ...templates[1]!, hash: 'n'.repeat(64), systemPrompt: 'Updated work.' },
+        ]}
+        busy={false}
+        onSave={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Template changes pending for worker/)).toHaveTextContent(
+      /applied when the run resumes/,
+    );
+    expect(
+      screen.getByText(/Pending configuration changes will be recorded as v2/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save configuration' })).toBeDisabled();
+  });
+});

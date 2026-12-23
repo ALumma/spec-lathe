@@ -134,7 +134,13 @@ Implemented:
   - `PUT /api/templates/:key` updates configurable templates; locked templates and the planner are inspect-only
   - duplicate keys, planner-role writes, invalid keys, and invalid frontmatter are rejected with structured errors
   - the UI renders an agent template editor with create/edit forms and inspect-only locked templates
-- React UI for project intake, repository credential setup, roster setup, agent template editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
+- Configuration versioning and stop/edit/resume migration:
+  - every run records versioned effective configuration snapshots in `run_config_versions` (effective templates, template hashes, instance counts, repository, inference settings)
+  - roster edits are staged with `PUT /api/runs/:id/configuration` only while draft/stopped; template edits are blocked while an active run exists
+  - starting/resuming the run applies pending template/roster edits as a new configuration version only after failure-prone workspace provisioning succeeds, preserves existing agent identities/histories for unchanged template slots, creates identities for new slots, retires removed instances, and records `run.configuration.versioned` events
+  - approved plans are revalidated against the active roster after migration and before execution; incompatible plans return to `plan_review` with validation issues
+  - the run UI shows configuration versions for every run status, pending template changes, a stopped/draft roster editor, and a read-only frozen configuration summary otherwise
+- React UI for project intake, repository credential setup, roster setup, agent template editing, run configuration editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
@@ -147,7 +153,6 @@ Not implemented yet:
 - Editable communication topology
 - SSE/WebSocket event streaming
 - Automatic remediation tasks after a failed review; the run currently pauses for user action
-- Stop/edit/resume migration semantics for changed rosters or templates
 - Tailscale deployment automation
 - Authentication or multi-user access
 - Secret redaction, because agent logs are not stored yet

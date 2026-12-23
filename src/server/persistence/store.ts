@@ -80,12 +80,31 @@ interface RunRow {
   approved_plan_version: number | null;
   design_approved_at: string | null;
   remediation_decision_json: string | null;
+  config_version: number;
   created_at: string;
   updated_at: string;
   started_at: string | null;
   stopped_at: string | null;
   completed_at: string | null;
   error: string | null;
+}
+
+interface RunConfigVersionRow {
+  id: number;
+  run_id: string;
+  version: number;
+  reason: string;
+  config_json: string;
+  created_at: string;
+}
+
+export interface StoredRunConfigVersion {
+  id: number;
+  runId: string;
+  version: number;
+  reason: string;
+  config: Record<string, unknown>;
+  createdAt: string;
 }
 
 interface RunAgentRow {
@@ -431,6 +450,21 @@ function mapProject(row: ProjectRow): Project {
 function repositoryFromConfig(configJson: string): RunRepositorySnapshot | null {
   const config = JSON.parse(configJson) as { repository?: RunRepositorySnapshot };
   return config.repository ?? null;
+}
+
+function mapRunConfigVersion(row: RunConfigVersionRow): StoredRunConfigVersion {
+  const config = JSON.parse(row.config_json) as unknown;
+  return {
+    id: row.id,
+    runId: row.run_id,
+    version: row.version,
+    reason: row.reason,
+    config:
+      typeof config === 'object' && config !== null && !Array.isArray(config)
+        ? (config as Record<string, unknown>)
+        : {},
+    createdAt: row.created_at,
+  };
 }
 
 function remediationDecisionFromJson(value: string | null): RemediationDecision | null {
@@ -958,6 +992,163 @@ export class Store {
     const run = this.getRun(input.id);
     if (!run) throw new Error('Run insert failed');
     return run;
+  }
+
+  getRunConfig(runId: string): Record<string, unknown> | null {
+    const row = this.db.prepare('SELECT config_json FROM runs WHERE id = ?').get(runId) as
+      { config_json: string } | undefined;
+    if (!row) return null;
+    const config = JSON.parse(row.config_json) as unknown;
+    return typeof config === 'object' && config !== null && !Array.isArray(config)
+      ? (config as Record<string, unknown>)
+      : {};
+  }
+
+  stageRunConfiguration(runId: string, agentCounts: Record<string, number>): Run {
+    const current = this.getRunConfig(runId);
+    if (!current) throw new Error(`Run not found while staging configuration: ${runId}`);
+    const timestamp = now();
+    this.db
+      .prepare('UPDATE runs SET config_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify({ ...current, agentCounts }), timestamp, runId);
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after configuration update');
+    return run;
+  }
+
+  createRunConfigVersion(input: {
+    runId: string;
+    version: number;
+    reason: string;
+    config: Record<string, unknown>;
+  }): StoredRunConfigVersion {
+    const result = this.db
+      .prepare(
+        `INSERT INTO run_config_versions (run_id, version, reason, config_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.version,
+        input.reason,
+        JSON.stringify(redactValue(input.config)),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM run_config_versions WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as RunConfigVersionRow | undefined;
+    if (!row) throw new Error('Run configuration version insert failed');
+    return mapRunConfigVersion(row);
+  }
+
+  listRunConfigVersions(runId: string): StoredRunConfigVersion[] {
+    const rows = this.db
+      .prepare('SELECT * FROM run_config_versions WHERE run_id = ? ORDER BY version ASC')
+      .all(runId) as RunConfigVersionRow[];
+    return rows.map(mapRunConfigVersion);
+  }
+
+  /**
+   * Atomically records a new effective configuration version, updates the
+   * run's current config snapshot, reconciles agent instances (preserving
+   * existing identities for matching template slots and retiring removed
+   * slots), and bumps non-metadata config state.
+   */
+  applyRunConfigurationVersion(input: {
+    runId: string;
+    version: number;
+    reason: string;
+    config: Record<string, unknown>;
+    desiredAgents: RunAgentSnapshot[];
+    retiredAgentIds: string[];
+  }): { run: Run; inserted: number; updated: number; retired: number } {
+    const timestamp = now();
+    const applied = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO run_config_versions (run_id, version, reason, config_json, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.runId,
+          input.version,
+          input.reason,
+          JSON.stringify(redactValue(input.config)),
+          timestamp,
+        );
+      this.db
+        .prepare(`UPDATE runs SET config_version = ?, config_json = ?, updated_at = ? WHERE id = ?`)
+        .run(input.version, JSON.stringify(input.config), timestamp, input.runId);
+
+      const findAgent = this.db.prepare('SELECT id FROM run_agents WHERE run_id = ? AND id = ?');
+      const updateAgent = this.db.prepare(
+        `UPDATE run_agents
+         SET template_key = ?, template_name = ?, display_name = ?, role = ?, ordinal = ?,
+             system_prompt = ?, tools_json = ?, permissions_json = ?, max_turns = ?,
+             config_hash = ?, source_path = ?, status = ?
+         WHERE run_id = ? AND id = ?`,
+      );
+      const insertAgent = this.db.prepare(
+        `INSERT INTO run_agents (
+          id, run_id, template_key, template_name, display_name, role, ordinal, system_prompt,
+          tools_json, permissions_json, max_turns, config_hash, source_path, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      let inserted = 0;
+      let updated = 0;
+      for (const agent of input.desiredAgents) {
+        if (findAgent.get(input.runId, agent.id)) {
+          updateAgent.run(
+            agent.templateKey,
+            agent.templateName,
+            agent.displayName,
+            agent.role,
+            agent.ordinal,
+            agent.systemPrompt,
+            JSON.stringify(agent.tools),
+            JSON.stringify(agent.permissions),
+            agent.maxTurns,
+            agent.configHash,
+            agent.sourcePath,
+            agent.status,
+            input.runId,
+            agent.id,
+          );
+          updated += 1;
+        } else {
+          insertAgent.run(
+            agent.id,
+            input.runId,
+            agent.templateKey,
+            agent.templateName,
+            agent.displayName,
+            agent.role,
+            agent.ordinal,
+            agent.systemPrompt,
+            JSON.stringify(agent.tools),
+            JSON.stringify(agent.permissions),
+            agent.maxTurns,
+            agent.configHash,
+            agent.sourcePath,
+            agent.status,
+            timestamp,
+          );
+          inserted += 1;
+        }
+      }
+      const retireAgent = this.db.prepare(
+        `UPDATE run_agents SET status = 'retired'
+         WHERE run_id = ? AND id = ? AND status <> 'retired'`,
+      );
+      let retired = 0;
+      for (const agentId of input.retiredAgentIds) {
+        retired += retireAgent.run(input.runId, agentId).changes;
+      }
+      return { inserted, updated, retired };
+    })();
+    const run = this.getRun(input.runId);
+    if (!run) throw new Error('Run not found after configuration version apply');
+    return { run, ...applied };
   }
 
   getRun(id: string): Run | null {

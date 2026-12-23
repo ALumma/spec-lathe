@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -662,13 +662,13 @@ describe('RunService repository credential gate', () => {
     service.submitPlan(runId, planWithQuestions());
     service.stopRun(runId);
 
-    const resumed = service.resumeRun(runId);
+    const resumed = await service.resumeRun(runId);
 
     expect(resumed.status).toBe('awaiting_answers');
 
     service.answerBlockingQuestion(runId, 'Q-1', 'SQLite');
     service.stopRun(runId);
-    expect(service.resumeRun(runId).status).toBe('plan_review');
+    expect((await service.resumeRun(runId)).status).toBe('plan_review');
   });
 
   it('uses the normal not-in-review error when awaiting_answers was already fully resolved', async () => {
@@ -789,7 +789,7 @@ describe('RunService repository credential gate', () => {
       kind: 'proceed_without_auto_merge',
       reason: null,
     });
-    expect(service.resumeRun(runId).status).toBe('approved');
+    expect((await service.resumeRun(runId)).status).toBe('approved');
   });
 
   it('does not revive a run stopped between the status read and the decision update', async () => {
@@ -1200,5 +1200,277 @@ describe('RunService repository credential gate', () => {
     expect(() => service.completeRun(runId, 'Accept')).toThrow(/completion event insert failed/);
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
     expect(store.getRun(runId)?.completedAt).toBeNull();
+  });
+
+  it('versions run configuration at creation and migrates stopped template and roster edits on resume', async () => {
+    const runId = await createApprovedRun(service);
+    await service.startExecution(runId);
+    const tasks = store.listRunTasks(runId);
+    const beforeAgents = store.listRunAgents(runId);
+    const planner = beforeAgents.find((agent) => agent.role === 'planner')!;
+    const worker = beforeAgents.find((agent) => agent.role === 'worker')!;
+    const reviewer = beforeAgents.find((agent) => agent.role === 'reviewer')!;
+    const session = store.startAgentSession({ agentId: worker.id, taskId: tasks[0]?.id ?? null });
+    service.stopRun(runId);
+
+    const before = service.getRunDetail(runId);
+    expect(before.configuration).toMatchObject({
+      version: 1,
+      canEdit: true,
+      agentCounts: { worker: 1, reviewer: 1 },
+      appliedAgentCounts: { worker: 1, reviewer: 1 },
+    });
+    expect(before.configuration.versions).toEqual([
+      expect.objectContaining({ version: 1, reason: 'run_created' }),
+    ]);
+
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    try {
+      const updatedTemplate = await service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Updated worker template',
+        tools: ['repo_read', 'repo_write', 'shell', 'tests_run', 'git_commit', 'agent_message'],
+        permissions: ['workspace.read', 'workspace.write'],
+        maxTurns: 99,
+        systemPrompt: 'Updated worker prompt.',
+      });
+      expect(updatedTemplate.hash).not.toBe(before.configuration.templateHashes.worker);
+
+      const staged = await service.updateRunConfiguration(runId, {
+        agentCounts: { worker: 2, reviewer: 2 },
+      });
+      expect(staged.configuration.version).toBe(1);
+      expect(staged.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 2 });
+      expect(staged.roster).toHaveLength(3);
+
+      const resumed = await service.resumeRun(runId);
+      expect(resumed.status).toBe('approved');
+      const after = service.getRunDetail(runId);
+      expect(after.configuration.version).toBe(2);
+      expect(after.configuration.versions.map((version) => version.reason)).toEqual([
+        'run_created',
+        'resume_migration',
+      ]);
+      expect(after.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 2 });
+      expect(after.roster).toHaveLength(5);
+
+      const workerOne = after.roster.find(
+        (agent) => agent.templateKey === 'worker' && agent.ordinal === 1,
+      )!;
+      const workerTwo = after.roster.find(
+        (agent) => agent.templateKey === 'worker' && agent.ordinal === 2,
+      )!;
+      const reviewerOne = after.roster.find(
+        (agent) => agent.templateKey === 'reviewer' && agent.ordinal === 1,
+      )!;
+      const reviewerTwo = after.roster.find(
+        (agent) => agent.templateKey === 'reviewer' && agent.ordinal === 2,
+      )!;
+      expect(workerOne.id).toBe(worker.id);
+      expect(workerTwo.id).not.toBe(worker.id);
+      expect(workerTwo.status).toBe('idle');
+      expect(reviewerOne.id).toBe(reviewer.id);
+      expect(reviewerTwo.id).not.toBe(reviewer.id);
+      expect(store.getRunAgentConfig(runId, worker.id)).toMatchObject({
+        maxTurns: 99,
+        systemPrompt: 'Updated worker prompt.',
+        status: 'idle',
+      });
+      expect(store.getRunAgentConfig(runId, planner.id)?.systemPrompt).toContain(
+        'You are the Planner in a test run.',
+      );
+      expect(after.roster.find((agent) => agent.id === planner.id)).toBeTruthy();
+      expect(store.getAgentSession(session.id)?.agentId).toBe(worker.id);
+      expect(
+        after.events.some(
+          (event) =>
+            event.type === 'run.configuration.versioned' &&
+            (event.payload as { version?: number }).version === 2,
+        ),
+      ).toBe(true);
+      expect(after.events.findLast((event) => event.type === 'run.resumed')?.payload).toMatchObject(
+        { configVersion: 2, configurationMigrated: true },
+      );
+    } finally {
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
+  });
+
+  it('rejects configuration edits while active and keeps active snapshots insulated from direct file edits', async () => {
+    const runId = await createPlanningRun();
+    const worker = service.getRunDetail(runId).roster.find((agent) => agent.role === 'worker')!;
+    await expect(
+      service.updateRunConfiguration(runId, { agentCounts: { worker: 2 } }),
+    ).rejects.toMatchObject({ code: 'RUN_CONFIGURATION_FROZEN' });
+    await expect(
+      service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Blocked edit.',
+      }),
+    ).rejects.toMatchObject({ code: 'ACTIVE_RUN_CONFIGURATION_FROZEN' });
+
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    const snapshotBeforeEdit = store.getRunAgentConfig(runId, worker.id)!;
+    try {
+      await writeFile(
+        workerPath,
+        originalWorkerRaw.replace('You are the Worker in a test run.', 'Edited directly on disk.'),
+        'utf8',
+      );
+      const detail = service.getRunDetail(runId);
+      const activeWorker = detail.roster.find((agent) => agent.id === worker.id)!;
+      expect(activeWorker.id).toBe(worker.id);
+      const snapshotAfterEdit = store.getRunAgentConfig(runId, worker.id)!;
+      expect(snapshotAfterEdit.systemPrompt).toBe(snapshotBeforeEdit.systemPrompt);
+      expect(snapshotAfterEdit.maxTurns).toBe(snapshotBeforeEdit.maxTurns);
+    } finally {
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
+  });
+
+  it('keeps the configuration version when resuming without effective changes', async () => {
+    const runId = await createPlanningRun();
+    service.stopRun(runId);
+
+    const resumed = await service.resumeRun(runId);
+
+    expect(resumed.status).toBe('planning');
+    const detail = service.getRunDetail(runId);
+    expect(detail.configuration.version).toBe(1);
+    expect(detail.configuration.versions).toHaveLength(1);
+    expect(detail.events.some((event) => event.type === 'run.configuration.versioned')).toBe(false);
+  });
+
+  it('applies draft configuration edits as a new version when the run starts', async () => {
+    const project = service.createProject({
+      name: 'Draft config project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+    const beforeIds = new Map(
+      store
+        .listRunAgents(created.run.id)
+        .map((agent) => [`${agent.templateKey}:${agent.ordinal}`, agent.id]),
+    );
+    await service.updateRunConfiguration(created.run.id, {
+      agentCounts: { worker: 1, reviewer: 2 },
+    });
+
+    await service.startRun(created.run.id);
+
+    const detail = service.getRunDetail(created.run.id);
+    expect(detail.configuration.version).toBe(2);
+    expect(detail.configuration.versions.map((version) => version.reason)).toEqual([
+      'run_created',
+      'start_migration',
+    ]);
+    expect(
+      detail.roster.find((agent) => agent.templateKey === 'worker' && agent.ordinal === 1)?.id,
+    ).toBe(beforeIds.get('worker:1'));
+    expect(
+      detail.roster.find((agent) => agent.templateKey === 'reviewer' && agent.ordinal === 1)?.id,
+    ).toBe(beforeIds.get('reviewer:1'));
+    expect(
+      detail.roster.find((agent) => agent.templateKey === 'reviewer' && agent.ordinal === 2)?.id,
+    ).not.toBe(beforeIds.get('reviewer:1'));
+  });
+
+  it('returns an approved run to plan review when resume migration makes the plan incompatible', async () => {
+    const runId = await createApprovedRun(service);
+    service.stopRun(runId);
+    await service.updateRunConfiguration(runId, {
+      agentCounts: { worker: 1, reviewer: 0 },
+    });
+
+    const resumed = await service.resumeRun(runId);
+
+    expect(resumed.status).toBe('plan_review');
+    const detail = service.getRunDetail(runId);
+    expect(detail.configuration.version).toBe(2);
+    expect(detail.roster.find((agent) => agent.role === 'reviewer')?.status).toBe('retired');
+    const revalidation = detail.events.findLast(
+      (event) => event.type === 'run.plan.revalidation_failed',
+    );
+    expect(revalidation?.payload).toMatchObject({
+      planVersion: 1,
+      nextStatus: 'plan_review',
+    });
+    expect(
+      (revalidation?.payload as { issues?: { code: string }[] }).issues?.map((issue) => issue.code),
+    ).toEqual(expect.arrayContaining(['NO_REVIEWER_AGENT', 'TASK_ROLE_UNAVAILABLE']));
+    expect(detail.events.findLast((event) => event.type === 'run.resumed')?.payload).toMatchObject({
+      status: 'plan_review',
+      configVersion: 2,
+    });
+    expect(() => service.approvePlan(runId)).toThrow(
+      expect.objectContaining({ code: 'PLAN_INVALID' }),
+    );
+  });
+
+  it('revalidates the approved plan against active agents before starting execution', async () => {
+    const runId = await createApprovedRun(service);
+    const reviewer = store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')!;
+    store.setRunAgentStatus(reviewer.id, 'retired');
+
+    await expect(service.startExecution(runId)).rejects.toMatchObject({
+      code: 'PLAN_INVALID',
+    });
+    expect(store.getRun(runId)?.status).toBe('approved');
+  });
+
+  it('does not persist configuration migration when workspace provisioning fails', async () => {
+    const provisioner = new FakeProvisioner();
+    const withWorkspace = new RunService(store, agentsDir, 8, provisioner);
+    const project = withWorkspace.createProject({
+      name: 'Failed provisioning project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await withWorkspace.createRun(project.id, { worker: 1, reviewer: 1 });
+    const runId = created.run.id;
+    await withWorkspace.updateRunConfiguration(runId, {
+      agentCounts: { worker: 1, reviewer: 0 },
+    });
+    provisioner.failure = new Error('clone failed');
+
+    await expect(withWorkspace.startRun(runId)).rejects.toThrow('clone failed');
+
+    expect(store.getRun(runId)?.status).toBe('draft');
+    expect(store.listRunConfigVersions(runId)).toEqual([
+      expect.objectContaining({ version: 1, reason: 'run_created' }),
+    ]);
+    expect(store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')?.status).not.toBe(
+      'retired',
+    );
+    expect(
+      store.listEvents(runId).some((event) => event.type === 'run.configuration.versioned'),
+    ).toBe(false);
+
+    provisioner.failure = null;
+    await withWorkspace.startRun(runId);
+    expect(store.getRun(runId)?.status).toBe('planning');
+    expect(store.listRunConfigVersions(runId).map((version) => version.reason)).toEqual([
+      'run_created',
+      'start_migration',
+    ]);
+    expect(store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')?.status).toBe(
+      'retired',
+    );
+    expect(
+      store.listEvents(runId).some((event) => event.type === 'run.configuration.versioned'),
+    ).toBe(true);
   });
 });
