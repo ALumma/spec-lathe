@@ -1185,8 +1185,8 @@ export class RunService {
       }
       this.assertNoOtherActiveRun(runId);
 
-      const migration = await this.applyEffectiveConfiguration(runId, 'start');
       const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
+      const migration = await this.applyEffectiveConfiguration(runId, 'start');
       const updated = this.store.startRun(runId);
       this.store.appendEvent({
         runId,
@@ -1513,11 +1513,19 @@ export class RunService {
       }
       this.assertNoOtherActiveRun(runId);
 
+      const migration = await this.applyEffectiveConfiguration(runId, 'resume');
+      const plan = this.store.getPlan(runId);
+      let planValidationIssues: PlanIssue[] = [];
       let nextStatus: RunStatus;
       if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
-        nextStatus = 'approved';
+        planValidationIssues = plan
+          ? validatePlanAgainstRoster(
+              plan,
+              this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
+            )
+          : [];
+        nextStatus = planValidationIssues.length > 0 ? 'plan_review' : 'approved';
       } else if (run.planVersion > 0) {
-        const plan = this.store.getPlan(runId);
         const hasUnresolved = plan
           ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
           : false;
@@ -1525,7 +1533,6 @@ export class RunService {
       } else {
         nextStatus = 'planning';
       }
-      const migration = await this.applyEffectiveConfiguration(runId, 'resume');
       const updated = this.store.resumeRun(runId, nextStatus);
       const invalidated = this.store.invalidatePendingWorktreeCleanupConfirmations(
         runId,
@@ -1541,6 +1548,17 @@ export class RunService {
           },
         });
       }
+      if (planValidationIssues.length > 0) {
+        this.store.appendEvent({
+          runId,
+          type: 'run.plan.revalidation_failed',
+          payload: {
+            planVersion: run.planVersion,
+            issues: planValidationIssues,
+            nextStatus,
+          },
+        });
+      }
       this.store.appendEvent({
         runId,
         type: 'run.resumed',
@@ -1548,6 +1566,7 @@ export class RunService {
           status: nextStatus,
           configVersion: migration.version,
           configurationMigrated: migration.migrated,
+          ...(planValidationIssues.length > 0 ? { planValidationIssues } : {}),
         },
       });
       return updated;
@@ -1577,6 +1596,17 @@ export class RunService {
           'BLOCKING_QUESTIONS_UNRESOLVED',
           'Answer or explicitly override blocking planner questions before execution',
           { questionIds: unresolved },
+        );
+      }
+      const rosterIssues = validatePlanAgainstRoster(
+        plan,
+        this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
+      );
+      if (rosterIssues.length > 0) {
+        throw unprocessable(
+          'PLAN_INVALID',
+          'The approved plan is incompatible with the configured roster',
+          { issues: rosterIssues },
         );
       }
 

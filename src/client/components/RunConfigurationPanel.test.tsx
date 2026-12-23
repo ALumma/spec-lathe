@@ -79,6 +79,25 @@ describe('RunConfigurationPanel', () => {
     expect(onSave).toHaveBeenCalledWith({ worker: 2 });
   });
 
+  it('shows version history with disabled editing for active runs', () => {
+    render(
+      <RunConfigurationPanel
+        runStatus="executing"
+        configuration={configuration({ canEdit: false })}
+        templates={templates}
+        busy={false}
+        onSave={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Configuration versions (1)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Configuration is frozen while the run is executing/),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Worker instances')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Save configuration' })).not.toBeInTheDocument();
+  });
+
   it('shows pending template changes and the next configuration version', () => {
     render(
       <RunConfigurationPanel

@@ -1239,10 +1239,10 @@ describe('RunService repository credential gate', () => {
       expect(updatedTemplate.hash).not.toBe(before.configuration.templateHashes.worker);
 
       const staged = await service.updateRunConfiguration(runId, {
-        agentCounts: { worker: 2, reviewer: 0 },
+        agentCounts: { worker: 2, reviewer: 2 },
       });
       expect(staged.configuration.version).toBe(1);
-      expect(staged.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 0 });
+      expect(staged.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 2 });
       expect(staged.roster).toHaveLength(3);
 
       const resumed = await service.resumeRun(runId);
@@ -1253,8 +1253,8 @@ describe('RunService repository credential gate', () => {
         'run_created',
         'resume_migration',
       ]);
-      expect(after.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 0 });
-      expect(after.roster).toHaveLength(4);
+      expect(after.configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 2 });
+      expect(after.roster).toHaveLength(5);
 
       const workerOne = after.roster.find(
         (agent) => agent.templateKey === 'worker' && agent.ordinal === 1,
@@ -1262,9 +1262,17 @@ describe('RunService repository credential gate', () => {
       const workerTwo = after.roster.find(
         (agent) => agent.templateKey === 'worker' && agent.ordinal === 2,
       )!;
+      const reviewerOne = after.roster.find(
+        (agent) => agent.templateKey === 'reviewer' && agent.ordinal === 1,
+      )!;
+      const reviewerTwo = after.roster.find(
+        (agent) => agent.templateKey === 'reviewer' && agent.ordinal === 2,
+      )!;
       expect(workerOne.id).toBe(worker.id);
       expect(workerTwo.id).not.toBe(worker.id);
       expect(workerTwo.status).toBe('idle');
+      expect(reviewerOne.id).toBe(reviewer.id);
+      expect(reviewerTwo.id).not.toBe(reviewer.id);
       expect(store.getRunAgentConfig(runId, worker.id)).toMatchObject({
         maxTurns: 99,
         systemPrompt: 'Updated worker prompt.',
@@ -1274,9 +1282,6 @@ describe('RunService repository credential gate', () => {
         'You are the Planner in a test run.',
       );
       expect(after.roster.find((agent) => agent.id === planner.id)).toBeTruthy();
-      expect(after.roster.find((agent) => agent.id === reviewer.id)).toMatchObject({
-        status: 'retired',
-      });
       expect(store.getAgentSession(session.id)?.agentId).toBe(worker.id);
       expect(
         after.events.some(
@@ -1379,5 +1384,93 @@ describe('RunService repository credential gate', () => {
     expect(
       detail.roster.find((agent) => agent.templateKey === 'reviewer' && agent.ordinal === 2)?.id,
     ).not.toBe(beforeIds.get('reviewer:1'));
+  });
+
+  it('returns an approved run to plan review when resume migration makes the plan incompatible', async () => {
+    const runId = await createApprovedRun(service);
+    service.stopRun(runId);
+    await service.updateRunConfiguration(runId, {
+      agentCounts: { worker: 1, reviewer: 0 },
+    });
+
+    const resumed = await service.resumeRun(runId);
+
+    expect(resumed.status).toBe('plan_review');
+    const detail = service.getRunDetail(runId);
+    expect(detail.configuration.version).toBe(2);
+    expect(detail.roster.find((agent) => agent.role === 'reviewer')?.status).toBe('retired');
+    const revalidation = detail.events.findLast(
+      (event) => event.type === 'run.plan.revalidation_failed',
+    );
+    expect(revalidation?.payload).toMatchObject({
+      planVersion: 1,
+      nextStatus: 'plan_review',
+    });
+    expect(
+      (revalidation?.payload as { issues?: { code: string }[] }).issues?.map((issue) => issue.code),
+    ).toEqual(expect.arrayContaining(['NO_REVIEWER_AGENT', 'TASK_ROLE_UNAVAILABLE']));
+    expect(detail.events.findLast((event) => event.type === 'run.resumed')?.payload).toMatchObject({
+      status: 'plan_review',
+      configVersion: 2,
+    });
+    expect(() => service.approvePlan(runId)).toThrow(
+      expect.objectContaining({ code: 'PLAN_INVALID' }),
+    );
+  });
+
+  it('revalidates the approved plan against active agents before starting execution', async () => {
+    const runId = await createApprovedRun(service);
+    const reviewer = store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')!;
+    store.setRunAgentStatus(reviewer.id, 'retired');
+
+    await expect(service.startExecution(runId)).rejects.toMatchObject({
+      code: 'PLAN_INVALID',
+    });
+    expect(store.getRun(runId)?.status).toBe('approved');
+  });
+
+  it('does not persist configuration migration when workspace provisioning fails', async () => {
+    const provisioner = new FakeProvisioner();
+    const withWorkspace = new RunService(store, agentsDir, 8, provisioner);
+    const project = withWorkspace.createProject({
+      name: 'Failed provisioning project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await withWorkspace.createRun(project.id, { worker: 1, reviewer: 1 });
+    const runId = created.run.id;
+    await withWorkspace.updateRunConfiguration(runId, {
+      agentCounts: { worker: 1, reviewer: 0 },
+    });
+    provisioner.failure = new Error('clone failed');
+
+    await expect(withWorkspace.startRun(runId)).rejects.toThrow('clone failed');
+
+    expect(store.getRun(runId)?.status).toBe('draft');
+    expect(store.listRunConfigVersions(runId)).toEqual([
+      expect.objectContaining({ version: 1, reason: 'run_created' }),
+    ]);
+    expect(store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')?.status).not.toBe(
+      'retired',
+    );
+    expect(
+      store.listEvents(runId).some((event) => event.type === 'run.configuration.versioned'),
+    ).toBe(false);
+
+    provisioner.failure = null;
+    await withWorkspace.startRun(runId);
+    expect(store.getRun(runId)?.status).toBe('planning');
+    expect(store.listRunConfigVersions(runId).map((version) => version.reason)).toEqual([
+      'run_created',
+      'start_migration',
+    ]);
+    expect(store.listRunAgents(runId).find((agent) => agent.role === 'reviewer')?.status).toBe(
+      'retired',
+    );
+    expect(
+      store.listEvents(runId).some((event) => event.type === 'run.configuration.versioned'),
+    ).toBe(true);
   });
 });

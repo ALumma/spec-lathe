@@ -205,15 +205,13 @@ export function RunWorkspace({
         </p>
       ) : null}
 
-      {detail.configuration.canEdit ? (
-        <RunConfigurationPanel
-          runStatus={run.status}
-          configuration={detail.configuration}
-          templates={templates}
-          busy={busy !== null}
-          onSave={onSaveConfiguration}
-        />
-      ) : null}
+      <RunConfigurationPanel
+        runStatus={run.status}
+        configuration={detail.configuration}
+        templates={templates}
+        busy={busy !== null}
+        onSave={onSaveConfiguration}
+      />
 
       <PlannerChat
         messages={messages}

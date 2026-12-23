@@ -52,51 +52,69 @@ export function RunConfigurationPanel({
         </div>
         <span className="count">v{configuration.version}</span>
       </div>
-      <p className="muted">
-        {runStatus === 'stopped'
-          ? 'Edit the roster while the run is stopped. Changes are recorded as a new configuration version when the run resumes.'
-          : 'Edit the roster before planning starts. Changes are recorded as a new configuration version when the run starts.'}
-      </p>
-      <p className="fine-print">
-        Existing agent identities and histories are preserved for unchanged template slots. Removed
-        instances are retired; new instances receive new identities.
-      </p>
-      {pendingTemplates.length > 0 ? (
-        <p className="notice notice--info">
-          Template changes pending for {pendingTemplates.map((template) => template.key).join(', ')}
-          . They will be applied when the run {runStatus === 'stopped' ? 'resumes' : 'starts'}.
-        </p>
-      ) : null}
-      {hasPendingChanges ? (
-        <p className="fine-print">
-          Pending configuration changes will be recorded as v{configuration.version + 1} on{' '}
-          {runStatus === 'stopped' ? 'resume' : 'start'}.
-        </p>
+      {configuration.canEdit ? (
+        <>
+          <p className="muted">
+            {runStatus === 'stopped'
+              ? 'Edit the roster while the run is stopped. Changes are recorded as a new configuration version when the run resumes.'
+              : 'Edit the roster before planning starts. Changes are recorded as a new configuration version when the run starts.'}
+          </p>
+          <p className="fine-print">
+            Existing agent identities and histories are preserved for unchanged template slots.
+            Removed instances are retired; new instances receive new identities.
+          </p>
+          {pendingTemplates.length > 0 ? (
+            <p className="notice notice--info">
+              Template changes pending for{' '}
+              {pendingTemplates.map((template) => template.key).join(', ')}. They will be applied
+              when the run {runStatus === 'stopped' ? 'resumes' : 'starts'}.
+            </p>
+          ) : null}
+          {hasPendingChanges ? (
+            <p className="fine-print">
+              Pending configuration changes will be recorded as v{configuration.version + 1} on{' '}
+              {runStatus === 'stopped' ? 'resume' : 'start'}.
+            </p>
+          ) : (
+            <p className="fine-print">No pending configuration changes.</p>
+          )}
+
+          <RosterBuilder
+            templates={templates}
+            counts={counts}
+            onChange={(key, count) => setCounts((current) => ({ ...current, [key]: count }))}
+            disabled={busy}
+          />
+
+          <div className="run-configuration__actions">
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={() => void onSave(counts)}
+              disabled={busy || !stagedCountsChanged}
+            >
+              {busy ? 'Saving…' : 'Save configuration'}
+            </button>
+            <span className="fine-print">
+              Saved roster changes are applied and versioned when the run{' '}
+              {runStatus === 'stopped' ? 'resumes' : 'starts'}.
+            </span>
+          </div>
+        </>
       ) : (
-        <p className="fine-print">No pending configuration changes.</p>
+        <>
+          <p className="muted">
+            Configuration is frozen while the run is {runStatus}. Version history remains available
+            for inspection; stop the run to edit the roster.
+          </p>
+          <RosterBuilder
+            templates={templates}
+            counts={configuration.appliedAgentCounts}
+            onChange={() => undefined}
+            disabled
+          />
+        </>
       )}
-
-      <RosterBuilder
-        templates={templates}
-        counts={counts}
-        onChange={(key, count) => setCounts((current) => ({ ...current, [key]: count }))}
-        disabled={busy}
-      />
-
-      <div className="run-configuration__actions">
-        <button
-          className="button button--primary"
-          type="button"
-          onClick={() => void onSave(counts)}
-          disabled={busy || !stagedCountsChanged}
-        >
-          {busy ? 'Saving…' : 'Save configuration'}
-        </button>
-        <span className="fine-print">
-          Saved roster changes are applied and versioned when the run{' '}
-          {runStatus === 'stopped' ? 'resumes' : 'starts'}.
-        </span>
-      </div>
 
       {configuration.versions.length > 0 ? (
         <details className="observability-details" open>
