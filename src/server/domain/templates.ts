@@ -1,9 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import matter from 'gray-matter';
 import { z } from 'zod';
 import type { AgentStatus } from '../../shared/status';
+import {
+  agentTemplateInputSchema,
+  createAgentTemplateSchema,
+  type AgentTemplateInput,
+  type CreateAgentTemplateInput,
+} from '../../shared/templates';
 import { AppError } from '../errors';
 
 const templateFrontmatterSchema = z.object({
@@ -162,6 +168,136 @@ export async function loadAgentTemplates(
   }
 
   return templates;
+}
+
+function templateIssues(error: z.ZodError): { path: string; message: string }[] {
+  return error.issues.map((issue) => ({
+    path: issue.path.map(String).join('.'),
+    message: issue.message,
+  }));
+}
+
+function parseTemplateInput<T>(schema: z.ZodType<T>, input: unknown): T {
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    throw new AppError(
+      422,
+      'AGENT_TEMPLATE_INVALID',
+      'Invalid agent template',
+      templateIssues(parsed.error),
+    );
+  }
+  return parsed.data;
+}
+
+function assertConfigurableRole(role: string): void {
+  if (role === 'planner') {
+    throw new AppError(
+      422,
+      'PLANNER_TEMPLATE_LOCKED',
+      'The planner role is reserved for the locked planner template',
+    );
+  }
+}
+
+function assertEditableTemplate(template: AgentTemplate): void {
+  if (template.role === 'planner' || template.locked) {
+    throw new AppError(
+      409,
+      'AGENT_TEMPLATE_LOCKED',
+      template.role === 'planner'
+        ? 'The planner template is locked and cannot be edited'
+        : `Agent template ${template.key} is locked and cannot be edited`,
+      { key: template.key },
+    );
+  }
+}
+
+function normalizeTemplateInput(input: AgentTemplateInput): AgentTemplateInput {
+  return {
+    name: input.name.trim(),
+    role: input.role.trim(),
+    description: input.description.trim(),
+    tools: [...new Set(input.tools.map((tool) => tool.trim()).filter(Boolean))],
+    permissions: [
+      ...new Set(input.permissions.map((permission) => permission.trim()).filter(Boolean)),
+    ],
+    maxTurns: input.maxTurns,
+    systemPrompt: input.systemPrompt.trim(),
+  };
+}
+
+function serializeAgentTemplate(input: AgentTemplateInput & { key: string }): string {
+  return matter.stringify(`${input.systemPrompt.trim()}\n`, {
+    key: input.key,
+    name: input.name,
+    role: input.role,
+    description: input.description,
+    locked: false,
+    tools: input.tools,
+    permissions: input.permissions,
+    maxTurns: input.maxTurns,
+  });
+}
+
+async function writeTemplateAtomically(
+  agentsDir: string,
+  targetPath: string,
+  raw: string,
+): Promise<void> {
+  await mkdir(agentsDir, { recursive: true });
+  const tempPath = join(agentsDir, `.template-${randomUUID()}.tmp`);
+  try {
+    await writeFile(tempPath, raw, 'utf8');
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function createAgentTemplate(
+  agentsDir: string,
+  input: CreateAgentTemplateInput,
+): Promise<AgentTemplate> {
+  const parsed = parseTemplateInput(createAgentTemplateSchema, input);
+  assertConfigurableRole(parsed.role);
+  const existing = await loadAgentTemplates(agentsDir);
+  if (existing.some((template) => template.key === parsed.key)) {
+    throw new AppError(409, 'AGENT_TEMPLATE_EXISTS', `Agent template ${parsed.key} already exists`);
+  }
+  const normalized = normalizeTemplateInput(parsed);
+  const targetPath = join(agentsDir, `${parsed.key}.md`);
+  const raw = serializeAgentTemplate({ ...normalized, key: parsed.key });
+  parseAgentTemplate(raw, targetPath);
+  await writeTemplateAtomically(agentsDir, targetPath, raw);
+  const templates = await loadAgentTemplates(agentsDir);
+  const created = templates.find((template) => template.key === parsed.key);
+  if (!created) throw new Error(`Agent template ${parsed.key} was not found after create`);
+  return created;
+}
+
+export async function updateAgentTemplate(
+  agentsDir: string,
+  key: string,
+  input: AgentTemplateInput,
+): Promise<AgentTemplate> {
+  const parsed = parseTemplateInput(agentTemplateInputSchema, input);
+  const existing = await loadAgentTemplates(agentsDir);
+  const current = existing.find((template) => template.key === key);
+  if (!current) {
+    throw new AppError(404, 'AGENT_TEMPLATE_NOT_FOUND', `Agent template not found: ${key}`);
+  }
+  assertEditableTemplate(current);
+  assertConfigurableRole(parsed.role);
+  const normalized = normalizeTemplateInput(parsed);
+  const raw = serializeAgentTemplate({ ...normalized, key: current.key });
+  parseAgentTemplate(raw, current.sourcePath);
+  await writeTemplateAtomically(agentsDir, current.sourcePath, raw);
+  const templates = await loadAgentTemplates(agentsDir);
+  const updated = templates.find((template) => template.key === key);
+  if (!updated) throw new Error(`Agent template ${key} was not found after update`);
+  return updated;
 }
 
 export function buildRoster(

@@ -1,9 +1,15 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AppError } from '../errors';
-import { buildRoster, loadAgentTemplates, parseAgentTemplate } from './templates';
+import {
+  buildRoster,
+  createAgentTemplate,
+  loadAgentTemplates,
+  parseAgentTemplate,
+  updateAgentTemplate,
+} from './templates';
 
 function templateMarkdown(options: {
   key: string;
@@ -31,13 +37,26 @@ ${options.body ?? 'You are a test agent.'}
 
 describe('agent templates', () => {
   let agentsDir: string;
+  let editingDir: string;
   let missingPlannerDir: string;
   let unlockedPlannerDir: string;
 
   beforeAll(async () => {
     agentsDir = await mkdtemp(join(tmpdir(), 'spec-lathe-agents-'));
+    editingDir = await mkdtemp(join(tmpdir(), 'spec-lathe-editing-'));
     missingPlannerDir = await mkdtemp(join(tmpdir(), 'spec-lathe-no-planner-'));
     unlockedPlannerDir = await mkdtemp(join(tmpdir(), 'spec-lathe-unlocked-planner-'));
+
+    await Promise.all([
+      writeFile(
+        join(editingDir, 'planner.md'),
+        templateMarkdown({ key: 'planner', name: 'Planner', role: 'planner', locked: true }),
+      ),
+      writeFile(
+        join(editingDir, 'worker.md'),
+        templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+      ),
+    ]);
 
     await Promise.all([
       writeFile(
@@ -75,6 +94,7 @@ describe('agent templates', () => {
   afterAll(async () => {
     await Promise.all([
       rm(agentsDir, { recursive: true, force: true }),
+      rm(editingDir, { recursive: true, force: true }),
       rm(missingPlannerDir, { recursive: true, force: true }),
       rm(unlockedPlannerDir, { recursive: true, force: true }),
     ]);
@@ -144,5 +164,122 @@ describe('agent templates', () => {
     expect(() =>
       parseAgentTemplate('---\nkey: empty\nname: Empty\nrole: worker\n---\n', '/tmp/empty.md'),
     ).toThrow(AppError);
+  });
+
+  it('creates and updates configurable templates atomically on disk', async () => {
+    const created = await createAgentTemplate(editingDir, {
+      key: 'builder',
+      name: 'Builder',
+      role: 'builder',
+      description: 'Builds bounded changes.',
+      tools: ['repo_read', 'repo_write', 'repo_read'],
+      permissions: ['workspace.read'],
+      maxTurns: 35,
+      systemPrompt: 'You are a careful builder.',
+    });
+
+    expect(created).toMatchObject({
+      key: 'builder',
+      name: 'Builder',
+      role: 'builder',
+      locked: false,
+      tools: ['repo_read', 'repo_write'],
+      permissions: ['workspace.read'],
+      maxTurns: 35,
+      systemPrompt: 'You are a careful builder.',
+    });
+    const raw = await readFile(join(editingDir, 'builder.md'), 'utf8');
+    expect(raw).toContain('key: builder');
+    expect(raw).toContain('You are a careful builder.');
+    expect((await loadAgentTemplates(editingDir)).map((entry) => entry.key)).toContain('builder');
+
+    const updated = await updateAgentTemplate(editingDir, 'builder', {
+      name: 'Senior Builder',
+      role: 'builder',
+      description: 'Builds careful changes.',
+      tools: ['repo_read'],
+      permissions: ['workspace.read', 'workspace.write'],
+      maxTurns: 45,
+      systemPrompt: 'You are a senior builder.',
+    });
+
+    expect(updated.hash).not.toBe(created.hash);
+    expect(updated).toMatchObject({
+      key: 'builder',
+      name: 'Senior Builder',
+      description: 'Builds careful changes.',
+      tools: ['repo_read'],
+      permissions: ['workspace.read', 'workspace.write'],
+      maxTurns: 45,
+      systemPrompt: 'You are a senior builder.',
+    });
+    expect(await readFile(join(editingDir, 'builder.md'), 'utf8')).toContain(
+      'You are a senior builder.',
+    );
+  });
+
+  it('rejects duplicate keys, planner-role writes, locked templates, and missing updates', async () => {
+    await expect(
+      createAgentTemplate(editingDir, {
+        key: 'worker',
+        name: 'Duplicate worker',
+        role: 'worker',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Duplicate.',
+      }),
+    ).rejects.toMatchObject({ code: 'AGENT_TEMPLATE_EXISTS' });
+
+    await expect(
+      createAgentTemplate(editingDir, {
+        key: 'planner-two',
+        name: 'Planner two',
+        role: 'planner',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Nope.',
+      }),
+    ).rejects.toMatchObject({ code: 'PLANNER_TEMPLATE_LOCKED' });
+
+    await expect(
+      updateAgentTemplate(editingDir, 'planner', {
+        name: 'Changed planner',
+        role: 'planner',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Nope.',
+      }),
+    ).rejects.toMatchObject({ code: 'AGENT_TEMPLATE_LOCKED' });
+
+    await expect(
+      updateAgentTemplate(editingDir, 'missing', {
+        name: 'Missing',
+        role: 'worker',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Nope.',
+      }),
+    ).rejects.toMatchObject({ code: 'AGENT_TEMPLATE_NOT_FOUND' });
+
+    await expect(
+      createAgentTemplate(editingDir, {
+        key: 'Bad Key',
+        name: 'Bad',
+        role: 'worker',
+        description: '',
+        tools: [],
+        permissions: [],
+        maxTurns: 40,
+        systemPrompt: 'Nope.',
+      }),
+    ).rejects.toMatchObject({ code: 'AGENT_TEMPLATE_INVALID' });
   });
 });

@@ -1,4 +1,5 @@
 import type { PlanContent } from '../shared/plan';
+import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
 import type {
   AgentTemplateSummary,
   ApiErrorBody,
@@ -70,6 +71,23 @@ export const api = {
 
   listTemplates(): Promise<{ templates: AgentTemplateSummary[] }> {
     return request('/templates');
+  },
+
+  createTemplate(input: CreateAgentTemplateInput): Promise<{ template: AgentTemplateSummary }> {
+    return request('/templates', {
+      method: 'POST',
+      body: jsonBody(input),
+    });
+  },
+
+  updateTemplate(
+    key: string,
+    input: AgentTemplateInput,
+  ): Promise<{ template: AgentTemplateSummary }> {
+    return request(`/templates/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      body: jsonBody(input),
+    });
   },
 
   listProjects(): Promise<{ projects: Project[] }> {
