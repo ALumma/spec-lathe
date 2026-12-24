@@ -517,38 +517,47 @@ describe('AgentRuntime', () => {
     expect(JSON.stringify(inference.requests)).not.toContain(secret);
   });
 
-  it('fails shell commands before running them when a secret file is missing', async () => {
+  it('fails the task before running tools when a secret file is missing', async () => {
     const { run, task, runtime } = await createRun();
     store.upsertEnvironmentSecret({
       name: 'MISSING_TOKEN',
       vmPath: join(root, 'missing-secret'),
     });
 
-    inference.responses.push(
-      response([{ name: 'shell', args: { command: 'printf ran' } }]),
-      response([
-        {
-          name: 'task_complete',
-          args: {
-            summary: 'Reported missing secret.',
-            acceptanceCriteria: [
-              { criterion: 'The project can be fetched', evidence: 'Observed guard failure.' },
-            ],
-            tests: [],
-            unresolvedIssues: [],
-          },
-        },
-      ]),
-    );
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+    });
+    expect(store.listToolCalls(run.id)).toEqual([]);
+    expect(store.listTerminalCommands(run.id)).toEqual([]);
+    expect(inference.requests).toHaveLength(0);
+  });
 
-    await runtime.runTask(run.id, task.id);
+  it('blocks tool execution when secret hydration fails transiently', async () => {
+    const { run, task, runtime } = await createRun();
+    const secretPath = join(root, 'transient-secret');
+    await writeFile(secretPath, '12345678');
+    store.upsertEnvironmentSecret({ name: 'TRANSIENT_TOKEN', vmPath: secretPath });
+    const originalRun = vm.run.bind(vm);
+    let hydrateAttempts = 0;
+    vm.run = async (command, options) => {
+      if (
+        command.startsWith('cat -- ') &&
+        command.includes('transient-secret') &&
+        hydrateAttempts === 0
+      ) {
+        hydrateAttempts += 1;
+        throw new Error('ssh timeout');
+      }
+      return originalRun(command, options);
+    };
 
-    const toolCalls = store.listToolCalls(run.id);
-    expect(toolCalls[0]).toMatchObject({ ok: false, exitCode: 1 });
-    expect(toolCalls[0]?.error).toContain(
-      'Spec Lathe secret MISSING_TOKEN is missing or unreadable',
-    );
-    expect(toolCalls[0]?.output ?? '').not.toContain('ran');
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+    });
+    expect(hydrateAttempts).toBe(1);
+    expect(store.listToolCalls(run.id)).toEqual([]);
+    expect(store.listTerminalCommands(run.id)).toEqual([]);
+    expect(inference.requests).toHaveLength(0);
   });
 
   it('uses the applied run environment snapshot instead of live edits', async () => {

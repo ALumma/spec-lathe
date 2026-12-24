@@ -145,16 +145,27 @@ export async function hydrateEnvironmentSecrets(
 ): Promise<void> {
   for (const secret of environment.secrets) {
     if (!isValidEnvironmentVariableName(secret.name)) continue;
+    let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
     try {
-      const result = await vm.run(`cat -- ${shellQuote(secret.vmPath)}`, {
+      result = await vm.run(`cat -- ${shellQuote(secret.vmPath)}`, {
         timeoutMs: SECRET_HYDRATE_TIMEOUT_MS,
       });
-      if (result.exitCode === 0 && result.stdout.length > 0) {
-        registerSecretValue(result.stdout);
-      }
-    } catch {
-      // Missing or unreadable secret files are reported by the command guard.
+    } catch (error) {
+      throw new AppError(
+        502,
+        'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+        `Could not read secret ${secret.name} from the VM for redaction: ${errorMessage(error)}`,
+      );
     }
+    if (result.exitCode !== 0 || result.stdout.length === 0) {
+      throw new AppError(
+        502,
+        'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+        `Could not read secret ${secret.name} from the VM for redaction`,
+        redactValue({ exitCode: result.exitCode, stderr: result.stderr }),
+      );
+    }
+    registerSecretValue(result.stdout);
   }
 }
 
@@ -296,11 +307,18 @@ export class EnvironmentConfigService {
       }
       const vm = this.requireSecretVm();
       const backupPath = `${secret.vmPath}.delete-${randomUUID()}`;
-      let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
+      const stageScript = [
+        'set -e',
+        `if [ -e ${shellQuote(secret.vmPath)} ]; then`,
+        `  mv -- ${shellQuote(secret.vmPath)} ${shellQuote(backupPath)}`,
+        '  echo SECRET_MOVED',
+        'else',
+        '  echo SECRET_ABSENT',
+        'fi',
+      ].join('\n');
+      let stage: Awaited<ReturnType<VmCommandExecutor['run']>>;
       try {
-        result = await vm.run(`mv -- ${shellQuote(secret.vmPath)} ${shellQuote(backupPath)}`, {
-          timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
-        });
+        stage = await vm.run(stageScript, { timeoutMs: SECRET_COMMAND_TIMEOUT_MS });
       } catch (error) {
         throw new AppError(
           502,
@@ -308,33 +326,88 @@ export class EnvironmentConfigService {
           `Could not remove the secret from the VM: ${errorMessage(error)}`,
         );
       }
-      if (result.exitCode !== 0) {
+      if (
+        stage.exitCode !== 0 ||
+        (!stage.stdout.includes('SECRET_MOVED') && !stage.stdout.includes('SECRET_ABSENT'))
+      ) {
         throw new AppError(
           502,
           'ENVIRONMENT_SECRET_DELETE_FAILED',
           'Could not remove the secret from the VM',
           redactValue({
-            exitCode: result.exitCode,
-            stdout: result.stdout,
-            stderr: result.stderr,
+            exitCode: stage.exitCode,
+            stdout: stage.stdout,
+            stderr: stage.stderr,
           }),
         );
       }
+      const moved = stage.stdout.includes('SECRET_MOVED');
 
       if (this.options.store.findActiveRun()) {
-        await vm
-          .run(`mv -- ${shellQuote(backupPath)} ${shellQuote(secret.vmPath)}`, {
-            timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
-          })
-          .catch(() => undefined);
+        if (moved) {
+          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
+        }
         this.assertEditable();
       }
+
+      if (moved) {
+        let cleanup: Awaited<ReturnType<VmCommandExecutor['run']>>;
+        try {
+          cleanup = await vm.run(`rm -f -- ${shellQuote(backupPath)}`, {
+            timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
+          });
+        } catch (error) {
+          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
+          throw new AppError(
+            502,
+            'ENVIRONMENT_SECRET_DELETE_FAILED',
+            `Could not remove the secret from the VM: ${errorMessage(error)}`,
+          );
+        }
+        if (cleanup.exitCode !== 0) {
+          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
+          throw new AppError(
+            502,
+            'ENVIRONMENT_SECRET_DELETE_FAILED',
+            'Could not remove the secret from the VM',
+            redactValue({
+              exitCode: cleanup.exitCode,
+              stderr: cleanup.stderr,
+            }),
+          );
+        }
+      }
+
       this.options.store.deleteEnvironmentSecret(normalized);
-      await vm
-        .run(`rm -f -- ${shellQuote(backupPath)}`, { timeoutMs: SECRET_COMMAND_TIMEOUT_MS })
-        .catch(() => undefined);
       return this.getState();
     });
+  }
+
+  private async restoreSecretBackup(
+    vm: VmCommandExecutor,
+    backupPath: string,
+    originalPath: string,
+  ): Promise<void> {
+    let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
+    try {
+      result = await vm.run(`mv -- ${shellQuote(backupPath)} ${shellQuote(originalPath)}`, {
+        timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
+      });
+    } catch (error) {
+      throw new AppError(
+        502,
+        'ENVIRONMENT_SECRET_DELETE_FAILED',
+        `Could not restore the secret after delete failure: ${errorMessage(error)}`,
+      );
+    }
+    if (result.exitCode !== 0) {
+      throw new AppError(
+        502,
+        'ENVIRONMENT_SECRET_DELETE_FAILED',
+        'Could not restore the secret after delete failure',
+        redactValue({ exitCode: result.exitCode, stderr: result.stderr }),
+      );
+    }
   }
 
   async startVm(): Promise<EnvironmentState> {

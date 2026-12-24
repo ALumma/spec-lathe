@@ -13,6 +13,23 @@ import { ExecutionScheduler } from './execution-scheduler';
 import { RunService, type ExecutionStarter, type RunWorktreeProvisioner } from './run-service';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 
+const templateWriteHooks = vi.hoisted(() => ({
+  gate: null as Promise<void> | null,
+  reached: null as (() => void) | null,
+}));
+
+vi.mock('../domain/templates', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../domain/templates')>();
+  return {
+    ...actual,
+    updateAgentTemplate: async (...args: Parameters<typeof actual.updateAgentTemplate>) => {
+      templateWriteHooks.reached?.();
+      if (templateWriteHooks.gate) await templateWriteHooks.gate;
+      return actual.updateAgentTemplate(...args);
+    },
+  };
+});
+
 function templateMarkdown(options: {
   key: string;
   name: string;
@@ -1722,5 +1739,118 @@ describe('RunService repository credential gate', () => {
     ).toBe(true);
     expect(calls.map((call) => call.input)).toEqual(['value-one-123', 'value-two-456']);
     expect(store.listEnvironmentSecrets()).toHaveLength(1);
+  });
+
+  it('keeps configuration versions stable when template text contains redactable assignments', async () => {
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    try {
+      await service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Worker with api_key = example-test-value',
+        tools: ['shell'],
+        permissions: ['workspace.read'],
+        maxTurns: 30,
+        systemPrompt: 'Follow instructions.\napi_key = example-test-value',
+      });
+      const project = service.createProject({
+        name: 'Redacted template snapshot project',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+      const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+      const runId = created.run.id;
+      const stored = store.getRunConfig(runId)!;
+      expect(JSON.stringify(stored)).not.toContain('example-test-value');
+      expect(
+        (stored.templates as Record<string, { systemPrompt: string }>).worker?.systemPrompt,
+      ).toContain('[redacted]');
+
+      await service.startRun(runId);
+      expect(service.getRunDetail(runId).configuration.version).toBe(1);
+      service.stopRun(runId);
+      await service.resumeRun(runId);
+
+      const detail = service.getRunDetail(runId);
+      expect(detail.configuration.version).toBe(1);
+      expect(detail.configuration.versions).toHaveLength(1);
+      expect(
+        detail.events.filter((event) => event.type === 'run.configuration.versioned'),
+      ).toHaveLength(0);
+    } finally {
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
+  });
+
+  it('serializes template updates with start-run through the shared configuration lock', async () => {
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      reachedResolve = resolve;
+    });
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseWrite();
+    };
+    templateWriteHooks.gate = gate;
+    templateWriteHooks.reached = reachedResolve;
+    let updatePromise: Promise<unknown> | null = null;
+    try {
+      const project = service.createProject({
+        name: 'Concurrent template project',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+      const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+
+      updatePromise = service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Updated while draft.',
+        tools: ['shell'],
+        permissions: ['workspace.read'],
+        maxTurns: 30,
+        systemPrompt: 'Updated while draft.',
+      });
+      await reached;
+
+      let startFinished = false;
+      const startPromise = service.startRun(created.run.id).then((run) => {
+        startFinished = true;
+        return run;
+      });
+      await Promise.resolve();
+      expect(startFinished).toBe(false);
+      expect(store.getRun(created.run.id)?.status).toBe('draft');
+
+      release();
+      await updatePromise;
+      const startedRun = await startPromise;
+      expect(startedRun.status).toBe('planning');
+      const detail = service.getRunDetail(created.run.id);
+      expect(detail.configuration.version).toBe(2);
+      const worker = detail.roster.find((agent) => agent.templateKey === 'worker')!;
+      expect(store.getRunAgentConfig(created.run.id, worker.id)?.systemPrompt).toContain(
+        'Updated while draft.',
+      );
+    } finally {
+      release();
+      await updatePromise?.catch(() => undefined);
+      templateWriteHooks.gate = null;
+      templateWriteHooks.reached = null;
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
   });
 });

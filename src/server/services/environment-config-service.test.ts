@@ -47,7 +47,11 @@ class FakeVmExecutor implements VmCommandExecutor {
       return { stdout: '', stderr: 'command failed', exitCode: this.exitCode };
     }
     return {
-      stdout: command.includes('SECRET_STORED') ? 'SECRET_STORED\n' : '',
+      stdout: command.includes('SECRET_STORED')
+        ? 'SECRET_STORED\n'
+        : command.includes('SECRET_MOVED')
+          ? 'SECRET_MOVED\n'
+          : '',
       stderr: '',
       exitCode: 0,
     };
@@ -165,6 +169,66 @@ describe('EnvironmentConfigService', () => {
           command.includes('/Users/admin/spec-lathe/.spec-lathe/secrets/DEPLOY_TOKEN'),
       ),
     ).toBe(true);
+  });
+
+  it('deletes metadata when the VM secret file is already missing', async () => {
+    const store = createStore();
+    const vmPath = '/Users/admin/spec-lathe/.spec-lathe/secrets/MISSING_TOKEN';
+    store.upsertEnvironmentSecret({ name: 'MISSING_TOKEN', vmPath });
+    const calls: string[] = [];
+    const vm: VmCommandExecutor = {
+      async run(command) {
+        calls.push(command);
+        return command.includes('SECRET_ABSENT')
+          ? { stdout: 'SECRET_ABSENT\n', stderr: '', exitCode: 0 }
+          : { stdout: '', stderr: '', exitCode: 0 };
+      },
+    };
+    const service = new EnvironmentConfigService({
+      store,
+      vm,
+      workspaceRoot: '/Users/admin/spec-lathe',
+    });
+
+    const state = await service.deleteSecret('MISSING_TOKEN');
+
+    expect(state.secrets).toEqual([]);
+    expect(store.listEnvironmentSecrets()).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('[ -e ');
+  });
+
+  it('surfaces backup cleanup failure and restores the secret instead of reporting deletion', async () => {
+    const store = createStore();
+    const vmPath = '/Users/admin/spec-lathe/.spec-lathe/secrets/CLEANUP_TOKEN';
+    store.upsertEnvironmentSecret({ name: 'CLEANUP_TOKEN', vmPath });
+    const calls: string[] = [];
+    const vm: VmCommandExecutor = {
+      async run(command) {
+        calls.push(command);
+        if (command.startsWith('set -e')) {
+          return { stdout: 'SECRET_MOVED\n', stderr: '', exitCode: 0 };
+        }
+        if (command.startsWith('rm -f --')) {
+          return { stdout: '', stderr: 'permission denied', exitCode: 1 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      },
+    };
+    const service = new EnvironmentConfigService({
+      store,
+      vm,
+      workspaceRoot: '/Users/admin/spec-lathe',
+    });
+
+    await expect(service.deleteSecret('CLEANUP_TOKEN')).rejects.toMatchObject({
+      code: 'ENVIRONMENT_SECRET_DELETE_FAILED',
+    });
+    expect(store.listEnvironmentSecrets()).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toMatch(/^rm -f -- /);
+    expect(calls[2]).toMatch(/^mv -- .*\.delete-/);
+    expect(calls[2]).toContain(vmPath);
   });
 
   it('rejects secret storage without a configured VM or when the VM write fails', async () => {

@@ -47,6 +47,7 @@ import {
 } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
+import { redactRunConfigurationValue } from '../redaction';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
 import { ConfigurationLock, defaultConfigurationLock } from './configuration-lock';
 import type { RunFinalizer } from './run-finalization-service';
@@ -283,15 +284,19 @@ export class RunService {
   }
 
   async createTemplate(input: CreateAgentTemplateInput): Promise<AgentTemplateSummary> {
-    this.assertTemplateEditingAllowed();
-    const template = await createAgentTemplate(this.agentsDir, input);
-    return toAgentTemplateSummary(template);
+    return this.configurationLock.runExclusive(async () => {
+      this.assertTemplateEditingAllowed();
+      const template = await createAgentTemplate(this.agentsDir, input);
+      return toAgentTemplateSummary(template);
+    });
   }
 
   async updateTemplate(key: string, input: AgentTemplateInput): Promise<AgentTemplateSummary> {
-    this.assertTemplateEditingAllowed();
-    const template = await updateAgentTemplate(this.agentsDir, key, input);
-    return toAgentTemplateSummary(template);
+    return this.configurationLock.runExclusive(async () => {
+      this.assertTemplateEditingAllowed();
+      const template = await updateAgentTemplate(this.agentsDir, key, input);
+      return toAgentTemplateSummary(template);
+    });
   }
 
   createProject(input: CreateProjectInput): Project {
@@ -418,14 +423,16 @@ export class RunService {
       repoAccess: project.repoAccess,
       credentialRef: project.credentialRef,
     };
-    const config = buildRunConfigurationSnapshot({
-      maxAgents: this.maxAgents,
-      templates,
-      agentCounts,
-      inference: 'standard',
-      repository,
-      environment: buildEnvironmentSnapshot(this.store),
-    });
+    const config = redactRunConfigurationValue(
+      buildRunConfigurationSnapshot({
+        maxAgents: this.maxAgents,
+        templates,
+        agentCounts,
+        inference: 'standard',
+        repository,
+        environment: buildEnvironmentSnapshot(this.store),
+      }),
+    );
 
     const run = this.store.createRunWithAgents({
       id: runId,
@@ -564,14 +571,16 @@ export class RunService {
       idFactory: () => randomUUID(),
     });
     const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
-    const snapshot = buildRunConfigurationSnapshot({
-      maxAgents: this.maxAgents,
-      templates,
-      agentCounts: normalizedCounts,
-      inference: typeof config.inference === 'string' ? config.inference : 'standard',
-      repository: repository as RunRepositorySnapshot | null,
-      environment: buildEnvironmentSnapshot(this.store),
-    });
+    const snapshot = redactRunConfigurationValue(
+      buildRunConfigurationSnapshot({
+        maxAgents: this.maxAgents,
+        templates,
+        agentCounts: normalizedCounts,
+        inference: typeof config.inference === 'string' ? config.inference : 'standard',
+        repository: repository as RunRepositorySnapshot | null,
+        environment: buildEnvironmentSnapshot(this.store),
+      }),
+    );
     const versions = this.store.listRunConfigVersions(runId);
     const latest = versions.at(-1);
     if (latest && JSON.stringify(latest.config) === JSON.stringify(snapshot)) {
