@@ -5,6 +5,11 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlanContent } from '../shared/plan';
 import { buildApp } from './app';
+import { openDatabase } from './persistence/database';
+import { Store } from './persistence/store';
+import { PlannerService } from './services/planner-service';
+import { RunService } from './services/run-service';
+import { sendAgentMessage } from './services/communication-topology';
 import { InferenceError } from './inference/errors';
 import type { RepositoryInspector } from './services/repository-inspector';
 import type {
@@ -20,7 +25,9 @@ function templateMarkdown(options: {
   name: string;
   role: string;
   locked?: boolean;
+  tools?: string[];
 }): string {
+  const tools = options.tools ?? ['shell'];
   return `---
 key: ${options.key}
 name: ${options.name}
@@ -28,7 +35,7 @@ role: ${options.role}
 description: Test template
 locked: ${options.locked ?? false}
 tools:
-  - shell
+${tools.map((tool) => `  - ${tool}`).join('\n')}
 permissions:
   - workspace.read
 maxTurns: 30
@@ -974,5 +981,128 @@ describe('planner chat and plan synthesis', () => {
     });
     expect(approved.statusCode).toBe(200);
     expect(approved.json().run.status).toBe('approved');
+  });
+  it('exchanges planner and worker messages under the configured topology', async () => {
+    const messagingDir = await mkdtemp(join(tmpdir(), 'spec-lathe-planner-messaging-'));
+    await Promise.all([
+      writeFile(
+        join(messagingDir, 'planner.md'),
+        templateMarkdown({
+          key: 'planner',
+          name: 'Planner',
+          role: 'planner',
+          locked: true,
+          tools: ['shell', 'agent_message'],
+        }),
+      ),
+      writeFile(
+        join(messagingDir, 'worker.md'),
+        templateMarkdown({
+          key: 'worker',
+          name: 'Worker',
+          role: 'worker',
+          tools: ['shell', 'agent_message'],
+        }),
+      ),
+    ]);
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    try {
+      const localInference = new FakeInferenceClient();
+      const runService = new RunService(store, messagingDir);
+      const plannerService = new PlannerService(store, runService, localInference);
+      const project = runService.createProject({
+        name: 'Planner messaging project',
+        prdMarkdown: '# PRD\n\nCoordinate agent messages.',
+        repoUrl: 'git@github.com:example/planner-messaging.git',
+      });
+      const created = await runService.createRun(project.id, { worker: 1 }, [
+        { source: 'planner:1', target: 'worker:1' },
+        { source: 'worker:1', target: 'planner:1' },
+      ]);
+      const runId = created.run.id;
+      await runService.startRun(runId);
+      const roster = store.listRunAgents(runId);
+      const planner = roster.find((agent) => agent.role === 'planner')!;
+      const worker = roster.find((agent) => agent.role === 'worker')!;
+
+      localInference.responses.push(
+        toolCallResponse([
+          {
+            id: 'call-1',
+            name: 'agent_message',
+            args: { recipient: worker.id, message: 'Check task scope.' },
+          },
+        ]),
+        chatResponse('Message sent.'),
+      );
+      const afterPlannerSend = await plannerService.chat(runId, 'Coordinate with the worker.');
+
+      expect(afterPlannerSend.agentMessages).toHaveLength(1);
+      expect(afterPlannerSend.agentMessages[0]).toMatchObject({
+        senderAgentId: planner.id,
+        recipientAgentId: worker.id,
+        content: 'Check task scope.',
+        deliveredAt: null,
+      });
+      expect(localInference.requests[0]?.tools?.map((tool) => tool.function.name)).toContain(
+        'agent_message',
+      );
+      expect(localInference.requests[0]?.messages[0]?.content).toContain('Communication topology:');
+
+      const workerSend = sendAgentMessage({
+        store,
+        runId,
+        sender: worker,
+        recipientRef: 'planner:1',
+        content: 'Worker update for planner.',
+      });
+      expect(workerSend.ok).toBe(true);
+
+      localInference.responses.push(new Error('inference outage'));
+      await expect(plannerService.chat(runId, 'Any updates?')).rejects.toThrow('inference outage');
+      const pending = store
+        .listAgentMessages(runId)
+        .find((message) => message.content === 'Worker update for planner.');
+      expect(pending?.deliveredAt).toBeNull();
+      expect(
+        store.listEvents(runId).some((event) => event.type === 'agent.message.delivered'),
+      ).toBe(false);
+
+      localInference.responses.push(
+        toolCallResponse([
+          {
+            id: 'call-2',
+            name: 'agent_message',
+            args: { recipient: worker.id, message: 'Acknowledged.' },
+          },
+        ]),
+        chatResponse('Received worker update.'),
+      );
+      await plannerService.chat(runId, 'Any updates?');
+      const countInbound = (request: (typeof localInference.requests)[number]): number =>
+        request.messages.filter(
+          (message) =>
+            message.role === 'user' &&
+            typeof message.content === 'string' &&
+            message.content.includes('Agent message from Worker 1') &&
+            message.content.includes('Worker update for planner.'),
+        ).length;
+      const successRequests = localInference.requests.slice(-2);
+      expect(successRequests).toHaveLength(2);
+      expect(successRequests.every((request) => countInbound(request) === 1)).toBe(true);
+      const request = localInference.requests.at(-1)!;
+      expect(countInbound(request)).toBe(1);
+      const delivered = store
+        .listAgentMessages(runId)
+        .find((message) => message.content === 'Worker update for planner.');
+      expect(delivered?.deliveredAt).toBeTruthy();
+      expect(
+        store.listEvents(runId).filter((event) => event.type === 'agent.message.delivered'),
+      ).toHaveLength(1);
+    } finally {
+      db.close();
+      await rm(messagingDir, { recursive: true, force: true });
+    }
   });
 });

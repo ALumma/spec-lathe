@@ -1,7 +1,10 @@
+import { useEffect, useMemo, useState } from 'react';
 import type { PlanContent } from '../../shared/plan';
 import { AGENT_STATUS_LABELS, RUN_STATUS_LABELS } from '../../shared/status';
-import type { AgentTemplateSummary, RunDetail } from '../../shared/types';
-import { AgentGraph } from './AgentGraph';
+import { resolveCommunicationTopology, type CommunicationEdge } from '../../shared/topology';
+import type { AgentTemplateSummary, GraphConnection, RunDetail } from '../../shared/types';
+import { AgentEdgeInspector } from './AgentEdgeInspector';
+import { AgentGraph, connectionKey } from './AgentGraph';
 import { BlockingQuestionsPanel } from './BlockingQuestionsPanel';
 import { ExecutionObservabilityPanel } from './ExecutionObservabilityPanel';
 import { PlanImport } from './PlanImport';
@@ -35,7 +38,10 @@ interface RunWorkspaceProps {
   onRequestCleanup: (worktreeId: string) => Promise<void>;
   onConfirmCleanup: (confirmationId: string) => Promise<void>;
   onCancelCleanup: (confirmationId: string) => Promise<void>;
-  onSaveConfiguration: (agentCounts: Record<string, number>) => Promise<void>;
+  onSaveConfiguration: (
+    agentCounts: Record<string, number>,
+    communicationTopology: CommunicationEdge[],
+  ) => Promise<void>;
   onRefreshRun: () => void | Promise<void>;
 }
 
@@ -86,6 +92,46 @@ export function RunWorkspace({
     remediationExhaustion,
   } = detail;
   const selectedAgent = roster.find((agent) => agent.id === selectedAgentId) ?? roster[0] ?? null;
+  const [selectedConnectionKey, setSelectedConnectionKey] = useState<string | null>(null);
+  useEffect(() => {
+    setSelectedConnectionKey(null);
+  }, [run.id]);
+  const agentMessages = detail.agentMessages ?? [];
+  const configuredConnections = useMemo<GraphConnection[]>(
+    () =>
+      resolveCommunicationTopology(detail.configuration.communicationTopology ?? [], roster).map(
+        (edge) => {
+          const edgeMessages = agentMessages.filter(
+            (message) =>
+              message.senderAgentId === edge.source && message.recipientAgentId === edge.target,
+          );
+          return {
+            ...edge,
+            active: edgeMessages.length > 0,
+            messageCount: edgeMessages.length,
+            lastMessageAt: edgeMessages.at(-1)?.createdAt ?? null,
+          };
+        },
+      ),
+    [agentMessages, detail.configuration.communicationTopology, roster],
+  );
+  const selectedConnection =
+    configuredConnections.find(
+      (connection) => connectionKey(connection) === selectedConnectionKey,
+    ) ?? null;
+  const selectedConnectionMessages = selectedConnection
+    ? agentMessages.filter(
+        (message) =>
+          message.senderAgentId === selectedConnection.source &&
+          message.recipientAgentId === selectedConnection.target,
+      )
+    : [];
+  const selectedConnectionSource = selectedConnection
+    ? (roster.find((agent) => agent.id === selectedConnection.source) ?? null)
+    : null;
+  const selectedConnectionTarget = selectedConnection
+    ? (roster.find((agent) => agent.id === selectedConnection.target) ?? null)
+    : null;
   const isActive = ACTIVE_STATUSES.has(run.status);
   const canChat = ['planning', 'awaiting_answers', 'plan_review', 'stopped'].includes(run.status);
   const canGeneratePlan = ['planning', 'awaiting_answers', 'plan_review'].includes(run.status);
@@ -254,6 +300,7 @@ export function RunWorkspace({
         selectedAgentId={selectedAgentId ?? selectedAgent?.id ?? null}
         latestEventSeq={events.at(-1)?.seq ?? 0}
         tasks={detail.tasks}
+        agents={roster}
         onRefresh={onRefreshRun}
       />
 
@@ -294,44 +341,62 @@ export function RunWorkspace({
           </div>
           <AgentGraph
             agents={roster}
-            selectedAgentId={selectedAgent?.id ?? null}
-            onSelectAgent={onSelectAgent}
+            connections={configuredConnections}
+            selectedAgentId={selectedConnection ? null : (selectedAgent?.id ?? null)}
+            selectedConnectionKey={selectedConnectionKey}
+            onSelectAgent={(agentId) => {
+              setSelectedConnectionKey(null);
+              onSelectAgent(agentId);
+            }}
+            onSelectConnection={(connection) => setSelectedConnectionKey(connectionKey(connection))}
           />
         </section>
 
         <section className="panel inspector" aria-labelledby="inspector-title">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Selected agent</p>
-              <h2 id="inspector-title">{selectedAgent?.name ?? 'None'}</h2>
-            </div>
-          </div>
-          {selectedAgent ? (
-            <dl className="inspector-list">
-              <div>
-                <dt>Role</dt>
-                <dd>{selectedAgent.role}</dd>
-              </div>
-              <div>
-                <dt>Status</dt>
-                <dd>{AGENT_STATUS_LABELS[selectedAgent.status]}</dd>
-              </div>
-              <div>
-                <dt>Template</dt>
-                <dd>{selectedAgent.templateKey}</dd>
-              </div>
-              <div>
-                <dt>Identity</dt>
-                <dd>{selectedAgent.id.slice(0, 8)}</dd>
-              </div>
-            </dl>
+          {selectedConnection ? (
+            <AgentEdgeInspector
+              connection={selectedConnection}
+              sourceAgent={selectedConnectionSource}
+              targetAgent={selectedConnectionTarget}
+              messages={selectedConnectionMessages}
+              onClose={() => setSelectedConnectionKey(null)}
+            />
           ) : (
-            <p className="muted">Select an agent in the graph.</p>
+            <>
+              <div className="section-heading">
+                <div>
+                  <p className="eyebrow">Selected agent</p>
+                  <h2 id="inspector-title">{selectedAgent?.name ?? 'None'}</h2>
+                </div>
+              </div>
+              {selectedAgent ? (
+                <dl className="inspector-list">
+                  <div>
+                    <dt>Role</dt>
+                    <dd>{selectedAgent.role}</dd>
+                  </div>
+                  <div>
+                    <dt>Status</dt>
+                    <dd>{AGENT_STATUS_LABELS[selectedAgent.status]}</dd>
+                  </div>
+                  <div>
+                    <dt>Template</dt>
+                    <dd>{selectedAgent.templateKey}</dd>
+                  </div>
+                  <div>
+                    <dt>Identity</dt>
+                    <dd>{selectedAgent.id.slice(0, 8)}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">Select an agent in the graph.</p>
+              )}
+              <p className="fine-print">
+                Permissions are advisory in the shared-VM model. They describe expected behavior,
+                not a security boundary.
+              </p>
+            </>
           )}
-          <p className="fine-print">
-            Permissions are advisory in the shared-VM model. They describe expected behavior, not a
-            security boundary.
-          </p>
         </section>
       </div>
 

@@ -31,7 +31,7 @@ Implemented:
 - Execution start creates the run integration worktree when the VM is configured, before flipping the run to `executing`; failures leave the run `approved`
 - One-task agent runtime:
   - builds task context from the snapshotted prompt, PRD, plan, task, scopes, and dependency status
-  - drives a tool loop through the inference client with `repo_read`, `repo_write`, `git_status`, `git_diff`, `git_commit`, `tests_run`, `shell`, and `task_complete`
+  - drives a tool loop through the inference client with `repo_read`, `repo_write`, `git_status`, `git_diff`, `git_commit`, `tests_run`, `shell`, `agent_message` (when enabled by the template), and `task_complete`
   - confines file tools to the task worktree and blocks destructive/integration commands
   - requires evidence for every acceptance criterion, with bounded corrective nudges for text-only replies
   - persists attempts, agent sessions, token usage, and task evidence
@@ -136,11 +136,17 @@ Implemented:
   - duplicate keys, planner-role writes, invalid keys, and invalid frontmatter are rejected with structured errors
   - the UI renders an agent template editor with create/edit forms and inspect-only locked templates
 - Configuration versioning and stop/edit/resume migration:
-  - every run records versioned effective configuration snapshots in `run_config_versions` (effective templates, template hashes, instance counts, repository, inference settings)
+  - every run records versioned effective configuration snapshots in `run_config_versions` (effective templates, template hashes, instance counts, communication topology, repository, inference settings)
   - roster edits are staged with `PUT /api/runs/:id/configuration` only while draft/stopped; template edits are blocked while an active run exists
   - starting/resuming the run applies pending template/roster edits as a new configuration version only after failure-prone workspace provisioning succeeds, preserves existing agent identities/histories for unchanged template slots, creates identities for new slots, retires removed instances, and records `run.configuration.versioned` events
   - approved plans are revalidated against the active roster after migration and before execution; incompatible plans return to `plan_review` with validation issues
   - the run UI shows configuration versions for every run status, pending template changes, a stopped/draft roster editor, and a read-only frozen configuration summary otherwise
+- Agent-to-agent messaging and editable communication topology:
+  - migration 12 adds `agent_messages` for redacted, durable agent-to-agent messages with sender, recipient, task/attempt context, timestamps, and delivery state
+  - directed communication edges reference stable roster slots (`templateKey:ordinal`); they are staged with `PUT /api/runs/:id/configuration` or run creation only while draft/stopped, validated against the configured roster, canonicalized, included in versioned run configuration snapshots, and frozen while a run is active
+  - the `agent_message` tool is offered only when the agent template lists it; the deterministic runtime and planner enforce the applied topology, reject self/unknown/forbidden recipients, and persist only accepted messages while rejected calls stay visible in tool outcomes and evidence
+  - accepted messages emit `agent.message.sent` and `agent.message.delivered` events, appear in run detail, `GET /api/runs/:id/agent-messages`, execution history, and the observability panel, and pending inbound messages are injected into the recipient agent's next conversation turn (or the planner's next chat/plan context) and marked delivered only after the first inference request containing them succeeds, so outages and crashes leave them pending for retry
+  - the agent graph renders configured directed edges distinct from message-active edges with live counts and SSE refresh; selecting an edge opens its persisted message transcript, and the run configuration UI provides a topology editor (read-only when frozen)
 - VM, environment, and secret configuration:
   - `GET /api/environment` exposes host-configured VM connection details, persisted VM state, environment variables, and secret metadata
   - `POST /api/vm/start`, `POST /api/vm/stop`, and `POST /api/vm/health` control and inspect the Tart VM; stopping is blocked while a run is active
@@ -157,20 +163,17 @@ Implemented:
   - expanded redaction for common token formats, private keys, URL credentials, authorization headers, cookies, and JSON/key-value assignments
   - sensitive object keys are redacted recursively, including configured secret values registered in-process; run-configuration redaction preserves user-controlled identifier maps (such as template keys `token`, `secret`, `password`, `api-key`, and `client-secret`) and environment snapshot values so versions round-trip without corruption
   - redaction covers run snapshots/events, plans, task attempts/evidence, Git operation metadata/errors, VM errors, API error responses, and agent tool outcomes before they return to the model; Fastify logger headers are redacted
-- React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
+- React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, communication topology editing, live agent graph and edge message transcript, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
-- Write-permission verification beyond `git ls-remote` read access
-- Planner tool-driven file inspection beyond the bounded snapshot
 - Run workspace cleanup and retention policy for workspaces and integration worktrees
-- Policy-gated push and merge integration
-- Editable communication topology
-- SSE/WebSocket event streaming
-- Automatic remediation tasks after a failed review; the run currently pauses for user action
-- Tailscale deployment automation
+- Turning PR checks/comments/reviews into structured remediation tasks; the run currently pauses and exposes feedback for user action
+- Context summarization/compaction, persistent working notes, and historical context retrieval
+- VM idle-stop enforcement and manual `tart clone` snapshot/restore documentation
+- Tailscale/`launchd` deployment automation and backup/recovery/architecture/security docs
 - Authentication or multi-user access
 - Editing VM connection details from the browser; they remain host-local `.env` settings displayed by the environment panel
 

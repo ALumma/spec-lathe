@@ -2,7 +2,9 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import type { Plan } from '../../shared/plan';
 import type {
+  AgentMessage,
   AgentSession,
+  RunAgent,
   RunAgentConfig,
   RunTask,
   RunWorktree,
@@ -23,6 +25,16 @@ import { redactText } from '../redaction';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
+import { agentSlotKey } from '../../shared/topology';
+import {
+  agentMessageArgumentsSchema,
+  agentMessageToolDefinition,
+  agentToolIsEnabled,
+  formatInboundAgentMessage,
+  markAgentMessagesDelivered,
+  resolveAllowedRecipients,
+  sendAgentMessage,
+} from './communication-topology';
 import {
   buildRunEnvironmentPrelude,
   hydrateEnvironmentSecrets,
@@ -197,6 +209,7 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
       },
     },
   },
+  agent_message: agentMessageToolDefinition,
   task_complete: {
     type: 'function',
     function: {
@@ -264,6 +277,7 @@ const TOOL_REQUIREMENTS: Record<string, string[]> = {
   git_commit: ['git_commit', 'repo_write'],
   tests_run: ['tests_run', 'shell'],
   shell: ['shell'],
+  agent_message: ['agent_message'],
   task_complete: [],
 };
 
@@ -306,6 +320,8 @@ interface LoopContext {
   attempt: TaskAttempt;
   session: AgentSession;
   tools: InferenceFunctionTool[];
+  allowedRecipients: RunAgent[];
+  injectedAgentMessageIds: Set<number>;
   state: RuntimeState;
 }
 
@@ -401,7 +417,11 @@ export function availableTools(agentTools: string[]): InferenceFunctionTool[] {
     .map(([, definition]) => definition);
 }
 
-function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string {
+function buildSystemPrompt(
+  agent: RunAgentConfig,
+  worktree: RunWorktree,
+  allowedRecipients: readonly RunAgent[],
+): string {
   const lines = [
     agent.systemPrompt,
     '',
@@ -414,6 +434,23 @@ function buildSystemPrompt(agent: RunAgentConfig, worktree: RunWorktree): string
     'Copy each acceptance criterion verbatim into task_complete.acceptanceCriteria[].criterion.',
     'In task_complete.tests, include only commands actually executed with tests_run, copy each command verbatim with its real exitCode, and do not append status text or summarize other shell commands.',
   ];
+  if (agentToolIsEnabled(agent.tools, 'agent_message')) {
+    lines.push('', 'Communication topology:');
+    if (allowedRecipients.length > 0) {
+      lines.push(
+        'You may use agent_message only with these permitted recipients. Messages to any other agent are rejected:',
+        ...allowedRecipients.map(
+          (recipient) =>
+            `- ${recipient.name} (id: ${recipient.id}, role: ${recipient.role}, slot: ${agentSlotKey(recipient)})`,
+        ),
+      );
+    } else {
+      lines.push(
+        'No outgoing agent_message recipients are permitted for this agent; agent_message calls will be rejected.',
+      );
+    }
+    lines.push('Do not use agent_message to contact the user.');
+  }
   if (agent.role === 'tester') {
     lines.push(
       'As a tester, run at least one test with tests_run. task_complete is rejected while the latest result for any test command is failing or no test evidence exists.',
@@ -547,6 +584,7 @@ export class AgentRuntime {
       throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
     }
     const tools = availableTools(agent.tools);
+    const allowedRecipients = resolveAllowedRecipients(this.options.store, runId, agent);
 
     // A crash after this claim leaves the task, attempt, agent, and session
     // running. Startup reconciliation must reset those rows before retrying.
@@ -577,6 +615,8 @@ export class AgentRuntime {
       attempt,
       session,
       tools,
+      allowedRecipients,
+      injectedAgentMessageIds: new Set<number>(),
       state,
     };
 
@@ -697,6 +737,26 @@ export class AgentRuntime {
     }
   }
 
+  private deliverInboundAgentMessages(
+    context: LoopContext,
+    messages: InferenceMessage[],
+  ): AgentMessage[] {
+    const pending = this.options.store
+      .listUndeliveredAgentMessages(context.runId, context.agent.id)
+      .filter((message) => !context.injectedAgentMessageIds.has(message.id));
+    if (pending.length === 0) return [];
+    for (const message of pending) {
+      context.injectedAgentMessageIds.add(message.id);
+      const inbound: InferenceMessage = {
+        role: 'user',
+        content: formatInboundAgentMessage(this.options.store, message),
+      };
+      messages.push(inbound);
+      this.persistMessage(context, inbound);
+    }
+    return pending;
+  }
+
   private async executeLoop(
     context: LoopContext,
     projectName: string,
@@ -706,7 +766,10 @@ export class AgentRuntime {
       .listRunTasks(context.runId)
       .filter((task) => context.task.dependsOn.includes(task.planTaskId));
     const messages: InferenceMessage[] = [
-      { role: 'system', content: buildSystemPrompt(context.agent, context.worktree) },
+      {
+        role: 'system',
+        content: buildSystemPrompt(context.agent, context.worktree, context.allowedRecipients),
+      },
       {
         role: 'user',
         content: buildUserPrompt({
@@ -730,6 +793,7 @@ export class AgentRuntime {
         context.executionGeneration,
         'Execution was stopped before the next turn',
       );
+      const deliveredThisTurn = this.deliverInboundAgentMessages(context, messages);
       const request = {
         messages,
         tools: context.tools,
@@ -825,6 +889,16 @@ export class AgentRuntime {
       };
       messages.push(assistantMessage);
       this.persistMessage(context, assistantMessage, requestRecord.id);
+      if (deliveredThisTurn.length > 0) {
+        markAgentMessagesDelivered({
+          store: this.options.store,
+          runId: context.runId,
+          recipientAgentId: context.agent.id,
+          taskId: context.task.id,
+          attemptId: context.attempt.id,
+          messages: deliveredThisTurn,
+        });
+      }
 
       if (response.toolCalls.length === 0) {
         if (noToolNudges >= MAX_NO_TOOL_NUDGES) {
@@ -1043,6 +1117,8 @@ export class AgentRuntime {
         return this.runCommand(context.worktree, call.arguments, 'tests_run', context.runId);
       case 'shell':
         return this.runCommand(context.worktree, call.arguments, 'shell', context.runId);
+      case 'agent_message':
+        return this.sendAgentMessageTool(context, call.arguments);
       case 'task_complete':
         return this.completeTask(context, call.arguments);
       default:
@@ -1183,6 +1259,27 @@ export class AgentRuntime {
       };
     }
     return outcome;
+  }
+
+  private sendAgentMessageTool(context: LoopContext, rawArguments: unknown): ToolOutcome {
+    const parsed = agentMessageArgumentsSchema.safeParse(rawArguments);
+    if (!parsed.success) {
+      return { ok: false, error: 'agent_message requires a recipient and non-empty message' };
+    }
+    const result = sendAgentMessage({
+      store: this.options.store,
+      runId: context.runId,
+      sender: context.agent,
+      recipientRef: parsed.data.recipient,
+      content: parsed.data.message,
+      taskId: context.task.id,
+      attemptId: context.attempt.id,
+    });
+    if (!result.ok) return { ok: false, error: result.error };
+    return {
+      ok: true,
+      output: `Message #${result.message.id} sent to ${result.message.recipientAgentId}.`,
+    };
   }
 
   private completeTask(context: LoopContext, rawArguments: unknown): ToolOutcome {

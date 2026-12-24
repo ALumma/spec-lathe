@@ -6,6 +6,7 @@ import type { AgentStatus, RunStatus, TaskStatus } from '../../shared/status';
 import { ACTIVE_RUN_STATUSES } from '../../shared/status';
 import type { VmHealthState, VmInstance, VmStatus } from '../../shared/vm';
 import type {
+  AgentMessage,
   AgentSession,
   AgentSessionStatus,
   ConversationMessageRecord,
@@ -262,6 +263,18 @@ interface ConversationMessageRow {
   tool_call_id: string | null;
   tool_calls_json: string;
   created_at: string;
+}
+
+interface AgentMessageRow {
+  id: number;
+  run_id: string;
+  sender_agent_id: string | null;
+  recipient_agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  content: string;
+  created_at: string;
+  delivered_at: string | null;
 }
 
 interface ToolCallRow {
@@ -839,6 +852,20 @@ function mapConversationMessage(row: ConversationMessageRow): ConversationMessag
   };
 }
 
+function mapAgentMessage(row: AgentMessageRow): AgentMessage {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    senderAgentId: row.sender_agent_id,
+    recipientAgentId: row.recipient_agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    content: row.content,
+    createdAt: row.created_at,
+    deliveredAt: row.delivered_at,
+  };
+}
+
 function mapToolCall(row: ToolCallRow): ToolCallRecord {
   return {
     id: row.id,
@@ -1052,17 +1079,25 @@ export class Store {
       : {};
   }
 
-  stageRunConfiguration(runId: string, agentCounts: Record<string, number>): Run {
+  stageRunConfiguration(
+    runId: string,
+    agentCounts: Record<string, number>,
+    communicationTopology?: unknown,
+  ): Run {
     const current = this.getRunConfig(runId);
     if (!current) throw new Error(`Run not found while staging configuration: ${runId}`);
     const timestamp = now();
-    this.db
-      .prepare('UPDATE runs SET config_json = ?, updated_at = ? WHERE id = ?')
-      .run(
-        JSON.stringify(redactRunConfigurationValue({ ...current, agentCounts })),
-        timestamp,
-        runId,
-      );
+    this.db.prepare('UPDATE runs SET config_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(
+        redactRunConfigurationValue({
+          ...current,
+          agentCounts,
+          ...(communicationTopology !== undefined ? { communicationTopology } : {}),
+        }),
+      ),
+      timestamp,
+      runId,
+    );
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after configuration update');
     return run;
@@ -3008,6 +3043,81 @@ export class Store {
       )
       .all(...params) as ConversationMessageRow[];
     return rows.map(mapConversationMessage);
+  }
+
+  createAgentMessage(input: {
+    runId: string;
+    senderAgentId?: string | null;
+    recipientAgentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    content: string;
+  }): AgentMessage {
+    const result = this.db
+      .prepare(
+        `INSERT INTO agent_messages (
+          run_id, sender_agent_id, recipient_agent_id, task_id, attempt_id, content, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.senderAgentId ?? null,
+        input.recipientAgentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        redactText(input.content),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM agent_messages WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as AgentMessageRow | undefined;
+    if (!row) throw new Error('Agent message insert failed');
+    return mapAgentMessage(row);
+  }
+
+  listAgentMessages(runId: string, filter: RunHistoryFilter = {}): AgentMessage[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    if (filter.agentId) {
+      conditions.push('(sender_agent_id = ? OR recipient_agent_id = ?)');
+      params.push(filter.agentId, filter.agentId);
+    }
+    if (filter.taskId) {
+      conditions.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter.attemptId) {
+      conditions.push('attempt_id = ?');
+      params.push(filter.attemptId);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_messages WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as AgentMessageRow[];
+    return rows.map(mapAgentMessage);
+  }
+
+  listUndeliveredAgentMessages(runId: string, recipientAgentId: string): AgentMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_messages
+         WHERE run_id = ? AND recipient_agent_id = ? AND delivered_at IS NULL
+         ORDER BY id ASC`,
+      )
+      .all(runId, recipientAgentId) as AgentMessageRow[];
+    return rows.map(mapAgentMessage);
+  }
+
+  markAgentMessagesDelivered(ids: readonly number[]): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(', ');
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `UPDATE agent_messages SET delivered_at = ?
+         WHERE delivered_at IS NULL AND id IN (${placeholders})`,
+      )
+      .run(timestamp, ...ids);
+    return result.changes;
   }
 
   beginToolCall(input: {

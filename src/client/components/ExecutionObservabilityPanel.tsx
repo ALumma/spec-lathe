@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TaskStatus } from '../../shared/status';
-import type { RunExecutionHistory, RunTask } from '../../shared/types';
+import type { RunAgent, RunExecutionHistory, RunTask } from '../../shared/types';
 import { api } from '../api';
 import { StatusBadge } from './StatusBadge';
 
@@ -9,6 +9,7 @@ interface ExecutionObservabilityPanelProps {
   selectedAgentId: string | null;
   latestEventSeq: number;
   tasks: RunTask[];
+  agents?: RunAgent[];
   onRefresh?: () => void | Promise<void>;
 }
 
@@ -45,6 +46,7 @@ export function ExecutionObservabilityPanel({
   selectedAgentId,
   latestEventSeq,
   tasks,
+  agents = [],
   onRefresh,
 }: ExecutionObservabilityPanelProps) {
   const [history, setHistory] = useState<RunExecutionHistory | null>(null);
@@ -125,6 +127,15 @@ export function ExecutionObservabilityPanel({
     ? agentFiltered(history.inferenceRequests, selectedAgentId)
     : [];
   const messages = history ? agentFiltered(history.messages, selectedAgentId) : [];
+  const agentMessages = history
+    ? (history.agentMessages ?? []).filter(
+        (message) =>
+          !selectedAgentId ||
+          message.senderAgentId === selectedAgentId ||
+          message.recipientAgentId === selectedAgentId,
+      )
+    : [];
+  const agentNames = new Map(agents.map((agent) => [agent.id, agent.name]));
   const toolCalls = history ? agentFiltered(history.toolCalls, selectedAgentId) : [];
   const terminalCommands = history ? agentFiltered(history.terminalCommands, selectedAgentId) : [];
   const checkpoints = history ? agentFiltered(history.checkpoints, selectedAgentId) : [];
@@ -260,6 +271,40 @@ export function ExecutionObservabilityPanel({
                   </ol>
                 ) : (
                   <p className="empty-state">No conversation messages recorded.</p>
+                )}
+              </section>
+
+              <section>
+                <h3>Agent messages ({agentMessages.length})</h3>
+                {agentMessages.length > 0 ? (
+                  <ol className="observability-list">
+                    {agentMessages.map((message) => (
+                      <li key={message.id}>
+                        <div className="task-board__title">
+                          <strong>
+                            {agentNames.get(message.senderAgentId ?? '') ??
+                              message.senderAgentId?.slice(0, 8) ??
+                              'unknown'}{' '}
+                            →{' '}
+                            {agentNames.get(message.recipientAgentId ?? '') ??
+                              message.recipientAgentId?.slice(0, 8) ??
+                              'unknown'}
+                          </strong>
+                          <time dateTime={message.createdAt}>
+                            {new Date(message.createdAt).toLocaleTimeString()}
+                          </time>
+                        </div>
+                        <pre>{message.content}</pre>
+                        <p className="fine-print">
+                          {message.deliveredAt
+                            ? `Delivered ${new Date(message.deliveredAt).toLocaleString()}`
+                            : 'Not delivered yet'}
+                        </p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="empty-state">No agent-to-agent messages recorded.</p>
                 )}
               </section>
 

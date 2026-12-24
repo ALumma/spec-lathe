@@ -188,6 +188,42 @@ test('task board and observability history refresh from live SSE events', async 
   await expect(page.locator('.run-header h2')).toHaveText('Stopped');
 });
 
+test('configures communication topology and inspects a graph edge', async ({ page }) => {
+  const name = uniqueName('E2E topology');
+  await createProject(page, { name });
+
+  await page.getByLabel('From agent').selectOption('planner:1');
+  await page.getByLabel('To agent').selectOption('worker:1');
+  await page.getByRole('button', { name: 'Add connection' }).click();
+  await expect(page.locator('.topology-editor')).toContainText(
+    'Planner (planner) → Worker 1 (worker)',
+  );
+
+  await page.getByRole('button', { name: 'Create run' }).click();
+  await expect(page.locator('.run-header h2')).toHaveText('Draft');
+
+  const edge = page.getByRole('button', {
+    name: /Communication edge from Planner to Worker 1, configured, 0 messages/,
+  });
+  await expect(edge).toBeVisible();
+  await edge.click();
+  await expect(page.getByText('Selected edge')).toBeVisible();
+  await expect(page.getByText('No messages sent along this edge yet.')).toBeVisible();
+  await page.getByRole('button', { name: 'Close edge' }).click();
+  await expect(page.getByText('Selected agent', { exact: true })).toBeVisible();
+
+  await page.getByLabel('From agent').selectOption('worker:1');
+  await page.getByLabel('To agent').selectOption('planner:1');
+  await page.getByRole('button', { name: 'Add connection' }).click();
+  await page.getByRole('button', { name: 'Save configuration' }).click();
+  await expect(page.locator('.notice--success')).toContainText('Configuration saved');
+  await expect(
+    page.getByRole('button', {
+      name: /Communication edge from Worker 1 to Planner, configured, 0 messages/,
+    }),
+  ).toBeVisible();
+});
+
 test('manual plan import, approval, and stop flow', async ({ page }) => {
   const name = uniqueName('E2E plan import');
   await createProject(page, { name });

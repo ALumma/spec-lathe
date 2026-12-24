@@ -17,6 +17,7 @@ import {
   agentTemplateKeySchema,
   createAgentTemplateSchema,
 } from '../shared/templates';
+import { communicationTopologySchema } from '../shared/topology';
 import type { RunEvent, RunHistoryFilter } from '../shared/types';
 import { AppError, badRequest } from './errors';
 import { redactValue } from './redaction';
@@ -45,11 +46,17 @@ const updateRepositorySchema = z
 
 const createRunSchema = z.object({
   agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
+  communicationTopology: communicationTopologySchema.default([]),
 });
 
-const updateRunConfigurationSchema = z.object({
-  agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).default({}),
-});
+const updateRunConfigurationSchema = z
+  .object({
+    agentCounts: z.record(z.string(), z.number().int().min(0).max(8)).optional(),
+    communicationTopology: communicationTopologySchema.optional(),
+  })
+  .refine((value) => value.agentCounts !== undefined || value.communicationTopology !== undefined, {
+    message: 'At least one configuration field is required',
+  });
 
 const runIdParamsSchema = z.object({
   id: z.string().uuid(),
@@ -297,7 +304,7 @@ export async function registerApi(
   app.post('/projects/:id/runs', async (request, reply) => {
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     const body = parse(createRunSchema, request.body ?? {}, 'run configuration');
-    const result = await service.createRun(id, body.agentCounts);
+    const result = await service.createRun(id, body.agentCounts, body.communicationTopology);
     return reply.code(201).send(result);
   });
 
@@ -423,6 +430,12 @@ export async function registerApi(
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     const query = parse(historyQuerySchema, request.query, 'history query');
     return { messages: service.listConversationMessages(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/agent-messages', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { messages: service.listAgentMessages(id, toHistoryFilter(query)) };
   });
 
   app.get('/runs/:id/tool-calls', async (request) => {

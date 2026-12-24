@@ -278,4 +278,26 @@ describe('Store execution observability', () => {
     });
     expect(received).toHaveLength(1);
   });
+  it('persists redacted agent messages with filters and delivery state', () => {
+    const { run, agent } = createRun();
+    const message = store.createAgentMessage({
+      runId: run.id,
+      senderAgentId: agent.id,
+      recipientAgentId: agent.id,
+      content: `Message with ${PAT}`,
+    });
+
+    expect(message.content).toContain('[redacted]');
+    expect(message.content).not.toContain(PAT);
+    expect(message.deliveredAt).toBeNull();
+    expect(store.listAgentMessages(run.id)).toHaveLength(1);
+    expect(store.listAgentMessages(run.id, { agentId: agent.id })).toHaveLength(1);
+    expect(store.listAgentMessages(run.id, { agentId: randomUUID() })).toEqual([]);
+    expect(store.listUndeliveredAgentMessages(run.id, agent.id)).toHaveLength(1);
+
+    expect(store.markAgentMessagesDelivered([message.id])).toBe(1);
+    expect(store.markAgentMessagesDelivered([message.id])).toBe(0);
+    expect(store.listUndeliveredAgentMessages(run.id, agent.id)).toEqual([]);
+    expect(store.listAgentMessages(run.id)[0]?.deliveredAt).toBeTruthy();
+  });
 });
