@@ -3,6 +3,11 @@ import type { EnvironmentState } from '../shared/environment';
 import type { PlanContent } from '../shared/plan';
 import { isActiveRunStatus } from '../shared/status';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
+import {
+  filterTopologyForSlots,
+  topologySlotsForCounts,
+  type CommunicationEdge,
+} from '../shared/topology';
 import type {
   AgentTemplateSummary,
   CreateProjectInput,
@@ -20,6 +25,7 @@ import { ProjectForm } from './components/ProjectForm';
 import { RepositoryCredentialPanel } from './components/RepositoryCredentialPanel';
 import { RosterBuilder } from './components/RosterBuilder';
 import { RunWorkspace } from './components/RunWorkspace';
+import { TopologyEditor } from './components/TopologyEditor';
 
 function formatError(error: unknown): string {
   if (error instanceof ApiRequestError) {
@@ -60,6 +66,7 @@ export default function App() {
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   const [counts, setCounts] = useState<Record<string, number>>({});
+  const [topology, setTopology] = useState<CommunicationEdge[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [repoVerification, setRepoVerification] = useState<RepositoryAccessVerification | null>(
     null,
@@ -116,6 +123,7 @@ export default function App() {
     setProjectDetail(null);
     setRunDetail(null);
     setSelectedAgentId(null);
+    setTopology([]);
     setRepoVerification(null);
     setPatVerification(null);
 
@@ -354,14 +362,20 @@ export default function App() {
     }
   };
 
-  const handleSaveConfiguration = async (agentCounts: Record<string, number>) => {
+  const handleSaveConfiguration = async (
+    agentCounts: Record<string, number>,
+    communicationTopology: CommunicationEdge[],
+  ) => {
     if (!runDetail) return;
     const runId = runDetail.run.id;
     setBusy('configuration');
     setError(null);
     setNotice(null);
     try {
-      const detail = await api.updateRunConfiguration(runId, { agentCounts });
+      const detail = await api.updateRunConfiguration(runId, {
+        agentCounts,
+        communicationTopology,
+      });
       setRunDetail(detail);
       replaceRun(detail.run);
       setNotice(
@@ -517,9 +531,13 @@ export default function App() {
     setError(null);
     setNotice(null);
     try {
-      const { run } = await api.createRun(selectedProjectId, { agentCounts: counts });
+      const { run } = await api.createRun(selectedProjectId, {
+        agentCounts: counts,
+        communicationTopology: topology,
+      });
       const detail = await refreshRun(run.id);
       setSelectedAgentId(plannerAgentId(detail));
+      setTopology([]);
       setNotice('Run created with an immutable roster snapshot. Start planning when ready.');
     } catch (caught) {
       setError(formatError(caught));
@@ -1006,9 +1024,22 @@ export default function App() {
                   <RosterBuilder
                     templates={templates}
                     counts={counts}
-                    onChange={(key, count) =>
-                      setCounts((current) => ({ ...current, [key]: count }))
-                    }
+                    onChange={(key, count) => {
+                      const nextCounts = { ...counts, [key]: count };
+                      setCounts(nextCounts);
+                      setTopology((current) => {
+                        const slots = topologySlotsForCounts(templates, nextCounts);
+                        const filtered = filterTopologyForSlots(current, slots);
+                        return filtered.length === current.length ? current : filtered;
+                      });
+                    }}
+                  />
+                  <TopologyEditor
+                    templates={templates}
+                    counts={counts}
+                    edges={topology}
+                    disabled={busy !== null}
+                    onChange={setTopology}
                   />
                   <div className="run-setup__footer">
                     <p className="muted">

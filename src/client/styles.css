@@ -636,6 +636,49 @@ input[type='number'] {
   border: 0;
 }
 
+.topology-editor {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.topology-editor__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.topology-editor__controls .field {
+  min-width: 12rem;
+  margin-bottom: 0;
+}
+
+.topology-editor__list {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.75rem;
+  list-style: none;
+}
+
+.topology-editor__list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: #0f1318;
+  font-size: 0.78rem;
+}
+
+.topology-editor__list .button {
+  padding: 0.3rem 0.65rem;
+  font-size: 0.72rem;
+}
+
 .integration-feedback {
   display: grid;
   gap: 0.5rem;
@@ -1094,13 +1137,117 @@ input[type='number'] {
   overflow: visible;
 }
 
+.agent-graph__edge-group {
+  cursor: pointer;
+  outline: none;
+}
+
+.agent-graph__edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 36;
+  pointer-events: stroke;
+}
+
 .agent-graph__edge {
+  fill: none;
   stroke: #354252;
   stroke-width: 1.4;
+  pointer-events: none;
+  transition:
+    stroke 140ms ease,
+    stroke-width 140ms ease;
+}
+
+.agent-graph__edge-group:hover .agent-graph__edge,
+.agent-graph__edge-group:focus-visible .agent-graph__edge {
+  stroke: var(--text-muted);
+  stroke-width: 2;
+}
+
+.agent-graph__edge-group--active .agent-graph__edge {
+  stroke: var(--blue);
+  stroke-width: 2.2;
+  stroke-dasharray: 6 5;
+  animation: agent-edge-flow 1.1s linear infinite;
+}
+
+.agent-graph__edge-group--selected .agent-graph__edge {
+  stroke: var(--accent);
+  stroke-width: 2.8;
+}
+
+.agent-graph__edge-count {
+  fill: var(--accent);
+  font-family: var(--mono);
+  font-size: 10px;
+  pointer-events: none;
 }
 
 .agent-graph__arrowhead {
   fill: #4d5d70;
+}
+
+.agent-graph__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin: 0.2rem 0.4rem 0.8rem;
+  color: var(--text-faint);
+  font-size: 0.72rem;
+}
+
+.agent-graph__legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.agent-graph__legend-line {
+  display: inline-block;
+  width: 1.4rem;
+  height: 0;
+  border-top: 2px solid #354252;
+}
+
+.agent-graph__legend-line--active {
+  border-top: 2px dashed var(--blue);
+}
+
+.agent-graph__empty {
+  margin: 0.2rem 0.4rem 0.8rem;
+}
+
+@keyframes agent-edge-flow {
+  to {
+    stroke-dashoffset: -11;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-graph__edge-group--active .agent-graph__edge {
+    animation: none;
+  }
+}
+
+.agent-message-list {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.7rem;
+  list-style: none;
+}
+
+.agent-message-list > li {
+  padding: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: #0f1318;
+}
+
+.agent-message-list__content {
+  margin: 0.35rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .agent-node {

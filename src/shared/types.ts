@@ -1,5 +1,6 @@
 import type { AgentStatus, RunStatus, TaskStatus } from './status';
 import type { IntegrationPolicy, Plan, PlanQuestion } from './plan';
+import type { CommunicationEdge } from './topology';
 import type { RemediationDecision } from './remediation';
 import type {
   RepoAccess,
@@ -249,10 +250,23 @@ export interface RunHistoryFilter {
   attemptId?: number | null;
 }
 
+export interface AgentMessage {
+  id: number;
+  runId: string;
+  senderAgentId: string | null;
+  recipientAgentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  content: string;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
 export interface RunExecutionHistory {
   runId: string;
   inferenceRequests: InferenceRequestRecord[];
   messages: ConversationMessageRecord[];
+  agentMessages: AgentMessage[];
   toolCalls: ToolCallRecord[];
   terminalCommands: TerminalCommandRecord[];
   checkpoints: RunCheckpointRecord[];
@@ -470,6 +484,7 @@ export interface RunConfigVersionSummary {
   reason: string;
   agentCounts: Record<string, number>;
   templateHashes: Record<string, string>;
+  communicationTopology: CommunicationEdge[];
   environment?: {
     variables: string[];
     secrets: string[];
@@ -485,6 +500,10 @@ export interface RunConfigurationState {
   appliedAgentCounts: Record<string, number>;
   /** Template hashes from the latest applied configuration version. */
   templateHashes: Record<string, string>;
+  /** Staged/effective communication edges for the next resume. */
+  communicationTopology: CommunicationEdge[];
+  /** Communication edges from the latest applied configuration version. */
+  appliedCommunicationTopology: CommunicationEdge[];
   versions: RunConfigVersionSummary[];
   canEdit: boolean;
 }
@@ -506,6 +525,8 @@ export interface RunDetail {
   integrationResult: RunIntegrationResult | null;
   gitOperations: GitOperation[];
   confirmations: RunConfirmation[];
+  communicationTopology: CommunicationEdge[];
+  agentMessages: AgentMessage[];
   configuration: RunConfigurationState;
 }
 
@@ -640,6 +661,7 @@ export interface UpdateProjectRepositoryInput {
 
 export interface CreateRunInput {
   agentCounts: Record<string, number>;
+  communicationTopology?: CommunicationEdge[];
 }
 
 export interface ApiErrorBody {
@@ -653,6 +675,11 @@ export interface ApiErrorBody {
 export interface GraphConnection {
   source: string;
   target: string;
+  sourceSlot?: string;
+  targetSlot?: string;
+  active?: boolean;
+  messageCount?: number;
+  lastMessageAt?: string | null;
 }
 
 export interface TaskState {

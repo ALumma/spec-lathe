@@ -134,6 +134,7 @@ describe('secret redaction', () => {
         ],
         secrets: [],
       },
+      communicationTopology: [{ source: 'token:1', target: 'worker:1' }],
     };
 
     const output = redactRunConfigurationValue(input);
@@ -153,6 +154,7 @@ describe('secret redaction', () => {
     expect(output.templates.token?.systemPrompt).toContain('[redacted]');
     expect(output.templates.password).toMatchObject({ key: 'password' });
     expect(output.environment.variables[0]?.value).toBe('https://example.test/path');
+    expect(output.communicationTopology).toEqual([{ source: 'token:1', target: 'worker:1' }]);
   });
 
   it('preserves identifier maps when redacting event payloads', () => {

@@ -518,6 +518,25 @@ const RUN_EXECUTION_GENERATION_MIGRATION = `
 ALTER TABLE runs ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0;
 `;
 
+const AGENT_MESSAGING_MIGRATION = `
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  sender_agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  recipient_agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS agent_messages_run_idx
+  ON agent_messages(run_id, id);
+CREATE INDEX IF NOT EXISTS agent_messages_recipient_idx
+  ON agent_messages(run_id, recipient_agent_id, delivered_at);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -530,6 +549,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 9, name: 'run_configuration_versioning', sql: RUN_CONFIGURATION_VERSIONING_MIGRATION },
   { version: 10, name: 'environment_configuration', sql: ENVIRONMENT_CONFIGURATION_MIGRATION },
   { version: 11, name: 'run_execution_generation', sql: RUN_EXECUTION_GENERATION_MIGRATION },
+  { version: 12, name: 'agent_messaging', sql: AGENT_MESSAGING_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

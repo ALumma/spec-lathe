@@ -1406,6 +1406,102 @@ describe('RunService repository credential gate', () => {
     ).not.toBe(beforeIds.get('reviewer:1'));
   });
 
+  it('validates, stages, freezes, and versions communication topology with the roster', async () => {
+    const project = service.createProject({
+      name: 'Topology config project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+
+    await expect(
+      service.createRun(project.id, { worker: 1 }, [{ source: 'planner:1', target: 'worker:2' }]),
+    ).rejects.toMatchObject({ code: 'TOPOLOGY_INVALID' });
+    await expect(
+      service.createRun(project.id, { worker: 1 }, [{ source: 'planner:1', target: 'planner:1' }]),
+    ).rejects.toMatchObject({ code: 'TOPOLOGY_INVALID' });
+
+    const created = await service.createRun(project.id, { worker: 2, reviewer: 1 }, [
+      { source: 'worker:1', target: 'worker:2' },
+      { source: 'planner:1', target: 'worker:1' },
+    ]);
+    const runId = created.run.id;
+    const initial = service.getRunDetail(runId);
+    const canonical = [
+      { source: 'planner:1', target: 'worker:1' },
+      { source: 'worker:1', target: 'worker:2' },
+    ];
+    expect(initial.communicationTopology).toEqual(canonical);
+    expect(initial.configuration.communicationTopology).toEqual(canonical);
+    expect(initial.configuration.appliedCommunicationTopology).toEqual(canonical);
+    expect(initial.configuration.versions[0]?.communicationTopology).toEqual(canonical);
+    expect(store.listRunConfigVersions(runId)[0]?.config.communicationTopology).toEqual(canonical);
+
+    const staged = await service.updateRunConfiguration(runId, {
+      communicationTopology: [{ source: 'worker:1', target: 'worker:2' }],
+    });
+    expect(staged.configuration.communicationTopology).toEqual([
+      { source: 'worker:1', target: 'worker:2' },
+    ]);
+    expect(staged.configuration.appliedCommunicationTopology).toEqual(canonical);
+    expect(staged.configuration.version).toBe(1);
+    expect(
+      staged.events.some(
+        (event) =>
+          event.type === 'run.configuration.staged' &&
+          (event.payload as { communicationEdgeCount?: number }).communicationEdgeCount === 1,
+      ),
+    ).toBe(true);
+
+    await expect(
+      service.updateRunConfiguration(runId, { agentCounts: { worker: 1, reviewer: 1 } }),
+    ).rejects.toMatchObject({ code: 'TOPOLOGY_INVALID' });
+
+    await service.updateRunConfiguration(runId, {
+      agentCounts: { worker: 1, reviewer: 1 },
+      communicationTopology: [],
+    });
+    await service.startRun(runId);
+    const started = service.getRunDetail(runId);
+    expect(started.configuration.version).toBe(2);
+    expect(started.configuration.appliedCommunicationTopology).toEqual([]);
+    expect(started.configuration.versions.map((version) => version.communicationTopology)).toEqual([
+      canonical,
+      [],
+    ]);
+
+    await expect(
+      service.updateRunConfiguration(runId, {
+        communicationTopology: [{ source: 'planner:1', target: 'worker:1' }],
+      }),
+    ).rejects.toMatchObject({ code: 'RUN_CONFIGURATION_FROZEN' });
+
+    service.stopRun(runId);
+    const workerOne = started.roster.find(
+      (agent) => agent.templateKey === 'worker' && agent.ordinal === 1,
+    )!;
+    await service.updateRunConfiguration(runId, {
+      agentCounts: { worker: 2, reviewer: 1 },
+      communicationTopology: [{ source: 'worker:1', target: 'worker:2' }],
+    });
+    const resumed = await service.resumeRun(runId);
+    expect(resumed.status).toBe('planning');
+    const after = service.getRunDetail(runId);
+    expect(after.configuration.version).toBe(3);
+    expect(after.configuration.appliedCommunicationTopology).toEqual([
+      { source: 'worker:1', target: 'worker:2' },
+    ]);
+    expect(after.configuration.versions.map((version) => version.communicationTopology)).toEqual([
+      canonical,
+      [],
+      [{ source: 'worker:1', target: 'worker:2' }],
+    ]);
+    expect(
+      after.roster.find((agent) => agent.templateKey === 'worker' && agent.ordinal === 1)?.id,
+    ).toBe(workerOne.id);
+  });
+
   it('returns an approved run to plan review when resume migration makes the plan incompatible', async () => {
     const runId = await createApprovedRun(service);
     service.stopRun(runId);

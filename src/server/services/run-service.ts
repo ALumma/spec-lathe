@@ -36,6 +36,13 @@ import type {
   UpdateProjectRepositoryInput,
 } from '../../shared/types';
 import { DEFAULT_BASE_BRANCH } from '../../shared/repository';
+import {
+  canonicalizeCommunicationTopology,
+  communicationTopologySchema,
+  parseStoredCommunicationTopology,
+  topologySlotsForCounts,
+  type CommunicationEdge,
+} from '../../shared/topology';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../../shared/templates';
 import { AppError, conflict, notFound, unprocessable } from '../errors';
 import {
@@ -102,7 +109,7 @@ interface RunConfigurationSnapshot {
   inference: string;
   repository: RunRepositorySnapshot | null;
   environment: RunEnvironmentSnapshot;
-  communicationTopology: unknown[];
+  communicationTopology: CommunicationEdge[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -143,6 +150,7 @@ function buildRunConfigurationSnapshot(input: {
   inference: string;
   repository: RunRepositorySnapshot | null;
   environment: RunEnvironmentSnapshot;
+  communicationTopology: CommunicationEdge[];
 }): RunConfigurationSnapshot {
   return {
     maxAgents: input.maxAgents,
@@ -171,8 +179,55 @@ function buildRunConfigurationSnapshot(input: {
     inference: input.inference,
     repository: input.repository,
     environment: input.environment,
-    communicationTopology: [],
+    communicationTopology: canonicalizeCommunicationTopology(input.communicationTopology),
   };
+}
+
+function normalizeTopologyInput(raw: unknown): CommunicationEdge[] {
+  const parsed = communicationTopologySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw unprocessable('TOPOLOGY_INVALID', 'The communication topology is invalid', {
+      issues: parsed.error.issues.map((issue) => ({
+        path: issue.path.map(String).join('.'),
+        message: issue.message,
+      })),
+    });
+  }
+  return canonicalizeCommunicationTopology(parsed.data);
+}
+
+function assertTopologyFitsRoster(
+  edges: readonly CommunicationEdge[],
+  templates: AgentTemplate[],
+  agentCounts: Record<string, number>,
+): void {
+  const slots = new Set(
+    topologySlotsForCounts(templates, normalizeAgentCounts(templates, agentCounts)).map(
+      (slot) => slot.slot,
+    ),
+  );
+  const issues: { path: string; message: string }[] = [];
+  edges.forEach((edge, index) => {
+    if (!slots.has(edge.source)) {
+      issues.push({
+        path: `${index}.source`,
+        message: `Topology source ${edge.source} is not in the configured roster`,
+      });
+    }
+    if (!slots.has(edge.target)) {
+      issues.push({
+        path: `${index}.target`,
+        message: `Topology target ${edge.target} is not in the configured roster`,
+      });
+    }
+  });
+  if (issues.length > 0) {
+    throw unprocessable(
+      'TOPOLOGY_INVALID',
+      'The communication topology references agents that are not in the configured roster',
+      { issues },
+    );
+  }
 }
 
 function numericRecord(value: unknown): Record<string, number> {
@@ -393,6 +448,7 @@ export class RunService {
   async createRun(
     projectId: string,
     agentCounts: Record<string, number>,
+    communicationTopology: unknown = [],
   ): Promise<CreateRunResult> {
     const project = this.store.getProject(projectId);
     if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
@@ -416,6 +472,8 @@ export class RunService {
 
     const templates = await loadAgentTemplates(this.agentsDir);
     const roster = buildRoster(templates, agentCounts, { maxAgents: this.maxAgents });
+    const topology = normalizeTopologyInput(communicationTopology);
+    assertTopologyFitsRoster(topology, templates, agentCounts);
     const runId = randomUUID();
     const repository: RunRepositorySnapshot = {
       repoUrl: project.repoUrl,
@@ -431,6 +489,7 @@ export class RunService {
         inference: 'standard',
         repository,
         environment: buildEnvironmentSnapshot(this.store),
+        communicationTopology: topology,
       }),
     );
 
@@ -489,6 +548,10 @@ export class RunService {
       integrationResult: resolveIntegrationResult(this.store, runId),
       gitOperations: this.store.listGitOperations(runId),
       confirmations: this.store.listRunConfirmations(runId),
+      communicationTopology: parseStoredCommunicationTopology(
+        this.store.getRunConfig(runId)?.communicationTopology,
+      ),
+      agentMessages: this.store.listAgentMessages(runId),
       configuration: this.getRunConfigurationState(run),
     };
   }
@@ -500,12 +563,18 @@ export class RunService {
     const stagedCounts = numericRecord(config.agentCounts);
     const appliedCounts = numericRecord(latest?.config.agentCounts);
     const templateHashes = stringRecord(latest?.config.templateHashes ?? config.templateHashes);
+    const stagedTopology = parseStoredCommunicationTopology(config.communicationTopology);
+    const appliedTopology = latest
+      ? parseStoredCommunicationTopology(latest.config.communicationTopology)
+      : stagedTopology;
     return {
       version: latest?.version ?? 1,
       agentCounts: stagedCounts,
       appliedAgentCounts:
         Object.keys(appliedCounts).length > 0 ? appliedCounts : { ...stagedCounts },
       templateHashes,
+      communicationTopology: stagedTopology,
+      appliedCommunicationTopology: appliedTopology,
       versions: versions.map<RunConfigVersionSummary>((version) => {
         const environment = environmentSummary(version.config.environment);
         return {
@@ -513,6 +582,9 @@ export class RunService {
           reason: version.reason,
           agentCounts: numericRecord(version.config.agentCounts),
           templateHashes: stringRecord(version.config.templateHashes),
+          communicationTopology: parseStoredCommunicationTopology(
+            version.config.communicationTopology,
+          ),
           ...(environment ? { environment } : {}),
           createdAt: version.createdAt,
         };
@@ -523,7 +595,10 @@ export class RunService {
 
   async updateRunConfiguration(
     runId: string,
-    input: { agentCounts: Record<string, number> },
+    input: {
+      agentCounts?: Record<string, number>;
+      communicationTopology?: CommunicationEdge[];
+    },
   ): Promise<RunDetail> {
     const initial = this.requireRun(runId);
     return this.withRunActionLock(runId, 'update configuration', async () => {
@@ -536,14 +611,23 @@ export class RunService {
         );
       }
       const templates = await loadAgentTemplates(this.agentsDir);
-      buildRoster(templates, input.agentCounts, { maxAgents: this.maxAgents });
-      const normalized = normalizeAgentCounts(templates, input.agentCounts);
-      this.store.stageRunConfiguration(runId, normalized);
+      const config = this.store.getRunConfig(runId) ?? {};
+      const stagedCounts = input.agentCounts ?? numericRecord(config.agentCounts);
+      buildRoster(templates, stagedCounts, { maxAgents: this.maxAgents });
+      const normalized = normalizeAgentCounts(templates, stagedCounts);
+      const topology =
+        input.communicationTopology !== undefined
+          ? normalizeTopologyInput(input.communicationTopology)
+          : parseStoredCommunicationTopology(config.communicationTopology);
+      assertTopologyFitsRoster(topology, templates, normalized);
+      this.store.stageRunConfiguration(runId, normalized, topology);
       this.store.appendEvent({
         runId,
         type: 'run.configuration.staged',
         payload: {
           agentCounts: normalized,
+          communicationTopology: topology,
+          communicationEdgeCount: topology.length,
           status: run.status,
         },
       });
@@ -570,6 +654,8 @@ export class RunService {
       maxAgents: this.maxAgents,
       idFactory: () => randomUUID(),
     });
+    const topology = parseStoredCommunicationTopology(config.communicationTopology);
+    assertTopologyFitsRoster(topology, templates, normalizedCounts);
     const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
     const snapshot = redactRunConfigurationValue(
       buildRunConfigurationSnapshot({
@@ -579,6 +665,7 @@ export class RunService {
         inference: typeof config.inference === 'string' ? config.inference : 'standard',
         repository: repository as RunRepositorySnapshot | null,
         environment: buildEnvironmentSnapshot(this.store),
+        communicationTopology: topology,
       }),
     );
     const versions = this.store.listRunConfigVersions(runId);
@@ -632,6 +719,7 @@ export class RunService {
         retiredAgents: applied.retired,
         agentCounts: snapshot.agentCounts,
         templateHashes: snapshot.templateHashes,
+        communicationEdgeCount: snapshot.communicationTopology.length,
       },
     });
     return {
@@ -1155,12 +1243,18 @@ export class RunService {
       runId,
       inferenceRequests: this.store.listInferenceRequests(runId, filter),
       messages: this.store.listConversationMessages(runId, filter),
+      agentMessages: this.store.listAgentMessages(runId, filter),
       toolCalls: this.store.listToolCalls(runId, filter),
       terminalCommands: this.store.listTerminalCommands(runId, filter),
       checkpoints: this.store.listCheckpoints(runId, filter),
       artifacts: this.store.listArtifacts(runId, filter),
       usage: this.store.listUsageLedger(runId),
     };
+  }
+
+  listAgentMessages(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listAgentMessages(runId, filter);
   }
 
   listInferenceRequests(runId: string, filter: RunHistoryFilter = {}) {

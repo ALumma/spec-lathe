@@ -26,6 +26,15 @@ import {
   type RepositoryInspector,
   type RepositoryToolOutcome,
 } from './repository-inspector';
+import {
+  agentMessageArgumentsSchema,
+  agentMessageToolDefinition,
+  agentToolIsEnabled,
+  formatCommunicationTopology,
+  formatInboundAgentMessage,
+  markAgentMessagesDelivered,
+  sendAgentMessage,
+} from './communication-topology';
 import type { RunService } from './run-service';
 
 const CHAT_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review', 'stopped']);
@@ -268,13 +277,14 @@ export class PlannerService {
       }
       const currentUserMessage = messages.at(-1);
       if (currentUserMessage) conversation.pending.push(currentUserMessage);
+      this.appendPendingPlannerAgentMessages(runId, planner.agent.id, messages, conversation);
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
         purpose: 'planner_chat',
         messages,
         conversation,
-        tools: this.plannerRepositoryTools(),
+        tools: this.plannerTools(runId, planner.agent.id),
         turns: { count: 0 },
         maxTurns: this.plannerMaxTurns(runId, planner.agent.id),
         temperature: 0.2,
@@ -339,7 +349,8 @@ export class PlannerService {
     if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
       conversation.pending.push(messages[0]);
     }
-    const tools = this.plannerRepositoryTools();
+    this.appendPendingPlannerAgentMessages(runId, planner.agent.id, messages, conversation);
+    const tools = this.plannerTools(runId, planner.agent.id);
     const turns = { count: 0 };
     const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
     let nativeStructuredOutput = await this.detectNativeStructuredOutput();
@@ -539,6 +550,9 @@ export class PlannerService {
       'Configured roster:',
       formatRoster(this.store.listRunAgents(run.id).filter((agent) => agent.status !== 'retired')),
       '',
+      'Communication topology:',
+      formatCommunicationTopology(this.store, run.id),
+      '',
       formatCurrentPlan(plan),
       '',
       formatQuestionContext(
@@ -597,6 +611,9 @@ export class PlannerService {
       'Configured roster:',
       formatRoster(this.store.listRunAgents(run.id).filter((agent) => agent.status !== 'retired')),
       '',
+      'Communication topology:',
+      formatCommunicationTopology(this.store, run.id),
+      '',
       formatCurrentPlan(plan),
       '',
       formatQuestionContext(
@@ -623,6 +640,39 @@ export class PlannerService {
       : [];
   }
 
+  private plannerTools(runId: string, agentId: string): InferenceFunctionTool[] {
+    const tools = this.plannerRepositoryTools();
+    const config = this.store.getRunAgentConfig(runId, agentId);
+    if (config && agentToolIsEnabled(config.tools, 'agent_message')) {
+      tools.push(agentMessageToolDefinition);
+    }
+    return tools;
+  }
+
+  private appendPendingPlannerAgentMessages(
+    runId: string,
+    plannerAgentId: string,
+    messages: InferenceMessage[],
+    conversation: { pending: InferenceMessage[] },
+  ): void {
+    const pending = this.store.listUndeliveredAgentMessages(runId, plannerAgentId);
+    if (pending.length === 0) return;
+    for (const message of pending) {
+      const inbound: InferenceMessage = {
+        role: 'user',
+        content: formatInboundAgentMessage(this.store, message),
+      };
+      messages.push(inbound);
+      conversation.pending.push(inbound);
+    }
+    markAgentMessagesDelivered({
+      store: this.store,
+      runId,
+      recipientAgentId: plannerAgentId,
+      messages: pending,
+    });
+  }
+
   private plannerMaxTurns(runId: string, agentId: string): number {
     const config = this.store.getRunAgentConfig(runId, agentId);
     return Math.max(1, config?.maxTurns ?? DEFAULT_PLANNER_MAX_TURNS);
@@ -633,13 +683,35 @@ export class PlannerService {
     agentId: string,
     call: InferenceToolCall,
   ): Promise<RepositoryToolOutcome> {
-    const tools = this.plannerRepositoryTools();
+    const tools = this.plannerTools(runId, agentId);
     let outcome: RepositoryToolOutcome;
 
     if (!tools.some((tool) => tool.function.name === call.name)) {
       outcome = { ok: false, error: `Tool not available: ${call.name}` };
     } else if (call.argumentsError) {
       outcome = { ok: false, error: `Invalid tool arguments: ${call.argumentsError}` };
+    } else if (call.name === 'agent_message') {
+      const parsed = agentMessageArgumentsSchema.safeParse(call.arguments);
+      const sender = this.store.listRunAgents(runId).find((agent) => agent.id === agentId);
+      if (!parsed.success) {
+        outcome = { ok: false, error: 'agent_message requires a recipient and non-empty message' };
+      } else if (!sender) {
+        outcome = { ok: false, error: 'Planner agent not found in this run' };
+      } else {
+        const result = sendAgentMessage({
+          store: this.store,
+          runId,
+          sender,
+          recipientRef: parsed.data.recipient,
+          content: parsed.data.message,
+        });
+        outcome = result.ok
+          ? {
+              ok: true,
+              output: `Message #${result.message.id} sent to ${result.message.recipientAgentId}.`,
+            }
+          : { ok: false, error: result.error };
+      }
     } else {
       try {
         outcome = await this.repositoryInspector!.runTool!(runId, call.name, call.arguments);

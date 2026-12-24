@@ -1,5 +1,6 @@
 import type { EnvironmentState } from '../shared/environment';
 import type { PlanContent } from '../shared/plan';
+import type { CommunicationEdge } from '../shared/topology';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
 import type {
   AgentTemplateSummary,
@@ -206,7 +207,10 @@ export const api = {
 
   updateRunConfiguration(
     runId: string,
-    input: { agentCounts: Record<string, number> },
+    input: {
+      agentCounts?: Record<string, number>;
+      communicationTopology?: CommunicationEdge[];
+    },
   ): Promise<RunDetail> {
     return request(`/runs/${runId}/configuration`, {
       method: 'PUT',

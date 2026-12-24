@@ -157,6 +157,55 @@ function roleAgent(role: string): RunAgentSnapshot {
   };
 }
 
+function messagingPlan(): Plan {
+  return materializePlan(
+    {
+      summary: 'Exchange agent messages along the configured topology.',
+      designMarkdown: '# Design',
+      integrationPolicy: 'auto-merge',
+      assumptions: [],
+      blockingQuestions: [],
+      requirements: [
+        { id: 'R-1', title: 'Send a message', source: 'PRD §1', disposition: 'planned' },
+        { id: 'R-2', title: 'Receive a message', source: 'PRD §2', disposition: 'planned' },
+      ],
+      tasks: [
+        {
+          id: 'T-1',
+          title: 'Send a message',
+          description: 'Message the second worker.',
+          role: 'worker',
+          requirementIds: ['R-1'],
+          dependsOn: [],
+          acceptanceCriteria: ['The message is sent'],
+          fileScopes: ['README.md'],
+        },
+        {
+          id: 'T-2',
+          title: 'Receive a message',
+          description: 'Process the inbound worker message.',
+          role: 'worker',
+          requirementIds: ['R-2'],
+          dependsOn: [],
+          acceptanceCriteria: ['The message is received'],
+          fileScopes: ['README.md'],
+        },
+      ],
+    },
+    1,
+  );
+}
+
+function messagingAgent(ordinal: number): RunAgentSnapshot {
+  return {
+    ...roleAgent('worker'),
+    id: randomUUID(),
+    displayName: `Worker ${ordinal}`,
+    ordinal,
+    tools: ['repo_read', 'repo_write', 'shell', 'tests_run', 'git_commit', 'agent_message'],
+  };
+}
+
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
@@ -184,7 +233,11 @@ describe('AgentRuntime', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  async function createRun(role = 'worker', configOverrides: Record<string, unknown> = {}) {
+  async function createRun(
+    role = 'worker',
+    configOverrides: Record<string, unknown> = {},
+    options: { roster?: RunAgentSnapshot[]; planOverride?: Plan } = {},
+  ) {
     const project = store.createProject({
       id: randomUUID(),
       name: 'Runtime project',
@@ -195,7 +248,8 @@ describe('AgentRuntime', () => {
       repoAccess: 'read',
       credentialRef: null,
     });
-    const agent = roleAgent(role);
+    const roster = options.roster ?? [roleAgent(role)];
+    const agent = roster[0]!;
     const run = store.createRunWithAgents({
       id: randomUUID(),
       projectId: project.id,
@@ -208,7 +262,7 @@ describe('AgentRuntime', () => {
         },
         ...configOverrides,
       },
-      roster: [agent],
+      roster,
     });
 
     const repoPath = join(workspaceRoot, 'runs', run.id, 'repo');
@@ -230,15 +284,16 @@ describe('AgentRuntime', () => {
       vmWorkspacePath: repoPath,
       cloneStatus: 'ready',
     });
-    const content = plan(role);
+    const content = options.planOverride ?? plan(role);
     store.savePlan(run.id, content);
     store.approvePlan(run.id, 1);
     store.startExecution(run.id, content);
-    const task = store.listRunTasks(run.id)[0]!;
+    const tasks = store.listRunTasks(run.id);
+    const task = tasks[0]!;
 
     const worktrees = new WorktreeService({ store, vm, workspaceRoot });
     const runtime = new AgentRuntime({ store, inference, vm, worktrees });
-    return { project, run, agent, task, repoPath, baseCommit, runtime };
+    return { project, run, agent, task, tasks, roster, repoPath, baseCommit, runtime };
   }
 
   it('normalizes legacy dotted template tool names to inference-safe names', () => {
@@ -258,6 +313,10 @@ describe('AgentRuntime', () => {
     );
     expect(names).not.toContain('repo_write');
     expect(names).not.toContain('git_commit');
+    expect(names).not.toContain('agent_message');
+    expect(availableTools(['agent.message']).map((tool) => tool.function.name)).toContain(
+      'agent_message',
+    );
   });
 
   it('completes one task through a fake tool loop and persists evidence', async () => {
@@ -327,6 +386,160 @@ describe('AgentRuntime', () => {
     expect(git(result.task.worktreePath!, ['rev-parse', 'HEAD'])).not.toBe(baseCommit);
     expect(inference.requests).toHaveLength(4);
     expect(inference.requests[0]?.messages[1]?.content).toContain('Task T-1');
+  });
+
+  it('sends and delivers agent messages only along the configured topology', async () => {
+    const workerOne = messagingAgent(1);
+    const workerTwo = messagingAgent(2);
+    const secret = ['github_pat', 'runtime', 'message', 'secret', '12345'].join('_');
+    const { run, tasks, runtime } = await createRun(
+      'worker',
+      { communicationTopology: [{ source: 'worker:1', target: 'worker:2' }] },
+      { roster: [workerOne, workerTwo], planOverride: messagingPlan() },
+    );
+    const sendTask = tasks.find((candidate) => candidate.planTaskId === 'T-1')!;
+    const receiveTask = tasks.find((candidate) => candidate.planTaskId === 'T-2')!;
+
+    inference.responses.push(
+      response([
+        {
+          name: 'agent_message',
+          args: {
+            recipient: workerTwo.id,
+            message: `Please verify the marker using ${secret}.`,
+          },
+        },
+      ]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Sent the verification request.',
+            acceptanceCriteria: [
+              { criterion: 'The message is sent', evidence: 'agent_message succeeded.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const sent = await runtime.runTask(run.id, sendTask.id, { agentId: workerOne.id });
+    expect(sent.task.status).toBe('succeeded');
+    expect(inference.requests[0]?.messages[0]?.content).toContain(
+      `You may use agent_message only with these permitted recipients`,
+    );
+    expect(inference.requests[0]?.messages[0]?.content).toContain(workerTwo.id);
+    expect(inference.requests[0]?.tools?.map((tool) => tool.function.name)).toContain(
+      'agent_message',
+    );
+
+    const messages = store.listAgentMessages(run.id);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      senderAgentId: workerOne.id,
+      recipientAgentId: workerTwo.id,
+      taskId: sendTask.id,
+      deliveredAt: null,
+    });
+    expect(messages[0]?.content).toContain('[redacted]');
+    expect(messages[0]?.content).not.toContain(secret);
+    expect(store.listEvents(run.id).some((event) => event.type === 'agent.message.sent')).toBe(
+      true,
+    );
+    expect(
+      store.listToolCalls(run.id).find((call) => call.toolName === 'agent_message'),
+    ).toMatchObject({
+      status: 'completed',
+      ok: true,
+    });
+
+    inference.responses.push(
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Processed the inbound message.',
+            acceptanceCriteria: [
+              { criterion: 'The message is received', evidence: 'Inbound context delivered.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+    const received = await runtime.runTask(run.id, receiveTask.id, { agentId: workerTwo.id });
+    expect(received.task.status).toBe('succeeded');
+    const inboundMessages = inference.requests[2]?.messages ?? [];
+    expect(
+      inboundMessages.some(
+        (message) =>
+          message.role === 'user' &&
+          typeof message.content === 'string' &&
+          message.content.includes('Agent message from Worker 1') &&
+          message.content.includes('Please verify the marker'),
+      ),
+    ).toBe(true);
+    const delivered = store.listAgentMessages(run.id)[0]!;
+    expect(delivered.deliveredAt).toBeTruthy();
+    expect(store.listEvents(run.id).some((event) => event.type === 'agent.message.delivered')).toBe(
+      true,
+    );
+    expect(store.listAgentMessages(run.id, { agentId: workerTwo.id })).toHaveLength(1);
+    expect(store.listAgentMessages(run.id, { agentId: 'someone-else' })).toEqual([]);
+  });
+
+  it('rejects agent messages that are not permitted by the configured topology', async () => {
+    const workerOne = messagingAgent(1);
+    const workerTwo = messagingAgent(2);
+    const { run, tasks, runtime } = await createRun(
+      'worker',
+      { communicationTopology: [{ source: 'planner:1', target: 'worker:1' }] },
+      { roster: [workerOne, workerTwo], planOverride: messagingPlan() },
+    );
+    const sendTask = tasks.find((candidate) => candidate.planTaskId === 'T-1')!;
+    inference.responses.push(
+      response([
+        {
+          name: 'agent_message',
+          args: { recipient: workerTwo.id, message: 'This edge is not configured.' },
+        },
+      ]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Completed without sending.',
+            acceptanceCriteria: [
+              { criterion: 'The message is sent', evidence: 'The edge was forbidden.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const sent = await runtime.runTask(run.id, sendTask.id, { agentId: workerOne.id });
+    expect(sent.task.status).toBe('succeeded');
+    expect(store.listAgentMessages(run.id)).toEqual([]);
+    expect(inference.requests[0]?.messages[0]?.content).toContain(
+      'No outgoing agent_message recipients are permitted',
+    );
+    const evidence = store.listTaskEvidence(sendTask.id);
+    expect(
+      evidence.some(
+        (entry) =>
+          entry.kind === 'tool' &&
+          (entry.payload as { name?: string }).name === 'agent_message' &&
+          JSON.stringify(entry.payload).includes('COMMUNICATION_NOT_ALLOWED'),
+      ),
+    ).toBe(true);
+    expect(store.listEvents(run.id).some((event) => event.type === 'agent.message.sent')).toBe(
+      false,
+    );
   });
 
   it('persists full inference, conversation, tool, terminal, checkpoint, and artifact history with redaction', async () => {

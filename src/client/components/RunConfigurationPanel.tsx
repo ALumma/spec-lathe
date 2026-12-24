@@ -1,14 +1,23 @@
 import { useEffect, useState } from 'react';
 import type { RunStatus } from '../../shared/status';
+import {
+  filterTopologyForSlots,
+  topologySlotsForCounts,
+  type CommunicationEdge,
+} from '../../shared/topology';
 import type { AgentTemplateSummary, RunConfigurationState } from '../../shared/types';
 import { RosterBuilder } from './RosterBuilder';
+import { TopologyEditor } from './TopologyEditor';
 
 interface RunConfigurationPanelProps {
   runStatus: RunStatus;
   configuration: RunConfigurationState;
   templates: AgentTemplateSummary[];
   busy: boolean;
-  onSave: (agentCounts: Record<string, number>) => Promise<void> | void;
+  onSave: (
+    agentCounts: Record<string, number>,
+    communicationTopology: CommunicationEdge[],
+  ) => Promise<void> | void;
 }
 
 export function RunConfigurationPanel({
@@ -19,29 +28,53 @@ export function RunConfigurationPanel({
   onSave,
 }: RunConfigurationPanelProps) {
   const stagedSignature = JSON.stringify(configuration.agentCounts);
+  const topologySignature = JSON.stringify(configuration.communicationTopology);
   const [counts, setCounts] = useState<Record<string, number>>(() => ({
     ...configuration.agentCounts,
   }));
+  const [topology, setTopology] = useState<CommunicationEdge[]>(() => [
+    ...configuration.communicationTopology,
+  ]);
 
   useEffect(() => {
     setCounts({ ...configuration.agentCounts });
+    setTopology([...configuration.communicationTopology]);
     // Reset the form when a new applied/staged configuration arrives.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configuration.version, stagedSignature]);
+  }, [configuration.version, stagedSignature, topologySignature]);
 
   const configurable = templates.filter((template) => template.role !== 'planner');
   const stagedCountsChanged = configurable.some(
     (template) => (counts[template.key] ?? 0) !== (configuration.agentCounts[template.key] ?? 0),
   );
+  const stagedTopologyChanged = JSON.stringify(topology) !== topologySignature;
   const pendingCounts = configurable.some(
     (template) =>
       (configuration.agentCounts[template.key] ?? 0) !==
       (configuration.appliedAgentCounts[template.key] ?? 0),
   );
+  const pendingTopology =
+    JSON.stringify(configuration.communicationTopology) !==
+    JSON.stringify(configuration.appliedCommunicationTopology);
   const pendingTemplates = templates.filter(
     (template) => configuration.templateHashes[template.key] !== template.hash,
   );
-  const hasPendingChanges = stagedCountsChanged || pendingCounts || pendingTemplates.length > 0;
+  const hasPendingChanges =
+    stagedCountsChanged ||
+    stagedTopologyChanged ||
+    pendingCounts ||
+    pendingTopology ||
+    pendingTemplates.length > 0;
+
+  const handleCountChange = (key: string, count: number) => {
+    const nextCounts = { ...counts, [key]: count };
+    setCounts(nextCounts);
+    const slots = topologySlotsForCounts(templates, nextCounts);
+    setTopology((current) => {
+      const filtered = filterTopologyForSlots(current, slots);
+      return filtered.length === current.length ? current : filtered;
+    });
+  };
 
   return (
     <section className="panel run-configuration" aria-labelledby="run-configuration-title">
@@ -82,16 +115,24 @@ export function RunConfigurationPanel({
           <RosterBuilder
             templates={templates}
             counts={counts}
-            onChange={(key, count) => setCounts((current) => ({ ...current, [key]: count }))}
+            onChange={handleCountChange}
             disabled={busy}
+          />
+
+          <TopologyEditor
+            templates={templates}
+            counts={counts}
+            edges={topology}
+            disabled={busy}
+            onChange={setTopology}
           />
 
           <div className="run-configuration__actions">
             <button
               className="button button--primary"
               type="button"
-              onClick={() => void onSave(counts)}
-              disabled={busy || !stagedCountsChanged}
+              onClick={() => void onSave(counts, topology)}
+              disabled={busy || (!stagedCountsChanged && !stagedTopologyChanged)}
             >
               {busy ? 'Saving…' : 'Save configuration'}
             </button>
@@ -113,6 +154,13 @@ export function RunConfigurationPanel({
             onChange={() => undefined}
             disabled
           />
+          <TopologyEditor
+            templates={templates}
+            counts={configuration.appliedAgentCounts}
+            edges={configuration.appliedCommunicationTopology}
+            onChange={() => undefined}
+            disabled
+          />
         </>
       )}
 
@@ -131,6 +179,9 @@ export function RunConfigurationPanel({
                   {Object.entries(version.agentCounts)
                     .map(([key, count]) => `${key}: ${count}`)
                     .join(', ') || 'no configurable agents'}
+                </p>
+                <p className="fine-print">
+                  Communication edges: {version.communicationTopology.length}
                 </p>
                 {version.environment &&
                 (version.environment.variables.length > 0 ||

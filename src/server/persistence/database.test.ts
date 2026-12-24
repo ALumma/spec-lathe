@@ -52,10 +52,11 @@ describe('database migrations', () => {
   it('creates the complete schema from an empty database', () => {
     const db = openDatabase(':memory:');
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(db.pragma('user_version', { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
     expect(tableNames(db)).toEqual(
       expect.arrayContaining([
+        'agent_messages',
         'agent_sessions',
         'confirmations',
         'conversation_messages',
@@ -114,6 +115,17 @@ describe('database migrations', () => {
       'created_at',
       'updated_at',
     ]);
+    expect(columnNames(db, 'agent_messages')).toEqual([
+      'id',
+      'run_id',
+      'sender_agent_id',
+      'recipient_agent_id',
+      'task_id',
+      'attempt_id',
+      'content',
+      'created_at',
+      'delivered_at',
+    ]);
 
     db.close();
   });
@@ -132,7 +144,7 @@ describe('database migrations', () => {
 
     const db = openDatabase(path);
 
-    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(appliedVersions(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(tableNames(db)).toEqual(expect.arrayContaining(['tasks', 'vm_instances', 'runs']));
     expect(
       db
@@ -158,7 +170,7 @@ describe('database migrations', () => {
     first.close();
     const second = openDatabase(path);
 
-    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(appliedVersions(second)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(tableNames(second)).toContain('schema_migrations');
     second.close();
   });

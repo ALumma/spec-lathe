@@ -37,12 +37,15 @@ function configuration(overrides: Partial<RunConfigurationState> = {}): RunConfi
     agentCounts: { worker: 1 },
     appliedAgentCounts: { worker: 1 },
     templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+    communicationTopology: [],
+    appliedCommunicationTopology: [],
     versions: [
       {
         version: 1,
         reason: 'run_created',
         agentCounts: { worker: 1 },
         templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+        communicationTopology: [],
         environment: { variables: ['API_BASE_URL'], secrets: ['DEPLOY_TOKEN'] },
         createdAt: '2026-12-21T00:00:00.000Z',
       },
@@ -79,7 +82,7 @@ describe('RunConfigurationPanel', () => {
 
     expect(screen.getByRole('button', { name: 'Save configuration' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Save configuration' }));
-    expect(onSave).toHaveBeenCalledWith({ worker: 2 });
+    expect(onSave).toHaveBeenCalledWith({ worker: 2 }, []);
   });
 
   it('shows version history with disabled editing for active runs', () => {
@@ -124,5 +127,65 @@ describe('RunConfigurationPanel', () => {
       screen.getByText(/Pending configuration changes will be recorded as v2/),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save configuration' })).toBeDisabled();
+  });
+  it('edits communication topology and prunes edges when roster counts shrink', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(
+      <RunConfigurationPanel
+        runStatus="stopped"
+        configuration={configuration()}
+        templates={templates}
+        busy={false}
+        onSave={onSave}
+      />,
+    );
+
+    await user.selectOptions(screen.getByLabelText('From agent'), 'planner:1');
+    await user.selectOptions(screen.getByLabelText('To agent'), 'worker:1');
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+
+    expect(screen.getByText(/Planner \(planner\) → Worker 1 \(worker\)/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save configuration' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Save configuration' }));
+    expect(onSave).toHaveBeenCalledWith({ worker: 1 }, [
+      { source: 'planner:1', target: 'worker:1' },
+    ]);
+
+    const workerInput = screen.getByLabelText('Worker instances');
+    await user.clear(workerInput);
+    await user.type(workerInput, '0');
+    expect(screen.queryByText(/Planner \(planner\) → Worker 1 \(worker\)/)).not.toBeInTheDocument();
+    expect(screen.getByText(/No communication edges configured/)).toBeInTheDocument();
+  });
+
+  it('shows applied communication topology read-only while active', () => {
+    render(
+      <RunConfigurationPanel
+        runStatus="executing"
+        configuration={configuration({
+          canEdit: false,
+          communicationTopology: [{ source: 'planner:1', target: 'worker:1' }],
+          appliedCommunicationTopology: [{ source: 'planner:1', target: 'worker:1' }],
+          versions: [
+            {
+              version: 1,
+              reason: 'run_created',
+              agentCounts: { worker: 1 },
+              templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+              communicationTopology: [{ source: 'planner:1', target: 'worker:1' }],
+              createdAt: '2026-12-21T00:00:00.000Z',
+            },
+          ],
+        })}
+        templates={templates}
+        busy={false}
+        onSave={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Planner \(planner\) → Worker 1 \(worker\)/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add connection' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Remove connection/ })).not.toBeInTheDocument();
   });
 });

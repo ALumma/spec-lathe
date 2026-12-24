@@ -168,8 +168,10 @@ function redactRunConfigurationNode(value: unknown, path: string[]): unknown {
   if (typeof value === 'string') {
     // Environment snapshot entries contain non-secret variable values and
     // metadata; redacting them would make the persisted snapshot differ from
-    // the freshly computed snapshot on every resume.
-    if (path[0] === 'environment') return value;
+    // the freshly computed snapshot on every resume. Topology edges hold only
+    // slot identifiers, including user-controlled template slots such as
+    // `token:1`, so they must round-trip without assignment-pattern redaction.
+    if (path[0] === 'environment' || path[0] === 'communicationTopology') return value;
     return redactText(value);
   }
   if (Array.isArray(value)) {

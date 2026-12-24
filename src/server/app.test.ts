@@ -353,6 +353,7 @@ describe('control-plane API', () => {
       runId: created.run.id,
       inferenceRequests: [],
       messages: [],
+      agentMessages: [],
       toolCalls: [],
       terminalCommands: [],
       checkpoints: [],
@@ -1311,6 +1312,87 @@ describe('control-plane API', () => {
     } finally {
       await rm(join(agentsDir, 'race-template.md'), { force: true });
     }
+  });
+
+  it('configures communication topology through the API and exposes agent-message history', async () => {
+    const project = await createProject('Topology API project');
+    const created = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${project.id}/runs`,
+      payload: {
+        agentCounts: { worker: 2, reviewer: 1 },
+        communicationTopology: [{ source: 'worker:1', target: 'worker:2' }],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const runId = created.json().run.id as string;
+
+    const detail = await app.inject({ method: 'GET', url: `/api/runs/${runId}` });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().communicationTopology).toEqual([
+      { source: 'worker:1', target: 'worker:2' },
+    ]);
+    expect(detail.json().configuration).toMatchObject({
+      communicationTopology: [{ source: 'worker:1', target: 'worker:2' }],
+      appliedCommunicationTopology: [{ source: 'worker:1', target: 'worker:2' }],
+    });
+    expect(detail.json().configuration.versions[0].communicationTopology).toEqual([
+      { source: 'worker:1', target: 'worker:2' },
+    ]);
+    expect(detail.json().agentMessages).toEqual([]);
+
+    const staged = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: {
+        communicationTopology: [
+          { source: 'planner:1', target: 'worker:1' },
+          { source: 'worker:1', target: 'worker:2' },
+        ],
+      },
+    });
+    expect(staged.statusCode).toBe(200);
+    expect(staged.json().configuration.agentCounts).toMatchObject({ worker: 2, reviewer: 1 });
+    expect(staged.json().configuration.communicationTopology).toEqual([
+      { source: 'planner:1', target: 'worker:1' },
+      { source: 'worker:1', target: 'worker:2' },
+    ]);
+
+    const invalidMissingSlot = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: {
+        communicationTopology: [{ source: 'planner:1', target: 'worker:3' }],
+      },
+    });
+    expect(invalidMissingSlot.statusCode).toBe(422);
+    expect(invalidMissingSlot.json().error.code).toBe('TOPOLOGY_INVALID');
+
+    const invalidSelfEdge = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: {
+        communicationTopology: [{ source: 'worker:1', target: 'worker:1' }],
+      },
+    });
+    expect(invalidSelfEdge.statusCode).toBe(400);
+    expect(invalidSelfEdge.json().error.code).toBe('INVALID_REQUEST');
+
+    const messages = await app.inject({
+      method: 'GET',
+      url: `/api/runs/${runId}/agent-messages`,
+    });
+    expect(messages.statusCode).toBe(200);
+    expect(messages.json()).toEqual({ messages: [] });
+
+    await app.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    const frozen = await app.inject({
+      method: 'PUT',
+      url: `/api/runs/${runId}/configuration`,
+      payload: { communicationTopology: [] },
+    });
+    expect(frozen.statusCode).toBe(409);
+    expect(frozen.json().error.code).toBe('RUN_CONFIGURATION_FROZEN');
   });
 
   it('stages draft configuration edits and versions them when planning starts', async () => {
