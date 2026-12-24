@@ -47,7 +47,9 @@ import {
 } from '../domain/templates';
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
+import { redactRunConfigurationValue } from '../redaction';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
+import { ConfigurationLock, defaultConfigurationLock } from './configuration-lock';
 import type { RunFinalizer } from './run-finalization-service';
 import { buildRunReport, resolveIntegrationResult } from './run-report';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
@@ -86,6 +88,11 @@ interface EffectiveTemplateSnapshot {
   sourcePath: string;
 }
 
+interface RunEnvironmentSnapshot {
+  variables: { name: string; value: string; valueHash: string }[];
+  secrets: { name: string; updatedAt: string; vmPath: string }[];
+}
+
 interface RunConfigurationSnapshot {
   [key: string]: unknown;
   maxAgents: number;
@@ -94,6 +101,7 @@ interface RunConfigurationSnapshot {
   templates: Record<string, EffectiveTemplateSnapshot>;
   inference: string;
   repository: RunRepositorySnapshot | null;
+  environment: RunEnvironmentSnapshot;
   communicationTopology: unknown[];
 }
 
@@ -113,12 +121,28 @@ function normalizeAgentCounts(
   return normalized;
 }
 
+function buildEnvironmentSnapshot(store: Store): RunEnvironmentSnapshot {
+  return {
+    variables: store.listEnvironmentVariables().map((variable) => ({
+      name: variable.name,
+      value: variable.value,
+      valueHash: sha256(variable.value),
+    })),
+    secrets: store.listEnvironmentSecrets().map((secret) => ({
+      name: secret.name,
+      updatedAt: secret.updatedAt,
+      vmPath: secret.vmPath,
+    })),
+  };
+}
+
 function buildRunConfigurationSnapshot(input: {
   maxAgents: number;
   templates: AgentTemplate[];
   agentCounts: Record<string, number>;
   inference: string;
   repository: RunRepositorySnapshot | null;
+  environment: RunEnvironmentSnapshot;
 }): RunConfigurationSnapshot {
   return {
     maxAgents: input.maxAgents,
@@ -146,6 +170,7 @@ function buildRunConfigurationSnapshot(input: {
     ),
     inference: input.inference,
     repository: input.repository,
+    environment: input.environment,
     communicationTopology: [],
   };
 }
@@ -166,6 +191,20 @@ function stringRecord(value: unknown): Record<string, string> {
       (entry): entry is [string, string] => typeof entry[1] === 'string',
     ),
   );
+}
+
+function environmentSummary(value: unknown): RunConfigVersionSummary['environment'] {
+  if (!isRecord(value)) return undefined;
+  const names = (entries: unknown): string[] =>
+    Array.isArray(entries)
+      ? entries
+          .map((entry) => (isRecord(entry) && typeof entry.name === 'string' ? entry.name : null))
+          .filter((name): name is string => name !== null)
+      : [];
+  return {
+    variables: names(value.variables),
+    secrets: names(value.secrets),
+  };
 }
 
 export interface CreateRunResult {
@@ -198,6 +237,7 @@ export class RunService {
     private readonly worktrees?: RunWorktreeProvisioner,
     private readonly execution?: ExecutionStarter,
     private readonly finalizer?: RunFinalizer,
+    private readonly configurationLock: ConfigurationLock = defaultConfigurationLock,
   ) {}
 
   private assertRunActionAvailable(runId: string, action: string): void {
@@ -244,15 +284,19 @@ export class RunService {
   }
 
   async createTemplate(input: CreateAgentTemplateInput): Promise<AgentTemplateSummary> {
-    this.assertTemplateEditingAllowed();
-    const template = await createAgentTemplate(this.agentsDir, input);
-    return toAgentTemplateSummary(template);
+    return this.configurationLock.runExclusive(async () => {
+      this.assertTemplateEditingAllowed();
+      const template = await createAgentTemplate(this.agentsDir, input);
+      return toAgentTemplateSummary(template);
+    });
   }
 
   async updateTemplate(key: string, input: AgentTemplateInput): Promise<AgentTemplateSummary> {
-    this.assertTemplateEditingAllowed();
-    const template = await updateAgentTemplate(this.agentsDir, key, input);
-    return toAgentTemplateSummary(template);
+    return this.configurationLock.runExclusive(async () => {
+      this.assertTemplateEditingAllowed();
+      const template = await updateAgentTemplate(this.agentsDir, key, input);
+      return toAgentTemplateSummary(template);
+    });
   }
 
   createProject(input: CreateProjectInput): Project {
@@ -379,13 +423,16 @@ export class RunService {
       repoAccess: project.repoAccess,
       credentialRef: project.credentialRef,
     };
-    const config = buildRunConfigurationSnapshot({
-      maxAgents: this.maxAgents,
-      templates,
-      agentCounts,
-      inference: 'standard',
-      repository,
-    });
+    const config = redactRunConfigurationValue(
+      buildRunConfigurationSnapshot({
+        maxAgents: this.maxAgents,
+        templates,
+        agentCounts,
+        inference: 'standard',
+        repository,
+        environment: buildEnvironmentSnapshot(this.store),
+      }),
+    );
 
     const run = this.store.createRunWithAgents({
       id: runId,
@@ -459,13 +506,17 @@ export class RunService {
       appliedAgentCounts:
         Object.keys(appliedCounts).length > 0 ? appliedCounts : { ...stagedCounts },
       templateHashes,
-      versions: versions.map<RunConfigVersionSummary>((version) => ({
-        version: version.version,
-        reason: version.reason,
-        agentCounts: numericRecord(version.config.agentCounts),
-        templateHashes: stringRecord(version.config.templateHashes),
-        createdAt: version.createdAt,
-      })),
+      versions: versions.map<RunConfigVersionSummary>((version) => {
+        const environment = environmentSummary(version.config.environment);
+        return {
+          version: version.version,
+          reason: version.reason,
+          agentCounts: numericRecord(version.config.agentCounts),
+          templateHashes: stringRecord(version.config.templateHashes),
+          ...(environment ? { environment } : {}),
+          createdAt: version.createdAt,
+        };
+      }),
       canEdit: run.status === 'draft' || run.status === 'stopped',
     };
   }
@@ -520,13 +571,16 @@ export class RunService {
       idFactory: () => randomUUID(),
     });
     const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
-    const snapshot = buildRunConfigurationSnapshot({
-      maxAgents: this.maxAgents,
-      templates,
-      agentCounts: normalizedCounts,
-      inference: typeof config.inference === 'string' ? config.inference : 'standard',
-      repository: repository as RunRepositorySnapshot | null,
-    });
+    const snapshot = redactRunConfigurationValue(
+      buildRunConfigurationSnapshot({
+        maxAgents: this.maxAgents,
+        templates,
+        agentCounts: normalizedCounts,
+        inference: typeof config.inference === 'string' ? config.inference : 'standard',
+        repository: repository as RunRepositorySnapshot | null,
+        environment: buildEnvironmentSnapshot(this.store),
+      }),
+    );
     const versions = this.store.listRunConfigVersions(runId);
     const latest = versions.at(-1);
     if (latest && JSON.stringify(latest.config) === JSON.stringify(snapshot)) {
@@ -1178,29 +1232,31 @@ export class RunService {
 
   async startRun(runId: string): Promise<Run> {
     const initial = this.requireRun(runId);
-    return this.withRunActionLock(runId, 'start run', async () => {
-      const run = this.requireRun(initial.id);
-      if (run.status !== 'draft') {
-        throw conflict('RUN_NOT_DRAFT', `Run ${runId} cannot start from status ${run.status}`);
-      }
-      this.assertNoOtherActiveRun(runId);
+    return this.withRunActionLock(runId, 'start run', () =>
+      this.configurationLock.runExclusive(async () => {
+        const run = this.requireRun(initial.id);
+        if (run.status !== 'draft') {
+          throw conflict('RUN_NOT_DRAFT', `Run ${runId} cannot start from status ${run.status}`);
+        }
+        this.assertNoOtherActiveRun(runId);
 
-      const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
-      const migration = await this.applyEffectiveConfiguration(runId, 'start');
-      const updated = this.store.startRun(runId);
-      this.store.appendEvent({
-        runId,
-        type: 'run.started',
-        payload: {
-          status: updated.status,
-          workspacePath: workspace?.vmWorkspacePath ?? null,
-          baseCommit: workspace?.baseCommit ?? null,
-          configVersion: migration.version,
-          configurationMigrated: migration.migrated,
-        },
-      });
-      return updated;
-    });
+        const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
+        const migration = await this.applyEffectiveConfiguration(runId, 'start');
+        const updated = this.store.startRun(runId);
+        this.store.appendEvent({
+          runId,
+          type: 'run.started',
+          payload: {
+            status: updated.status,
+            workspacePath: workspace?.vmWorkspacePath ?? null,
+            baseCommit: workspace?.baseCommit ?? null,
+            configVersion: migration.version,
+            configurationMigrated: migration.migrated,
+          },
+        });
+        return updated;
+      }),
+    );
   }
 
   validatePlanForRun(runId: string, rawPlan: unknown): { plan?: PlanContent; issues: PlanIssue[] } {
@@ -1506,71 +1562,73 @@ export class RunService {
 
   async resumeRun(runId: string): Promise<Run> {
     const initial = this.requireRun(runId);
-    return this.withRunActionLock(runId, 'resume run', async () => {
-      const run = this.requireRun(initial.id);
-      if (run.status !== 'stopped') {
-        throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
-      }
-      this.assertNoOtherActiveRun(runId);
+    return this.withRunActionLock(runId, 'resume run', () =>
+      this.configurationLock.runExclusive(async () => {
+        const run = this.requireRun(initial.id);
+        if (run.status !== 'stopped') {
+          throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
+        }
+        this.assertNoOtherActiveRun(runId);
 
-      const migration = await this.applyEffectiveConfiguration(runId, 'resume');
-      const plan = this.store.getPlan(runId);
-      let planValidationIssues: PlanIssue[] = [];
-      let nextStatus: RunStatus;
-      if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
-        planValidationIssues = plan
-          ? validatePlanAgainstRoster(
-              plan,
-              this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
-            )
-          : [];
-        nextStatus = planValidationIssues.length > 0 ? 'plan_review' : 'approved';
-      } else if (run.planVersion > 0) {
-        const hasUnresolved = plan
-          ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
-          : false;
-        nextStatus = hasUnresolved ? 'awaiting_answers' : 'plan_review';
-      } else {
-        nextStatus = 'planning';
-      }
-      const updated = this.store.resumeRun(runId, nextStatus);
-      const invalidated = this.store.invalidatePendingWorktreeCleanupConfirmations(
-        runId,
-        'Run was resumed after the cleanup confirmation was requested',
-      );
-      if (invalidated > 0) {
+        const migration = await this.applyEffectiveConfiguration(runId, 'resume');
+        const plan = this.store.getPlan(runId);
+        let planValidationIssues: PlanIssue[] = [];
+        let nextStatus: RunStatus;
+        if (run.approvedPlanVersion === run.planVersion && run.planVersion > 0) {
+          planValidationIssues = plan
+            ? validatePlanAgainstRoster(
+                plan,
+                this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired'),
+              )
+            : [];
+          nextStatus = planValidationIssues.length > 0 ? 'plan_review' : 'approved';
+        } else if (run.planVersion > 0) {
+          const hasUnresolved = plan
+            ? this.questionState(runId, plan).unresolvedQuestionIds.length > 0
+            : false;
+          nextStatus = hasUnresolved ? 'awaiting_answers' : 'plan_review';
+        } else {
+          nextStatus = 'planning';
+        }
+        const updated = this.store.resumeRun(runId, nextStatus);
+        const invalidated = this.store.invalidatePendingWorktreeCleanupConfirmations(
+          runId,
+          'Run was resumed after the cleanup confirmation was requested',
+        );
+        if (invalidated > 0) {
+          this.store.appendEvent({
+            runId,
+            type: 'run.worktree.cleanup_invalidated',
+            payload: {
+              count: invalidated,
+              reason: 'Run was resumed after the cleanup confirmation was requested',
+            },
+          });
+        }
+        if (planValidationIssues.length > 0) {
+          this.store.appendEvent({
+            runId,
+            type: 'run.plan.revalidation_failed',
+            payload: {
+              planVersion: run.planVersion,
+              issues: planValidationIssues,
+              nextStatus,
+            },
+          });
+        }
         this.store.appendEvent({
           runId,
-          type: 'run.worktree.cleanup_invalidated',
+          type: 'run.resumed',
           payload: {
-            count: invalidated,
-            reason: 'Run was resumed after the cleanup confirmation was requested',
+            status: nextStatus,
+            configVersion: migration.version,
+            configurationMigrated: migration.migrated,
+            ...(planValidationIssues.length > 0 ? { planValidationIssues } : {}),
           },
         });
-      }
-      if (planValidationIssues.length > 0) {
-        this.store.appendEvent({
-          runId,
-          type: 'run.plan.revalidation_failed',
-          payload: {
-            planVersion: run.planVersion,
-            issues: planValidationIssues,
-            nextStatus,
-          },
-        });
-      }
-      this.store.appendEvent({
-        runId,
-        type: 'run.resumed',
-        payload: {
-          status: nextStatus,
-          configVersion: migration.version,
-          configurationMigrated: migration.migrated,
-          ...(planValidationIssues.length > 0 ? { planValidationIssues } : {}),
-        },
-      });
-      return updated;
-    });
+        return updated;
+      }),
+    );
   }
 
   async startExecution(runId: string): Promise<Run> {

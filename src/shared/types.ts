@@ -470,6 +470,10 @@ export interface RunConfigVersionSummary {
   reason: string;
   agentCounts: Record<string, number>;
   templateHashes: Record<string, string>;
+  environment?: {
+    variables: string[];
+    secrets: string[];
+  };
   createdAt: string;
 }
 

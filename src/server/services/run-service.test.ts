@@ -6,9 +6,29 @@ import type { PlanContent } from '../../shared/plan';
 import type { RunWorkspace, RunWorktree } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { EMPTY_TASK_USAGE, Store } from '../persistence/store';
+import type { VmCommandExecutor } from '../vm/command-executor';
+import { ConfigurationLock } from './configuration-lock';
+import { EnvironmentConfigService } from './environment-config-service';
 import { ExecutionScheduler } from './execution-scheduler';
 import { RunService, type ExecutionStarter, type RunWorktreeProvisioner } from './run-service';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
+
+const templateWriteHooks = vi.hoisted(() => ({
+  gate: null as Promise<void> | null,
+  reached: null as (() => void) | null,
+}));
+
+vi.mock('../domain/templates', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../domain/templates')>();
+  return {
+    ...actual,
+    updateAgentTemplate: async (...args: Parameters<typeof actual.updateAgentTemplate>) => {
+      templateWriteHooks.reached?.();
+      if (templateWriteHooks.gate) await templateWriteHooks.gate;
+      return actual.updateAgentTemplate(...args);
+    },
+  };
+});
 
 function templateMarkdown(options: {
   key: string;
@@ -1472,5 +1492,365 @@ describe('RunService repository credential gate', () => {
     expect(
       store.listEvents(runId).some((event) => event.type === 'run.configuration.versioned'),
     ).toBe(true);
+  });
+
+  it('preserves template keys that collide with sensitive redaction names', async () => {
+    const tokenPath = join(agentsDir, 'token.md');
+    await writeFile(
+      tokenPath,
+      templateMarkdown({ key: 'token', name: 'Token Worker', role: 'worker' }),
+    );
+    try {
+      const project = service.createProject({
+        name: 'Sensitive template key project',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+      const created = await service.createRun(project.id, { token: 1, reviewer: 1 });
+      const runId = created.run.id;
+      const templateHash = (await service.listTemplates()).find(
+        (template) => template.key === 'token',
+      )!.hash;
+
+      const initial = service.getRunDetail(runId);
+      expect(initial.configuration.agentCounts.token).toBe(1);
+      expect(initial.configuration.templateHashes.token).toBe(templateHash);
+      const initialConfig = store.getRunConfig(runId)!;
+      expect((initialConfig.agentCounts as Record<string, unknown>).token).toBe(1);
+      expect((initialConfig.templates as Record<string, unknown>).token).toEqual(
+        expect.objectContaining({ key: 'token' }),
+      );
+
+      await service.startRun(runId);
+      const started = service.getRunDetail(runId);
+      expect(started.configuration.version).toBe(1);
+      expect(started.configuration.versions).toHaveLength(1);
+      expect(started.configuration.agentCounts.token).toBe(1);
+      expect(
+        started.roster.find((agent) => agent.templateKey === 'token' && agent.ordinal === 1)
+          ?.status,
+      ).toBe('idle');
+
+      service.stopRun(runId);
+      await service.resumeRun(runId);
+      const resumed = service.getRunDetail(runId);
+      expect(resumed.configuration.version).toBe(1);
+      expect(resumed.configuration.versions).toHaveLength(1);
+
+      service.stopRun(runId);
+      await service.updateRunConfiguration(runId, {
+        agentCounts: { token: 2, reviewer: 1 },
+      });
+      expect(service.getRunDetail(runId).configuration.agentCounts.token).toBe(2);
+      await service.resumeRun(runId);
+      const migrated = service.getRunDetail(runId);
+      expect(migrated.configuration.version).toBe(2);
+      expect(migrated.configuration.agentCounts.token).toBe(2);
+      expect(migrated.configuration.templateHashes.token).toBe(templateHash);
+      expect(
+        migrated.roster.find((agent) => agent.templateKey === 'token' && agent.ordinal === 2),
+      ).toBeTruthy();
+      const latestConfig = store.getRunConfig(runId)!;
+      expect((latestConfig.agentCounts as Record<string, unknown>).token).toBe(2);
+      expect((latestConfig.templates as Record<string, unknown>).token).toEqual(
+        expect.objectContaining({ key: 'token' }),
+      );
+      const versioned = migrated.events.findLast(
+        (event) => event.type === 'run.configuration.versioned',
+      );
+      expect(
+        (versioned?.payload as { agentCounts?: Record<string, number> }).agentCounts?.token,
+      ).toBe(2);
+    } finally {
+      await rm(tokenPath, { force: true });
+    }
+  });
+
+  it('versions environment configuration changes when a stopped run resumes', async () => {
+    const runId = await createPlanningRun();
+    const initial = service.getRunDetail(runId);
+    expect(initial.configuration.versions[0]?.environment).toEqual({
+      variables: [],
+      secrets: [],
+    });
+    store.upsertEnvironmentVariable({ name: 'API_BASE_URL', value: 'https://example.test' });
+    service.stopRun(runId);
+
+    const resumed = await service.resumeRun(runId);
+
+    expect(resumed.status).toBe('planning');
+    const detail = service.getRunDetail(runId);
+    expect(detail.configuration.version).toBe(2);
+    expect(detail.configuration.versions.map((version) => version.reason)).toEqual([
+      'run_created',
+      'resume_migration',
+    ]);
+    expect(detail.configuration.versions[1]?.environment).toEqual({
+      variables: ['API_BASE_URL'],
+      secrets: [],
+    });
+    expect(JSON.stringify(detail.configuration.versions)).not.toContain('https://example.test');
+  });
+
+  it('serializes start-run with secret writes through the shared configuration lock', async () => {
+    const lock = new ConfigurationLock();
+    const withService = new RunService(
+      store,
+      agentsDir,
+      8,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      lock,
+    );
+    const calls: string[] = [];
+    let releaseWrite!: () => void;
+    let writeStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const vm: VmCommandExecutor = {
+      async run(command) {
+        calls.push(command);
+        if (command.includes('SECRET_STORED')) {
+          writeStarted();
+          await gate;
+          return { stdout: 'SECRET_STORED\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      },
+    };
+    const environment = new EnvironmentConfigService({
+      store,
+      vm,
+      workspaceRoot: '/Users/admin/spec-lathe',
+      configurationLock: lock,
+    });
+    const project = withService.createProject({
+      name: 'Concurrent start project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await withService.createRun(project.id, { worker: 1, reviewer: 1 });
+    const secretValue = 'secret-value-123';
+
+    const secretPromise = environment.setSecret('DEPLOY_TOKEN', secretValue);
+    await started;
+    let startFinished = false;
+    const startPromise = withService.startRun(created.run.id).then((run) => {
+      startFinished = true;
+      return run;
+    });
+    await Promise.resolve();
+    expect(startFinished).toBe(false);
+    expect(store.getRun(created.run.id)?.status).toBe('draft');
+
+    releaseWrite();
+    await secretPromise;
+    const startedRun = await startPromise;
+    expect(startedRun.status).toBe('planning');
+    expect(calls.length).toBeGreaterThan(0);
+    const detail = withService.getRunDetail(created.run.id);
+    expect(detail.configuration.version).toBe(2);
+    expect(detail.configuration.versions.at(-1)).toMatchObject({
+      reason: 'start_migration',
+      environment: { secrets: ['DEPLOY_TOKEN'] },
+    });
+    expect(JSON.stringify(store.getRunConfig(created.run.id))).not.toContain(secretValue);
+  });
+
+  it('rolls back a secret write if a run becomes active before commit', async () => {
+    const calls: string[] = [];
+    const project = service.createProject({
+      name: 'Secret rollback project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+    const vm: VmCommandExecutor = {
+      async run(command) {
+        calls.push(command);
+        if (command.includes('SECRET_STORED')) {
+          store.startRun(created.run.id);
+        }
+        return {
+          stdout: command.includes('SECRET_STORED') ? 'SECRET_STORED\n' : '',
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    };
+    const environment = new EnvironmentConfigService({
+      store,
+      vm,
+      workspaceRoot: '/Users/admin/spec-lathe',
+    });
+
+    await expect(environment.setSecret('DEPLOY_TOKEN', 'secret-value-123')).rejects.toMatchObject({
+      code: 'ACTIVE_RUN_CONFIGURATION_FROZEN',
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain('rm -f --');
+    expect(store.listEnvironmentSecrets()).toEqual([]);
+  });
+
+  it('serializes concurrent secret writes with unique temp files', async () => {
+    const lock = new ConfigurationLock();
+    const calls: { command: string; input?: string }[] = [];
+    const vm: VmCommandExecutor = {
+      async run(command, options) {
+        calls.push({ command, input: options?.input });
+        return {
+          stdout: command.includes('SECRET_STORED') ? 'SECRET_STORED\n' : '',
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    };
+    const environment = new EnvironmentConfigService({
+      store,
+      vm,
+      workspaceRoot: '/Users/admin/spec-lathe',
+      configurationLock: lock,
+    });
+
+    await Promise.all([
+      environment.setSecret('CONCURRENT_TOKEN', 'value-one-123'),
+      environment.setSecret('CONCURRENT_TOKEN', 'value-two-456'),
+    ]);
+
+    expect(calls).toHaveLength(2);
+    expect(
+      calls.every(
+        (call) =>
+          call.command.includes('mktemp') &&
+          !call.command.includes('/.spec-lathe/secrets/CONCURRENT_TOKEN.tmp'),
+      ),
+    ).toBe(true);
+    expect(calls.map((call) => call.input)).toEqual(['value-one-123', 'value-two-456']);
+    expect(store.listEnvironmentSecrets()).toHaveLength(1);
+  });
+
+  it('keeps configuration versions stable when template text contains redactable assignments', async () => {
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    try {
+      await service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Worker with api_key = example-test-value',
+        tools: ['shell'],
+        permissions: ['workspace.read'],
+        maxTurns: 30,
+        systemPrompt: 'Follow instructions.\napi_key = example-test-value',
+      });
+      const project = service.createProject({
+        name: 'Redacted template snapshot project',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+      const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+      const runId = created.run.id;
+      const stored = store.getRunConfig(runId)!;
+      expect(JSON.stringify(stored)).not.toContain('example-test-value');
+      expect(
+        (stored.templates as Record<string, { systemPrompt: string }>).worker?.systemPrompt,
+      ).toContain('[redacted]');
+
+      await service.startRun(runId);
+      expect(service.getRunDetail(runId).configuration.version).toBe(1);
+      service.stopRun(runId);
+      await service.resumeRun(runId);
+
+      const detail = service.getRunDetail(runId);
+      expect(detail.configuration.version).toBe(1);
+      expect(detail.configuration.versions).toHaveLength(1);
+      expect(
+        detail.events.filter((event) => event.type === 'run.configuration.versioned'),
+      ).toHaveLength(0);
+    } finally {
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
+  });
+
+  it('serializes template updates with start-run through the shared configuration lock', async () => {
+    const workerPath = join(agentsDir, 'worker.md');
+    const originalWorkerRaw = await readFile(workerPath, 'utf8');
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      reachedResolve = resolve;
+    });
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseWrite();
+    };
+    templateWriteHooks.gate = gate;
+    templateWriteHooks.reached = reachedResolve;
+    let updatePromise: Promise<unknown> | null = null;
+    try {
+      const project = service.createProject({
+        name: 'Concurrent template project',
+        prdMarkdown: '# PRD',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+        baseBranch: 'main',
+        repoAccess: 'read',
+      });
+      const created = await service.createRun(project.id, { worker: 1, reviewer: 1 });
+
+      updatePromise = service.updateTemplate('worker', {
+        name: 'Worker',
+        role: 'worker',
+        description: 'Updated while draft.',
+        tools: ['shell'],
+        permissions: ['workspace.read'],
+        maxTurns: 30,
+        systemPrompt: 'Updated while draft.',
+      });
+      await reached;
+
+      let startFinished = false;
+      const startPromise = service.startRun(created.run.id).then((run) => {
+        startFinished = true;
+        return run;
+      });
+      await Promise.resolve();
+      expect(startFinished).toBe(false);
+      expect(store.getRun(created.run.id)?.status).toBe('draft');
+
+      release();
+      await updatePromise;
+      const startedRun = await startPromise;
+      expect(startedRun.status).toBe('planning');
+      const detail = service.getRunDetail(created.run.id);
+      expect(detail.configuration.version).toBe(2);
+      const worker = detail.roster.find((agent) => agent.templateKey === 'worker')!;
+      expect(store.getRunAgentConfig(created.run.id, worker.id)?.systemPrompt).toContain(
+        'Updated while draft.',
+      );
+    } finally {
+      release();
+      await updatePromise?.catch(() => undefined);
+      templateWriteHooks.gate = null;
+      templateWriteHooks.reached = null;
+      await writeFile(workerPath, originalWorkerRaw, 'utf8');
+    }
   });
 });

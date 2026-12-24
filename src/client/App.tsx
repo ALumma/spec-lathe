@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { EnvironmentState } from '../shared/environment';
 import type { PlanContent } from '../shared/plan';
 import { isActiveRunStatus } from '../shared/status';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
@@ -14,6 +15,7 @@ import type {
 } from '../shared/types';
 import { api, ApiRequestError } from './api';
 import { AgentTemplateEditor } from './components/AgentTemplateEditor';
+import { EnvironmentPanel } from './components/EnvironmentPanel';
 import { ProjectForm } from './components/ProjectForm';
 import { RepositoryCredentialPanel } from './components/RepositoryCredentialPanel';
 import { RosterBuilder } from './components/RosterBuilder';
@@ -53,6 +55,7 @@ function plannerAgentId(detail: RunDetail): string | null {
 export default function App() {
   const [templates, setTemplates] = useState<AgentTemplateSummary[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [environment, setEnvironment] = useState<EnvironmentState | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
@@ -72,15 +75,18 @@ export default function App() {
 
     const initialize = async () => {
       try {
-        const [templateResponse, projectResponse, activeResponse] = await Promise.all([
-          api.listTemplates(),
-          api.listProjects(),
-          api.getActiveRun(),
-        ]);
+        const [templateResponse, projectResponse, activeResponse, environmentResponse] =
+          await Promise.all([
+            api.listTemplates(),
+            api.listProjects(),
+            api.getActiveRun(),
+            api.getEnvironment(),
+          ]);
         if (cancelled) return;
 
         setTemplates(templateResponse.templates);
         setProjects(projectResponse.projects);
+        setEnvironment(environmentResponse.environment);
         setCounts(defaultCounts(templateResponse.templates));
 
         const projectId = activeResponse.run?.projectId ?? projectResponse.projects[0]?.id ?? null;
@@ -171,8 +177,12 @@ export default function App() {
 
   const refreshRun = useCallback(
     async (runId: string) => {
-      const detail = await api.getRun(runId);
+      const [detail, environmentResponse] = await Promise.all([
+        api.getRun(runId),
+        api.getEnvironment(),
+      ]);
       setRunDetail(detail);
+      setEnvironment(environmentResponse.environment);
       setSelectedAgentId((current) => current ?? plannerAgentId(detail));
       replaceRun(detail.run);
       return detail;
@@ -228,6 +238,113 @@ export default function App() {
         current.map((entry) => (entry.key === template.key ? template : entry)),
       );
       setNotice(`Agent template ${template.name} updated.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRefreshEnvironment = async () => {
+    setBusy('environment');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.getEnvironment();
+      setEnvironment(response.environment);
+    } catch (caught) {
+      setError(formatError(caught));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleVmAction = async (
+    label: string,
+    action: () => Promise<{ environment: EnvironmentState }>,
+    successMessage: string,
+  ) => {
+    setBusy(label);
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await action();
+      setEnvironment(response.environment);
+      setNotice(successMessage);
+    } catch (caught) {
+      setError(formatError(caught));
+      try {
+        const response = await api.getEnvironment();
+        setEnvironment(response.environment);
+      } catch {
+        // Keep the previous environment snapshot when refresh also fails.
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSetEnvironmentVariable = async (name: string, value: string): Promise<boolean> => {
+    setBusy('env-variable');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.setEnvironmentVariable(name, value);
+      setEnvironment(response.environment);
+      setNotice(`Environment variable ${name} saved.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteEnvironmentVariable = async (name: string): Promise<boolean> => {
+    setBusy('env-variable');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.deleteEnvironmentVariable(name);
+      setEnvironment(response.environment);
+      setNotice(`Environment variable ${name} removed.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSetEnvironmentSecret = async (name: string, value: string): Promise<boolean> => {
+    setBusy('env-secret');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.setEnvironmentSecret(name, value);
+      setEnvironment(response.environment);
+      setNotice(`Secret ${name} stored inside the VM.`);
+      return true;
+    } catch (caught) {
+      setError(formatError(caught));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteEnvironmentSecret = async (name: string): Promise<boolean> => {
+    setBusy('env-secret');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.deleteEnvironmentSecret(name);
+      setEnvironment(response.environment);
+      setNotice(`Secret ${name} removed from the VM.`);
       return true;
     } catch (caught) {
       setError(formatError(caught));
@@ -768,6 +885,23 @@ export default function App() {
           ) : null}
 
           {loading ? <p className="empty-state">Loading workspace…</p> : null}
+
+          {environment ? (
+            <EnvironmentPanel
+              environment={environment}
+              busy={busy}
+              onRefresh={() => void handleRefreshEnvironment()}
+              onVmStart={() => void handleVmAction('vm-start', () => api.startVm(), 'VM started.')}
+              onVmStop={() => void handleVmAction('vm-stop', () => api.stopVm(), 'VM stopped.')}
+              onVmHealth={() =>
+                void handleVmAction('vm-health', () => api.checkVmHealth(), 'VM health refreshed.')
+              }
+              onSetVariable={handleSetEnvironmentVariable}
+              onDeleteVariable={handleDeleteEnvironmentVariable}
+              onSetSecret={handleSetEnvironmentSecret}
+              onDeleteSecret={handleDeleteEnvironmentSecret}
+            />
+          ) : null}
 
           {!loading && !selectedProject ? (
             <section className="empty-hero">

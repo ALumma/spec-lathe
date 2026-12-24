@@ -19,9 +19,15 @@ import type {
   InferenceUsage,
 } from '../inference/types';
 import type { Store } from '../persistence/store';
+import { redactText } from '../redaction';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
+import {
+  buildRunEnvironmentPrelude,
+  hydrateEnvironmentSecrets,
+  resolveAppliedEnvironment,
+} from './environment-config-service';
 
 export interface TaskWorktreeProvisioner {
   createTaskWorktree(runId: string, taskId: string): Promise<RunWorktree>;
@@ -292,6 +298,7 @@ interface RuntimeState {
 
 interface LoopContext {
   runId: string;
+  executionGeneration: number;
   task: RunTask;
   plan: Plan;
   agent: RunAgentConfig;
@@ -326,6 +333,21 @@ function addUsage(total: TaskUsage, usage: InferenceUsage): TaskUsage {
 function truncate(value: string, limit = MAX_TOOL_OUTPUT): string {
   if (value.length <= limit) return value;
   return `${value.slice(0, limit)}\n...[truncated ${value.length - limit} characters]`;
+}
+
+function redactToolOutcome(outcome: ToolOutcome): ToolOutcome {
+  return {
+    ...outcome,
+    output: outcome.output === undefined ? undefined : redactText(outcome.output),
+    error: outcome.error === undefined ? undefined : redactText(outcome.error),
+    test: outcome.test
+      ? {
+          ...outcome.test,
+          stdout: redactText(outcome.test.stdout),
+          stderr: redactText(outcome.test.stderr),
+        }
+      : undefined,
+  };
 }
 
 function serializeOutcome(outcome: ToolOutcome): string {
@@ -471,6 +493,7 @@ export class AgentRuntime {
         `Run ${runId} is ${run.status}; tasks can only run while executing`,
       );
     }
+    const executionGeneration = this.options.store.getRunExecutionGeneration(runId);
     if (task.status !== 'queued' && task.status !== 'failed') {
       throw conflict(
         'TASK_NOT_RUNNABLE',
@@ -493,11 +516,38 @@ export class AgentRuntime {
     const project = this.options.store.getProject(run.projectId);
     if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found for run ${runId}`);
 
+    // Hydration must succeed before claiming an attempt, agent, or worktree. A
+    // missing or unreadable VM secret is a run-level configuration error, not
+    // a task attempt failure, so the task stays queued for retry after resume.
+    const appliedEnvironment = resolveAppliedEnvironment(this.options.store, runId);
+    let hydrationFailure: unknown = null;
+    try {
+      await hydrateEnvironmentSecrets(this.options.vm, appliedEnvironment);
+    } catch (error) {
+      hydrationFailure = error;
+    }
+    const currentRun = this.options.store.getRun(runId);
+    if (
+      !currentRun ||
+      currentRun.status !== 'executing' ||
+      this.options.store.getRunExecutionGeneration(runId) !== executionGeneration
+    ) {
+      throw new AppError(
+        409,
+        'RUN_STOPPED',
+        'Execution was stopped before the task attempt started',
+      );
+    }
+    if (hydrationFailure) {
+      throw hydrationFailure;
+    }
+
     const agent = this.selectAgent(runId, task, options.agentId);
     if (agent.role === 'planner') {
       throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
     }
     const tools = availableTools(agent.tools);
+
     // A crash after this claim leaves the task, attempt, agent, and session
     // running. Startup reconciliation must reset those rows before retrying.
     const attempt = this.options.store.createTaskAttempt({ taskId, agentId: agent.id });
@@ -519,6 +569,7 @@ export class AgentRuntime {
 
     const context: LoopContext = {
       runId,
+      executionGeneration,
       task,
       plan,
       agent,
@@ -635,6 +686,17 @@ export class AgentRuntime {
     });
   }
 
+  private assertRunExecuting(runId: string, executionGeneration: number, message: string): void {
+    const run = this.options.store.getRun(runId);
+    if (
+      !run ||
+      run.status !== 'executing' ||
+      this.options.store.getRunExecutionGeneration(runId) !== executionGeneration
+    ) {
+      throw new AppError(409, 'RUN_STOPPED', message);
+    }
+  }
+
   private async executeLoop(
     context: LoopContext,
     projectName: string,
@@ -663,10 +725,11 @@ export class AgentRuntime {
     const maxTurns = Math.max(1, context.agent.maxTurns);
     let noToolNudges = 0;
     for (let turn = 0; turn < maxTurns; turn += 1) {
-      const run = this.options.store.getRun(context.runId);
-      if (!run || run.status !== 'executing') {
-        throw new AppError(409, 'RUN_STOPPED', 'Execution was stopped before the next turn');
-      }
+      this.assertRunExecuting(
+        context.runId,
+        context.executionGeneration,
+        'Execution was stopped before the next turn',
+      );
       const request = {
         messages,
         tools: context.tools,
@@ -783,6 +846,11 @@ export class AgentRuntime {
       }
 
       for (const call of response.toolCalls) {
+        this.assertRunExecuting(
+          context.runId,
+          context.executionGeneration,
+          'Execution was stopped before dispatching tool calls',
+        );
         const toolStartedAt = Date.now();
         const toolRecord = this.options.store.beginToolCall({
           runId: context.runId,
@@ -878,9 +946,9 @@ export class AgentRuntime {
 
     let outcome: ToolOutcome;
     try {
-      outcome = await this.dispatchTool(call, context);
+      outcome = redactToolOutcome(await this.dispatchTool(call, context));
     } catch (error) {
-      outcome = { ok: false, error: errorMessage(error) };
+      outcome = { ok: false, error: redactText(errorMessage(error)) };
     }
 
     this.recordToolOutcome(call, context, outcome);
@@ -972,9 +1040,9 @@ export class AgentRuntime {
       case 'git_commit':
         return this.gitCommit(context.worktree, call.arguments);
       case 'tests_run':
-        return this.runCommand(context.worktree, call.arguments, 'tests_run');
+        return this.runCommand(context.worktree, call.arguments, 'tests_run', context.runId);
       case 'shell':
-        return this.runCommand(context.worktree, call.arguments, 'shell');
+        return this.runCommand(context.worktree, call.arguments, 'shell', context.runId);
       case 'task_complete':
         return this.completeTask(context, call.arguments);
       default:
@@ -1085,6 +1153,7 @@ export class AgentRuntime {
     worktree: RunWorktree,
     rawArguments: unknown,
     toolName: string,
+    runId: string,
   ): Promise<ToolOutcome> {
     const parsed = commandArguments.safeParse(rawArguments);
     if (!parsed.success) return { ok: false, error: `${toolName} requires a command` };
@@ -1094,10 +1163,11 @@ export class AgentRuntime {
         error: `COMMAND_BLOCKED: ${toolName} refuses destructive or integration commands`,
       };
     }
-    const result = await this.options.vm.run(
-      `cd ${shellQuote(worktree.path)} && ${parsed.data.command}`,
-      { timeoutMs: TOOL_TIMEOUT_MS },
-    );
+    const environmentPrelude = buildRunEnvironmentPrelude(this.options.store, runId);
+    const script = [environmentPrelude, `cd ${shellQuote(worktree.path)} && ${parsed.data.command}`]
+      .filter(Boolean)
+      .join('\n');
+    const result = await this.options.vm.run(script, { timeoutMs: TOOL_TIMEOUT_MS });
     const outcome: ToolOutcome = {
       ok: result.exitCode === 0,
       output: result.stdout,

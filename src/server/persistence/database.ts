@@ -498,6 +498,26 @@ CREATE INDEX IF NOT EXISTS run_config_versions_run_idx
   ON run_config_versions(run_id, version);
 `;
 
+const ENVIRONMENT_CONFIGURATION_MIGRATION = `
+CREATE TABLE IF NOT EXISTS environment_variables (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS environment_secrets (
+  name TEXT PRIMARY KEY,
+  vm_path TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+const RUN_EXECUTION_GENERATION_MIGRATION = `
+ALTER TABLE runs ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0;
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -508,6 +528,8 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 7, name: 'git_integration_operations', sql: GIT_INTEGRATION_MIGRATION },
   { version: 8, name: 'execution_observability', sql: EXECUTION_OBSERVABILITY_MIGRATION },
   { version: 9, name: 'run_configuration_versioning', sql: RUN_CONFIGURATION_VERSIONING_MIGRATION },
+  { version: 10, name: 'environment_configuration', sql: ENVIRONMENT_CONFIGURATION_MIGRATION },
+  { version: 11, name: 'run_execution_generation', sql: RUN_EXECUTION_GENERATION_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

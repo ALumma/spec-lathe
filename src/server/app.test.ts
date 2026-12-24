@@ -9,6 +9,7 @@ import { buildApp } from './app';
 import { openDatabase } from './persistence/database';
 import { EMPTY_TASK_USAGE, Store } from './persistence/store';
 import type { RepoCredentialService } from './services/repo-credential-service';
+import { loadVmConfig } from './vm/config';
 import type { VmService } from './vm/service';
 
 function templateMarkdown(options: {
@@ -1373,5 +1374,164 @@ describe('control-plane API', () => {
     });
     expect(templateBlocked.statusCode).toBe(409);
     expect(templateBlocked.json().error.code).toBe('ACTIVE_RUN_CONFIGURATION_FROZEN');
+  });
+
+  it('configures environment variables and freezes edits while a run is active', async () => {
+    const initial = await app.inject({ method: 'GET', url: '/api/environment' });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().environment).toMatchObject({
+      vm: { configured: false, config: null, instance: null },
+      variables: [],
+      secrets: [],
+      canEdit: true,
+      activeRunId: null,
+    });
+
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/variables/API_BASE_URL',
+      payload: { value: 'https://example.test' },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().environment.variables).toEqual([
+      expect.objectContaining({ name: 'API_BASE_URL', value: 'https://example.test' }),
+    ]);
+
+    const invalidName = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/variables/1BAD',
+      payload: { value: 'invalid' },
+    });
+    expect(invalidName.statusCode).toBe(400);
+    expect(invalidName.json().error.code).toBe('INVALID_REQUEST');
+
+    const project = await createProject('Environment freeze project');
+    const created = await createRun(project.id, { worker: 1, reviewer: 1 });
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/start` });
+
+    const frozen = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/variables/API_BASE_URL',
+      payload: { value: 'https://changed.test' },
+    });
+    expect(frozen.statusCode).toBe(409);
+    expect(frozen.json().error.code).toBe('ACTIVE_RUN_CONFIGURATION_FROZEN');
+
+    const secretFrozen = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/secrets/DEPLOY_TOKEN',
+      payload: { value: 'secret-value-123' },
+    });
+    expect(secretFrozen.statusCode).toBe(409);
+    expect(secretFrozen.json().error.code).toBe('ACTIVE_RUN_CONFIGURATION_FROZEN');
+
+    await app.inject({ method: 'POST', url: `/api/runs/${created.run.id}/stop` });
+    const updated = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/variables/API_BASE_URL',
+      payload: { value: 'https://changed.test' },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().environment.variables[0]).toMatchObject({
+      name: 'API_BASE_URL',
+      value: 'https://changed.test',
+    });
+
+    const shortSecret = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/secrets/SHORT_TOKEN',
+      payload: { value: '1234567' },
+    });
+    expect(shortSecret.statusCode).toBe(400);
+    expect(shortSecret.json().error.code).toBe('INVALID_REQUEST');
+
+    const secretWithoutVm = await app.inject({
+      method: 'PUT',
+      url: '/api/environment/secrets/DEPLOY_TOKEN',
+      payload: { value: 'secret-value-123' },
+    });
+    expect(secretWithoutVm.statusCode).toBe(503);
+    expect(secretWithoutVm.json().error.code).toBe('VM_NOT_CONFIGURED');
+
+    const deleted = await app.inject({
+      method: 'DELETE',
+      url: '/api/environment/variables/API_BASE_URL',
+    });
+    expect(deleted.statusCode).toBe(200);
+    expect(deleted.json().environment.variables).toEqual([]);
+
+    const missing = await app.inject({
+      method: 'DELETE',
+      url: '/api/environment/variables/API_BASE_URL',
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error.code).toBe('ENVIRONMENT_VARIABLE_NOT_FOUND');
+  });
+
+  it('exposes VM configuration and lifecycle controls through the API', async () => {
+    const instance = {
+      id: 'vm-1',
+      provider: 'tart',
+      vmName: 'spec-lathe-base',
+      status: 'stopped',
+      ipAddress: null,
+      sshUser: 'admin',
+      workspaceRoot: '/Users/admin/spec-lathe',
+      healthState: 'stopped',
+      lastStartedAt: null,
+      lastStoppedAt: null,
+      error: null,
+      createdAt: '2026-12-20T12:00:00.000Z',
+      updatedAt: '2026-12-20T12:00:00.000Z',
+    };
+    const vmService = {
+      reconcile: vi.fn().mockResolvedValue(instance),
+      getInstance: vi.fn().mockReturnValue(instance),
+      start: vi.fn().mockResolvedValue({ ...instance, status: 'running' }),
+      stop: vi.fn().mockResolvedValue(instance),
+      health: vi.fn().mockResolvedValue(instance),
+    } as unknown as VmService;
+    const vmConfig = loadVmConfig({
+      SPEC_LATHE_TART_VM_NAME: 'spec-lathe-base',
+      SPEC_LATHE_VM_SSH_KEY_PATH: '~/.ssh/spec-lathe',
+      SPEC_LATHE_VM_WORKSPACE_ROOT: '/Users/admin/spec-lathe',
+    })!;
+    const configuredApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      vmConfig,
+      vmService,
+    });
+    try {
+      await configuredApp.ready();
+      const environment = await configuredApp.inject({ method: 'GET', url: '/api/environment' });
+      expect(environment.statusCode).toBe(200);
+      expect(environment.json().environment.vm).toMatchObject({
+        configured: true,
+        config: {
+          provider: 'tart',
+          vmName: 'spec-lathe-base',
+          sshUser: 'admin',
+          workspaceRoot: '/Users/admin/spec-lathe',
+        },
+        instance: { status: 'stopped' },
+      });
+
+      expect(
+        (await configuredApp.inject({ method: 'POST', url: '/api/vm/start' })).statusCode,
+      ).toBe(200);
+      expect(vmService.start).toHaveBeenCalledOnce();
+      expect(
+        (await configuredApp.inject({ method: 'POST', url: '/api/vm/health' })).statusCode,
+      ).toBe(200);
+      expect(vmService.health).toHaveBeenCalledOnce();
+      expect((await configuredApp.inject({ method: 'POST', url: '/api/vm/stop' })).statusCode).toBe(
+        200,
+      );
+      expect(vmService.stop).toHaveBeenCalledOnce();
+    } finally {
+      await configuredApp.close();
+    }
   });
 });

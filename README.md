@@ -58,6 +58,7 @@ Implemented:
   - retries failed tasks up to their attempt limit with a bounded delay; stopped attempts do not consume retry budget
   - pauses at `waiting_for_user` when all tasks succeed, attempts are exhausted, or tasks are blocked
   - stops dispatching when the run leaves `executing`; the agent loop checks the stop signal between turns
+  - reserves tasks and idle-agent slots for in-flight launches across async secret hydration; identity-safe cleanup and execution-generation tokens prevent duplicate launches or stale hydration claims after stop/resume
   - a deliberate stop records a stopped attempt/session, returns the task to `queued`, and emits `run.task.stopped` instead of a failure event
   - in-flight inference or VM commands may finish before the next turn-boundary stop check
 - Deterministic task-branch integration:
@@ -140,7 +141,23 @@ Implemented:
   - starting/resuming the run applies pending template/roster edits as a new configuration version only after failure-prone workspace provisioning succeeds, preserves existing agent identities/histories for unchanged template slots, creates identities for new slots, retires removed instances, and records `run.configuration.versioned` events
   - approved plans are revalidated against the active roster after migration and before execution; incompatible plans return to `plan_review` with validation issues
   - the run UI shows configuration versions for every run status, pending template changes, a stopped/draft roster editor, and a read-only frozen configuration summary otherwise
-- React UI for project intake, repository credential setup, roster setup, agent template editing, run configuration editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
+- VM, environment, and secret configuration:
+  - `GET /api/environment` exposes host-configured VM connection details, persisted VM state, environment variables, and secret metadata
+  - `POST /api/vm/start`, `POST /api/vm/stop`, and `POST /api/vm/health` control and inspect the Tart VM; stopping is blocked while a run is active
+  - non-secret environment variables are stored in SQLite and injected into agent `shell` and `tests_run` commands from the run's applied configuration snapshot
+  - secrets must be at least 8 characters and cannot end with a newline; values are written to the VM over stdin into unique temp files (via `mktemp`) and moved into `<workspaceRoot>/.spec-lathe/secrets/<NAME>` with `chmod 600`; SQLite stores only secret names, VM paths, and metadata, and values are never returned by the API or displayed in the UI
+  - command preludes guard secret reads and exit non-zero before running the user command when a secret file is missing or unreadable
+  - persisted VM secret files are rehydrated into the in-process exact-redaction registry before task execution so arbitrary secret values stay redacted after a server restart; hydration is a prerequisite and a missing/unreadable secret is treated as a run-level configuration error before any attempt/session/worktree/tool is created, pausing the run while leaving the task queued with zero failed attempts so it runs after the secret is fixed and execution resumes
+  - secret deletion removes the VM file directly with `rm -f --` while holding the configuration lock; an already-missing file is treated as deleted, VM deletion failures surface an error while retaining metadata and the file, and no random backup files are left behind
+  - environment variable and secret edits, template create/update, VM controls, and run start/resume share a configuration lock; environment edits are blocked while any run is active (`ACTIVE_RUN_CONFIGURATION_FROZEN`), concurrent secret writes use unique temp files, and an in-flight secret write is re-checked and rolled back if a run becomes active
+  - the task runtime re-checks run status before dispatching tool calls after inference, so stopping a run prevents tools from running against edited post-stop environment values
+  - environment configuration (non-secret variable values/hashes and secret metadata paths/update times) is included in versioned run configuration snapshots; stopped resume records a new version when environment configuration changes. Fresh snapshots are canonicalized with the same redaction before comparison/storage so redactable template text does not create spurious versions
+  - the environment panel shows VM lifecycle/health, connection and workspace details, variables, and secrets; VM connection settings remain host-local `.env` configuration
+- Broader secret-redaction hardening:
+  - expanded redaction for common token formats, private keys, URL credentials, authorization headers, cookies, and JSON/key-value assignments
+  - sensitive object keys are redacted recursively, including configured secret values registered in-process; run-configuration redaction preserves user-controlled identifier maps (such as template keys `token`, `secret`, `password`, `api-key`, and `client-secret`) and environment snapshot values so versions round-trip without corruption
+  - redaction covers run snapshots/events, plans, task attempts/evidence, Git operation metadata/errors, VM errors, API error responses, and agent tool outcomes before they return to the model; Fastify logger headers are redacted
+- React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
@@ -155,7 +172,7 @@ Not implemented yet:
 - Automatic remediation tasks after a failed review; the run currently pauses for user action
 - Tailscale deployment automation
 - Authentication or multi-user access
-- Secret redaction, because agent logs are not stored yet
+- Editing VM connection details from the browser; they remain host-local `.env` settings displayed by the environment panel
 
 ## Requirements
 
@@ -294,7 +311,7 @@ The E2E suite starts two local servers:
 - the fake OpenAI-compatible inference endpoint on port 4311
 - Spec Lathe on port 4312 with a temporary in-memory database
 
-The suite runs serially so projects and active-run state do not interfere. It covers project intake validation, repository access editing, the write-access credential gate, read-only verification errors without a VM, manual plan import, approval, stop, planner chat, plan drafting, and approval.
+The suite runs serially so projects and active-run state do not interfere. It covers project intake validation, repository access editing, the write-access credential gate, read-only verification errors without a VM, environment variable configuration without a VM, manual plan import, approval, stop, planner chat, plan drafting, and approval.
 
 Tests are run locally. Live Tart/VM verification and browser E2E stay separate: E2E uses the fake inference server and in-memory database, while VM checks run on the Mac Studio.
 
@@ -308,6 +325,7 @@ Current coverage is focused on:
 - TensorFold client protocol handling, typed errors, and configuration loading
 - planner chat persistence, plan synthesis, JSON repair, and fail-closed behavior
 - repository credential generation, access verification, and repository settings editing
+- VM/environment/secret configuration, VM lifecycle controls, active-run edit freezes, secret storage over stdin, and redaction patterns/object-key hardening
 - run-workspace provisioning, base-commit capture, idempotent reuse, and clone failure handling
 - bounded repository inspection and planner context injection
 - component behavior for roster setup, project intake, agent graph, planner chat, plan review, and repository credentials

@@ -15,6 +15,7 @@ import type {
 } from '../inference/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
+import { clearRegisteredSecrets } from '../redaction';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import type { CommandResult } from '../vm/command-runner';
 import { AgentRuntime, availableTools } from './agent-runtime';
@@ -178,11 +179,12 @@ describe('AgentRuntime', () => {
   });
 
   afterEach(async () => {
+    clearRegisteredSecrets();
     db.close();
     await rm(root, { recursive: true, force: true });
   });
 
-  async function createRun(role = 'worker') {
+  async function createRun(role = 'worker', configOverrides: Record<string, unknown> = {}) {
     const project = store.createProject({
       id: randomUUID(),
       name: 'Runtime project',
@@ -204,6 +206,7 @@ describe('AgentRuntime', () => {
           repoAccess: project.repoAccess,
           credentialRef: null,
         },
+        ...configOverrides,
       },
       roster: [agent],
     });
@@ -435,6 +438,282 @@ describe('AgentRuntime', () => {
       ]),
     );
     expect(JSON.stringify(store.listEvents(run.id))).not.toContain(secret);
+  });
+
+  it('injects environment variables and VM secrets into shell commands with redaction', async () => {
+    const { run, task, runtime } = await createRun();
+    store.upsertEnvironmentVariable({ name: 'STYLE', value: 'blue' });
+    const secret = 'github_pat_runtime_env_secret_123456';
+    const secretPath = join(root, 'deploy-token');
+    await writeFile(secretPath, secret);
+    store.upsertEnvironmentSecret({ name: 'DEPLOY_TOKEN', vmPath: secretPath });
+
+    inference.responses.push(
+      response([
+        {
+          name: 'shell',
+          args: { command: `printf '%s:%s' "$STYLE" "$DEPLOY_TOKEN"` },
+        },
+      ]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Read configured environment values.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified environment injection.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    await runtime.runTask(run.id, task.id);
+
+    const toolCalls = store.listToolCalls(run.id);
+    expect(toolCalls[0]?.output).toContain('blue:');
+    expect(toolCalls[0]?.output).toContain('[redacted]');
+    expect(toolCalls[0]?.output).not.toContain(secret);
+    expect(JSON.stringify(inference.requests)).not.toContain(secret);
+    expect(JSON.stringify(store.listTerminalCommands(run.id))).not.toContain(secret);
+    expect(JSON.stringify(store.listEvents(run.id))).not.toContain(secret);
+  });
+
+  it('rehydrates a persisted VM-backed secret for exact redaction after restart', async () => {
+    clearRegisteredSecrets();
+    const { run, task, runtime } = await createRun();
+    const secret = '12345678';
+    const secretPath = join(root, 'persisted-secret');
+    await writeFile(secretPath, secret);
+    store.upsertEnvironmentSecret({ name: 'OPAQUE_TOKEN', vmPath: secretPath });
+
+    inference.responses.push(
+      response([{ name: 'shell', args: { command: `printf '%s' "$OPAQUE_TOKEN"` } }]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Read a rehydrated secret.',
+            acceptanceCriteria: [
+              { criterion: 'The project can be fetched', evidence: 'Verified redaction.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    await runtime.runTask(run.id, task.id);
+
+    const toolCalls = store.listToolCalls(run.id);
+    expect(toolCalls[0]?.output).toContain('[redacted]');
+    expect(toolCalls[0]?.output).not.toContain(secret);
+    expect(JSON.stringify(inference.requests)).not.toContain(secret);
+  });
+
+  it('fails the task before running tools when a secret file is missing', async () => {
+    const { run, task, runtime } = await createRun();
+    store.upsertEnvironmentSecret({
+      name: 'MISSING_TOKEN',
+      vmPath: join(root, 'missing-secret'),
+    });
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+    });
+    expect(store.listToolCalls(run.id)).toEqual([]);
+    expect(store.listTerminalCommands(run.id)).toEqual([]);
+    expect(inference.requests).toHaveLength(0);
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+    expect(store.countFailedTaskAttempts(task.id)).toBe(0);
+  });
+
+  it('blocks tool execution when secret hydration fails transiently', async () => {
+    const { run, task, runtime } = await createRun();
+    const secretPath = join(root, 'transient-secret');
+    await writeFile(secretPath, '12345678');
+    store.upsertEnvironmentSecret({ name: 'TRANSIENT_TOKEN', vmPath: secretPath });
+    const originalRun = vm.run.bind(vm);
+    let hydrateAttempts = 0;
+    vm.run = async (command, options) => {
+      if (
+        command.startsWith('cat -- ') &&
+        command.includes('transient-secret') &&
+        hydrateAttempts === 0
+      ) {
+        hydrateAttempts += 1;
+        throw new Error('ssh timeout');
+      }
+      return originalRun(command, options);
+    };
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+    });
+    expect(hydrateAttempts).toBe(1);
+    expect(store.listToolCalls(run.id)).toEqual([]);
+    expect(store.listTerminalCommands(run.id)).toEqual([]);
+    expect(inference.requests).toHaveLength(0);
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+  });
+
+  it('records RUN_STOPPED instead of a task failure if stopped during hydration', async () => {
+    const { run, task, runtime } = await createRun();
+    store.upsertEnvironmentSecret({
+      name: 'MISSING_TOKEN',
+      vmPath: join(root, 'missing-secret'),
+    });
+    const originalRun = vm.run.bind(vm);
+    vm.run = async (command, options) => {
+      if (command.startsWith('cat -- ') && command.includes('missing-secret')) {
+        store.stopRun(run.id);
+        throw new Error('ssh timeout');
+      }
+      return originalRun(command, options);
+    };
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'RUN_STOPPED',
+    });
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+    expect(store.getRun(run.id)?.status).toBe('stopped');
+  });
+
+  it('uses the applied run environment snapshot instead of live edits', async () => {
+    const { run, task, runtime } = await createRun('worker', {
+      environment: {
+        variables: [{ name: 'STYLE', value: 'snapshot-value', valueHash: 'hash' }],
+        secrets: [],
+      },
+    });
+    store.upsertEnvironmentVariable({ name: 'STYLE', value: 'live-value' });
+
+    inference.responses.push(
+      response([{ name: 'shell', args: { command: `printf '%s' "$STYLE"` } }]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Read applied environment.',
+            acceptanceCriteria: [
+              { criterion: 'The project can be fetched', evidence: 'Observed snapshot value.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    await runtime.runTask(run.id, task.id);
+
+    const toolCalls = store.listToolCalls(run.id);
+    expect(toolCalls[0]?.output).toContain('snapshot-value');
+    expect(toolCalls[0]?.output).not.toContain('live-value');
+  });
+
+  it('does not dispatch tool calls when the run is stopped while inference is in flight', async () => {
+    const { run, task, runtime } = await createRun('worker', {
+      environment: {
+        variables: [{ name: 'STYLE', value: 'before-stop', valueHash: 'hash' }],
+        secrets: [],
+      },
+    });
+    let releaseResponse!: () => void;
+    let chatStartedResolve!: () => void;
+    const chatStarted = new Promise<void>((resolve) => {
+      chatStartedResolve = resolve;
+    });
+    const responseGate = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    inference.chat = async (request) => {
+      inference.requests.push(request);
+      chatStartedResolve();
+      await responseGate;
+      return response([{ name: 'shell', args: { command: `printf '%s' "$STYLE"` } }]);
+    };
+
+    const taskRun = runtime.runTask(run.id, task.id);
+    await chatStarted;
+    store.stopRun(run.id);
+    store.upsertEnvironmentVariable({ name: 'STYLE', value: 'after-stop' });
+    releaseResponse();
+
+    await expect(taskRun).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(store.listToolCalls(run.id)).toEqual([]);
+    expect(store.listTerminalCommands(run.id)).toEqual([]);
+  });
+
+  it('does not claim from an old execution generation after stop/resume during hydration', async () => {
+    const { run, task, runtime } = await createRun();
+    const secretPath = join(root, 'generation-secret');
+    await writeFile(secretPath, '12345678');
+    store.upsertEnvironmentSecret({ name: 'GENERATION_TOKEN', vmPath: secretPath });
+    const plan = store.getPlan(run.id)!;
+    const originalRun = vm.run.bind(vm);
+    let releaseHydration!: () => void;
+    let hydrationStarted!: () => void;
+    const hydrationGate = new Promise<void>((resolve) => {
+      releaseHydration = resolve;
+    });
+    const hydrationStartedPromise = new Promise<void>((resolve) => {
+      hydrationStarted = resolve;
+    });
+    let interceptHydration = true;
+    vm.run = async (command, options) => {
+      if (
+        interceptHydration &&
+        command.startsWith('cat -- ') &&
+        command.includes('generation-secret')
+      ) {
+        hydrationStarted();
+        await hydrationGate;
+        return originalRun(command, options);
+      }
+      return originalRun(command, options);
+    };
+
+    const staleRun = runtime.runTask(run.id, task.id);
+    await hydrationStartedPromise;
+    store.stopRun(run.id);
+    store.resumeRun(run.id, 'approved');
+    store.startExecution(run.id, plan);
+    expect(store.getRunExecutionGeneration(run.id)).toBe(2);
+    interceptHydration = false;
+    releaseHydration();
+
+    await expect(staleRun).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+
+    inference.responses.push(
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Completed after resuming with a new generation.',
+            acceptanceCriteria: [
+              { criterion: 'The project can be fetched', evidence: 'Verified generation guard.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+    const result = await runtime.runTask(run.id, task.id);
+    expect(result.task.status).toBe('succeeded');
+    expect(store.listTaskAttempts(task.id)).toHaveLength(1);
   });
 
   it('blocks destructive shell commands and continues with evidence', async () => {

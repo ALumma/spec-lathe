@@ -97,6 +97,27 @@ test('PAT setup reports missing VM configuration and retains the token for retry
   await expect(patInput).toHaveValue(token);
 });
 
+test('environment panel manages non-secret variables without a configured VM', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'VM and environment' })).toBeVisible();
+  await expect(page.getByText(/Tart VM is not configured/)).toBeVisible();
+
+  await page.getByLabel('Environment variable name').fill('E2E_API_BASE_URL');
+  await page.getByLabel('Environment variable value').fill('https://e2e.example.test');
+  await page.getByRole('button', { name: 'Save variable' }).click();
+
+  await expect(page.locator('.notice--success')).toContainText(
+    'Environment variable E2E_API_BASE_URL saved',
+  );
+  await expect(page.getByText('https://e2e.example.test')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Remove variable E2E_API_BASE_URL' }).click();
+  await expect(page.locator('.notice--success')).toContainText(
+    'Environment variable E2E_API_BASE_URL removed',
+  );
+  await expect(page.getByText('https://e2e.example.test')).toHaveCount(0);
+});
+
 test('task board and observability history refresh from live SSE events', async ({ page }) => {
   const name = uniqueName('E2E observability');
   await createProject(page, { name });
@@ -312,7 +333,9 @@ test('planner chat, plan drafting, and approval flow', async ({ page }) => {
 
   await page.getByLabel('Message the planner').fill('What should we build first?');
   await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page.getByText(/I reviewed the repository context/)).toBeVisible();
+  await expect(
+    page.locator('.planner-chat__content').filter({ hasText: 'I reviewed the repository context' }),
+  ).toBeVisible();
 
   await page.getByRole('button', { name: 'Draft plan' }).click();
   await expect(page.locator('#plan-review-title')).toBeVisible();

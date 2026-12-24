@@ -8,8 +8,11 @@ import { TensorFoldClient } from './inference/tensorfold';
 import type { InferenceClient } from './inference/types';
 import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
+import { redactText, redactValue } from './redaction';
 import { registerApi } from './routes';
 import { AgentRuntime } from './services/agent-runtime';
+import { ConfigurationLock } from './services/configuration-lock';
+import { EnvironmentConfigService } from './services/environment-config-service';
 import { ExecutionScheduler } from './services/execution-scheduler';
 import { IntegrationService } from './services/integration-service';
 import { PlannerService } from './services/planner-service';
@@ -35,6 +38,7 @@ export interface BuildAppOptions {
   vmConfig?: VmConfig | null;
   vmService?: VmService;
   repoCredentialService?: RepoCredentialService;
+  environmentConfigService?: EnvironmentConfigService;
   runWorkspaceService?: RunWorkspaceService;
   worktreeService?: RunWorktreeProvisioner;
   worktreeCleaner?: TaskWorktreeCleaner;
@@ -48,13 +52,30 @@ export interface BuildAppOptions {
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
   const database = openDatabase(options.dbPath);
   const store = new Store(database);
+  const configurationLock = new ConfigurationLock();
   const inferenceClient =
     options.inferenceClient ??
     new TensorFoldClient({
       ...loadTensorFoldConfig(process.env),
     });
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: options.logger
+      ? {
+          redact: {
+            paths: [
+              'req.headers.authorization',
+              'req.headers.cookie',
+              'res.headers["set-cookie"]',
+              '*.password',
+              '*.secret',
+              '*.token',
+              '*.apiKey',
+              '*.api_key',
+            ],
+            censor: '[redacted]',
+          },
+        }
+      : false,
     bodyLimit: 2_000_000,
   });
   const vmService =
@@ -80,6 +101,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
+  const environmentConfigService =
+    options.environmentConfigService ??
+    new EnvironmentConfigService({
+      store,
+      vmService,
+      vm: vmCommandExecutor,
+      vmConfig: options.vmConfig ?? null,
+      configurationLock,
+    });
   const runWorkspaceService =
     options.runWorkspaceService ??
     (vmCommandExecutor && options.vmConfig
@@ -147,6 +177,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     worktreeService ?? undefined,
     executionScheduler ?? undefined,
     finalizer ?? undefined,
+    configurationLock,
   );
   const repositoryInspector =
     options.repositoryInspector ??
@@ -203,8 +234,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       return reply.code(error.statusCode).send({
         error: {
           code: error.code,
-          message: error.message,
-          details: error.details,
+          message: redactText(error.message),
+          details: error.details === undefined ? undefined : redactValue(error.details),
         },
       });
     }
@@ -213,8 +244,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       return reply.code(503).send({
         error: {
           code: error.code,
-          message: error.message,
-          details: error.details,
+          message: redactText(error.message),
+          details: error.details === undefined ? undefined : redactValue(error.details),
         },
       });
     }
@@ -228,12 +259,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       return reply.code(400).send({
         error: {
           code: 'INVALID_REQUEST',
-          message: error instanceof Error ? error.message : 'Invalid request',
+          message: redactText(error instanceof Error ? error.message : 'Invalid request'),
         },
       });
     }
 
-    request.log.error({ err: error }, 'Unhandled request error');
+    const loggedError = {
+      name: error instanceof Error ? error.name : 'Error',
+      message: redactText(error instanceof Error ? error.message : String(error)),
+      stack: error instanceof Error && error.stack ? redactText(error.stack) : undefined,
+    };
+    request.log.error({ err: loggedError }, 'Unhandled request error');
     return reply.code(500).send({
       error: {
         code: 'INTERNAL_ERROR',
@@ -243,7 +279,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
 
   await app.register(
-    async (instance) => registerApi(instance, service, plannerService, repoCredentialService),
+    async (instance) =>
+      registerApi(
+        instance,
+        service,
+        plannerService,
+        repoCredentialService,
+        environmentConfigService,
+      ),
     {
       prefix: '/api',
     },
