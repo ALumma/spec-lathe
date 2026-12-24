@@ -1604,7 +1604,9 @@ describe('RunService repository credential gate', () => {
         baseBranch: 'main',
         repoAccess: 'read',
       });
-      const created = await service.createRun(project.id, { token: 1, reviewer: 1 });
+      const created = await service.createRun(project.id, { token: 1, reviewer: 1 }, [
+        { source: 'token:1', target: 'reviewer:1' },
+      ]);
       const runId = created.run.id;
       const templateHash = (await service.listTemplates()).find(
         (template) => template.key === 'token',
@@ -1639,6 +1641,14 @@ describe('RunService repository credential gate', () => {
       await service.updateRunConfiguration(runId, {
         agentCounts: { token: 2, reviewer: 1 },
       });
+      const staged = service
+        .getRunDetail(runId)
+        .events.findLast((event) => event.type === 'run.configuration.staged');
+      expect(staged?.payload).toMatchObject({
+        communicationTopology: [{ source: 'token:1', target: 'reviewer:1' }],
+        communicationEdgeCount: 1,
+      });
+      expect(JSON.stringify(staged?.payload)).not.toContain('[redacted]');
       expect(service.getRunDetail(runId).configuration.agentCounts.token).toBe(2);
       await service.resumeRun(runId);
       const migrated = service.getRunDetail(runId);

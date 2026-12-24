@@ -19,6 +19,7 @@ import { clearRegisteredSecrets } from '../redaction';
 import type { VmCommandExecutor } from '../vm/command-executor';
 import type { CommandResult } from '../vm/command-runner';
 import { AgentRuntime, availableTools } from './agent-runtime';
+import { sendAgentMessage } from './communication-topology';
 import { WorktreeService } from './worktree-service';
 
 class LocalVmExecutor implements VmCommandExecutor {
@@ -52,7 +53,7 @@ class FakeInferenceClient implements InferenceClient {
   readonly baseUrl = 'http://fake-inference';
   readonly defaultModel = 'fake-model';
   readonly requests: InferenceChatRequest[] = [];
-  readonly responses: InferenceChatResponse[] = [];
+  readonly responses: Array<InferenceChatResponse | Error> = [];
   onChat: ((request: InferenceChatRequest) => void) | null = null;
 
   async health(): Promise<InferenceHealth> {
@@ -68,6 +69,7 @@ class FakeInferenceClient implements InferenceClient {
     this.onChat?.(request);
     const response = this.responses.shift();
     if (!response) throw new Error('No fake inference response queued');
+    if (response instanceof Error) throw response;
     return response;
   }
 }
@@ -456,6 +458,7 @@ describe('AgentRuntime', () => {
     });
 
     inference.responses.push(
+      response([{ name: 'git_status', args: {} }]),
       response([
         {
           name: 'task_complete',
@@ -472,23 +475,83 @@ describe('AgentRuntime', () => {
     );
     const received = await runtime.runTask(run.id, receiveTask.id, { agentId: workerTwo.id });
     expect(received.task.status).toBe('succeeded');
-    const inboundMessages = inference.requests[2]?.messages ?? [];
-    expect(
-      inboundMessages.some(
+    const countInbound = (request: InferenceChatRequest | undefined): number =>
+      (request?.messages ?? []).filter(
         (message) =>
           message.role === 'user' &&
           typeof message.content === 'string' &&
           message.content.includes('Agent message from Worker 1') &&
           message.content.includes('Please verify the marker'),
-      ),
-    ).toBe(true);
+      ).length;
+    expect(inference.requests).toHaveLength(4);
+    expect(countInbound(inference.requests[2])).toBe(1);
+    expect(countInbound(inference.requests[3])).toBe(1);
     const delivered = store.listAgentMessages(run.id)[0]!;
     expect(delivered.deliveredAt).toBeTruthy();
-    expect(store.listEvents(run.id).some((event) => event.type === 'agent.message.delivered')).toBe(
-      true,
-    );
+    expect(
+      store.listEvents(run.id).filter((event) => event.type === 'agent.message.delivered'),
+    ).toHaveLength(1);
     expect(store.listAgentMessages(run.id, { agentId: workerTwo.id })).toHaveLength(1);
     expect(store.listAgentMessages(run.id, { agentId: 'someone-else' })).toEqual([]);
+  });
+
+  it('keeps inbound messages pending when inference fails and delivers them on retry', async () => {
+    const workerOne = messagingAgent(1);
+    const workerTwo = messagingAgent(2);
+    const { run, tasks, runtime } = await createRun(
+      'worker',
+      { communicationTopology: [{ source: 'worker:1', target: 'worker:2' }] },
+      { roster: [workerOne, workerTwo], planOverride: messagingPlan() },
+    );
+    const receiveTask = tasks.find((candidate) => candidate.planTaskId === 'T-2')!;
+    const sent = sendAgentMessage({
+      store,
+      runId: run.id,
+      sender: store.getRunAgentConfig(run.id, workerOne.id)!,
+      recipientRef: workerTwo.id,
+      content: 'Please survive the inference outage.',
+    });
+    expect(sent.ok).toBe(true);
+
+    inference.responses.push(new Error('inference outage'));
+    await expect(
+      runtime.runTask(run.id, receiveTask.id, { agentId: workerTwo.id }),
+    ).rejects.toThrow('inference outage');
+    expect(store.getTask(receiveTask.id)?.status).toBe('failed');
+    expect(store.listAgentMessages(run.id)[0]?.deliveredAt).toBeNull();
+    expect(store.listEvents(run.id).some((event) => event.type === 'agent.message.delivered')).toBe(
+      false,
+    );
+
+    inference.responses.push(
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Processed the message after retry.',
+            acceptanceCriteria: [
+              { criterion: 'The message is received', evidence: 'Retried delivery succeeded.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+    const result = await runtime.runTask(run.id, receiveTask.id, { agentId: workerTwo.id });
+    expect(result.task.status).toBe('succeeded');
+    expect(
+      inference.requests[1]?.messages.some(
+        (message) =>
+          message.role === 'user' &&
+          typeof message.content === 'string' &&
+          message.content.includes('Please survive the inference outage.'),
+      ),
+    ).toBe(true);
+    expect(store.listAgentMessages(run.id)[0]?.deliveredAt).toBeTruthy();
+    expect(
+      store.listEvents(run.id).filter((event) => event.type === 'agent.message.delivered'),
+    ).toHaveLength(1);
   });
 
   it('rejects agent messages that are not permitted by the configured topology', async () => {

@@ -1,4 +1,5 @@
 import { MIN_ENVIRONMENT_SECRET_LENGTH } from '../shared/environment';
+import { isAgentSlotKey } from '../shared/topology';
 
 const REDACTED = '[redacted]';
 const MIN_REGISTERED_SECRET_LENGTH = MIN_ENVIRONMENT_SECRET_LENGTH;
@@ -141,10 +142,22 @@ export function redactText(value: string): string {
 
 const IDENTIFIER_MAP_KEYS = new Set(['agentCounts', 'templateHashes', 'templates']);
 
-function redactValueNode<T>(value: T, preserveObjectKeys: boolean): T {
-  if (typeof value === 'string') return redactText(value) as T;
+function isTopologySlotPath(path: string[]): boolean {
+  if (path.length < 3) return false;
+  const field = path[path.length - 1];
+  if (field !== 'source' && field !== 'target') return false;
+  return path[path.length - 3] === 'communicationTopology';
+}
+
+function redactValueNode<T>(value: T, preserveObjectKeys: boolean, path: string[] = []): T {
+  if (typeof value === 'string') {
+    if (isTopologySlotPath(path) && isAgentSlotKey(value)) return value;
+    return redactText(value) as T;
+  }
   if (Array.isArray(value)) {
-    return value.map((entry) => redactValueNode(entry, false)) as T;
+    return value.map((entry, index) =>
+      redactValueNode(entry, false, [...path, String(index)]),
+    ) as T;
   }
   if (value !== null && typeof value === 'object') {
     const result: Record<string, unknown> = {};
@@ -153,7 +166,7 @@ function redactValueNode<T>(value: T, preserveObjectKeys: boolean): T {
         result[key] = REDACTED;
         continue;
       }
-      result[key] = redactValueNode(entry, IDENTIFIER_MAP_KEYS.has(key));
+      result[key] = redactValueNode(entry, IDENTIFIER_MAP_KEYS.has(key), [...path, key]);
     }
     return result as T;
   }

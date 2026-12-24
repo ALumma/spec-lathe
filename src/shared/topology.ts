@@ -1,11 +1,17 @@
 import { z } from 'zod';
 
+export const AGENT_SLOT_KEY_PATTERN = /^[a-z][a-z0-9-]*:[1-9][0-9]*$/;
+
+export function isAgentSlotKey(value: string): boolean {
+  return AGENT_SLOT_KEY_PATTERN.test(value);
+}
+
 export const agentSlotKeySchema = z
   .string()
   .trim()
   .min(3)
   .max(128)
-  .regex(/^[a-z][a-z0-9-]*:[1-9][0-9]*$/, 'Agent slot keys use template-key:ordinal');
+  .regex(AGENT_SLOT_KEY_PATTERN, 'Agent slot keys use template-key:ordinal');
 
 export const communicationEdgeSchema = z
   .object({

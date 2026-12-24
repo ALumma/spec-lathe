@@ -162,12 +162,14 @@ describe('secret redaction', () => {
       agentCounts: { token: 1 },
       templateHashes: { secret: 'hash-value' },
       templates: { password: { key: 'password' } },
+      communicationTopology: [{ source: 'token:1', target: 'secret:2' }],
       password: 'hunter2',
     });
 
     expect(output.agentCounts).toEqual({ token: 1 });
     expect(output.templateHashes).toEqual({ secret: 'hash-value' });
     expect(output.templates).toEqual({ password: { key: 'password' } });
+    expect(output.communicationTopology).toEqual([{ source: 'token:1', target: 'secret:2' }]);
     expect(output.password).toBe('[redacted]');
   });
 });

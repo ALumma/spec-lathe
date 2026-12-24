@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { planContentSchema, type Plan, type PlanContent, type PlanIssue } from '../../shared/plan';
 import type {
+  AgentMessage,
   PlannerMessage,
   Project,
   QuestionAnswer,
@@ -277,13 +278,19 @@ export class PlannerService {
       }
       const currentUserMessage = messages.at(-1);
       if (currentUserMessage) conversation.pending.push(currentUserMessage);
-      this.appendPendingPlannerAgentMessages(runId, planner.agent.id, messages, conversation);
+      const pendingAgentMessages = this.appendPendingPlannerAgentMessages(
+        runId,
+        planner.agent.id,
+        messages,
+        conversation,
+      );
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
         purpose: 'planner_chat',
         messages,
         conversation,
+        pendingAgentMessages,
         tools: this.plannerTools(runId, planner.agent.id),
         turns: { count: 0 },
         maxTurns: this.plannerMaxTurns(runId, planner.agent.id),
@@ -349,7 +356,12 @@ export class PlannerService {
     if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
       conversation.pending.push(messages[0]);
     }
-    this.appendPendingPlannerAgentMessages(runId, planner.agent.id, messages, conversation);
+    const pendingAgentMessages = this.appendPendingPlannerAgentMessages(
+      runId,
+      planner.agent.id,
+      messages,
+      conversation,
+    );
     const tools = this.plannerTools(runId, planner.agent.id);
     const turns = { count: 0 };
     const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
@@ -377,6 +389,7 @@ export class PlannerService {
           purpose: 'planner_plan',
           messages,
           conversation,
+          pendingAgentMessages,
           // Some OpenAI-compatible servers reject tools alongside a strict
           // response_format, and models bound to a fixed JSON schema may never
           // emit tool calls. Tool-driven inspection runs on the prompt-fallback
@@ -654,9 +667,9 @@ export class PlannerService {
     plannerAgentId: string,
     messages: InferenceMessage[],
     conversation: { pending: InferenceMessage[] },
-  ): void {
+  ): AgentMessage[] {
     const pending = this.store.listUndeliveredAgentMessages(runId, plannerAgentId);
-    if (pending.length === 0) return;
+    if (pending.length === 0) return [];
     for (const message of pending) {
       const inbound: InferenceMessage = {
         role: 'user',
@@ -665,12 +678,7 @@ export class PlannerService {
       messages.push(inbound);
       conversation.pending.push(inbound);
     }
-    markAgentMessagesDelivered({
-      store: this.store,
-      runId,
-      recipientAgentId: plannerAgentId,
-      messages: pending,
-    });
+    return pending;
   }
 
   private plannerMaxTurns(runId: string, agentId: string): number {
@@ -772,6 +780,7 @@ export class PlannerService {
     purpose: string;
     messages: InferenceMessage[];
     conversation: { pending: InferenceMessage[] };
+    pendingAgentMessages: AgentMessage[];
     tools: InferenceFunctionTool[];
     turns: { count: number };
     maxTurns: number;
@@ -877,6 +886,14 @@ export class PlannerService {
       input.messages.push(assistantMessage);
       input.conversation.pending.push(assistantMessage);
       this.persistPendingPlannerMessages(input, requestRecord.id);
+      if (input.pendingAgentMessages.length > 0) {
+        markAgentMessagesDelivered({
+          store: this.store,
+          runId: input.runId,
+          recipientAgentId: input.agentId,
+          messages: input.pendingAgentMessages.splice(0),
+        });
+      }
       if (response.toolCalls.length === 0) return response;
 
       const toolResults: { name: string; ok: boolean; error: string | null }[] = [];

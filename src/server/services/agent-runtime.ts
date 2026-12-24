@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import type { Plan } from '../../shared/plan';
 import type {
+  AgentMessage,
   AgentSession,
   RunAgent,
   RunAgentConfig,
@@ -320,6 +321,7 @@ interface LoopContext {
   session: AgentSession;
   tools: InferenceFunctionTool[];
   allowedRecipients: RunAgent[];
+  injectedAgentMessageIds: Set<number>;
   state: RuntimeState;
 }
 
@@ -614,6 +616,7 @@ export class AgentRuntime {
       session,
       tools,
       allowedRecipients,
+      injectedAgentMessageIds: new Set<number>(),
       state,
     };
 
@@ -734,13 +737,16 @@ export class AgentRuntime {
     }
   }
 
-  private deliverInboundAgentMessages(context: LoopContext, messages: InferenceMessage[]): void {
-    const pending = this.options.store.listUndeliveredAgentMessages(
-      context.runId,
-      context.agent.id,
-    );
-    if (pending.length === 0) return;
+  private deliverInboundAgentMessages(
+    context: LoopContext,
+    messages: InferenceMessage[],
+  ): AgentMessage[] {
+    const pending = this.options.store
+      .listUndeliveredAgentMessages(context.runId, context.agent.id)
+      .filter((message) => !context.injectedAgentMessageIds.has(message.id));
+    if (pending.length === 0) return [];
     for (const message of pending) {
+      context.injectedAgentMessageIds.add(message.id);
       const inbound: InferenceMessage = {
         role: 'user',
         content: formatInboundAgentMessage(this.options.store, message),
@@ -748,14 +754,7 @@ export class AgentRuntime {
       messages.push(inbound);
       this.persistMessage(context, inbound);
     }
-    markAgentMessagesDelivered({
-      store: this.options.store,
-      runId: context.runId,
-      recipientAgentId: context.agent.id,
-      taskId: context.task.id,
-      attemptId: context.attempt.id,
-      messages: pending,
-    });
+    return pending;
   }
 
   private async executeLoop(
@@ -794,7 +793,7 @@ export class AgentRuntime {
         context.executionGeneration,
         'Execution was stopped before the next turn',
       );
-      this.deliverInboundAgentMessages(context, messages);
+      const deliveredThisTurn = this.deliverInboundAgentMessages(context, messages);
       const request = {
         messages,
         tools: context.tools,
@@ -890,6 +889,16 @@ export class AgentRuntime {
       };
       messages.push(assistantMessage);
       this.persistMessage(context, assistantMessage, requestRecord.id);
+      if (deliveredThisTurn.length > 0) {
+        markAgentMessagesDelivered({
+          store: this.options.store,
+          runId: context.runId,
+          recipientAgentId: context.agent.id,
+          taskId: context.task.id,
+          attemptId: context.attempt.id,
+          messages: deliveredThisTurn,
+        });
+      }
 
       if (response.toolCalls.length === 0) {
         if (noToolNudges >= MAX_NO_TOOL_NUDGES) {

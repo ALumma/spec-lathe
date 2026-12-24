@@ -1059,25 +1059,47 @@ describe('planner chat and plan synthesis', () => {
       });
       expect(workerSend.ok).toBe(true);
 
-      localInference.responses.push(chatResponse('Received worker update.'));
-      await plannerService.chat(runId, 'Any updates?');
-      const request = localInference.requests.at(-1)!;
+      localInference.responses.push(new Error('inference outage'));
+      await expect(plannerService.chat(runId, 'Any updates?')).rejects.toThrow('inference outage');
+      const pending = store
+        .listAgentMessages(runId)
+        .find((message) => message.content === 'Worker update for planner.');
+      expect(pending?.deliveredAt).toBeNull();
       expect(
-        request.messages.some(
+        store.listEvents(runId).some((event) => event.type === 'agent.message.delivered'),
+      ).toBe(false);
+
+      localInference.responses.push(
+        toolCallResponse([
+          {
+            id: 'call-2',
+            name: 'agent_message',
+            args: { recipient: worker.id, message: 'Acknowledged.' },
+          },
+        ]),
+        chatResponse('Received worker update.'),
+      );
+      await plannerService.chat(runId, 'Any updates?');
+      const countInbound = (request: (typeof localInference.requests)[number]): number =>
+        request.messages.filter(
           (message) =>
             message.role === 'user' &&
             typeof message.content === 'string' &&
             message.content.includes('Agent message from Worker 1') &&
             message.content.includes('Worker update for planner.'),
-        ),
-      ).toBe(true);
+        ).length;
+      const successRequests = localInference.requests.slice(-2);
+      expect(successRequests).toHaveLength(2);
+      expect(successRequests.every((request) => countInbound(request) === 1)).toBe(true);
+      const request = localInference.requests.at(-1)!;
+      expect(countInbound(request)).toBe(1);
       const delivered = store
         .listAgentMessages(runId)
         .find((message) => message.content === 'Worker update for planner.');
       expect(delivered?.deliveredAt).toBeTruthy();
       expect(
-        store.listEvents(runId).some((event) => event.type === 'agent.message.delivered'),
-      ).toBe(true);
+        store.listEvents(runId).filter((event) => event.type === 'agent.message.delivered'),
+      ).toHaveLength(1);
     } finally {
       db.close();
       await rm(messagingDir, { recursive: true, force: true });
