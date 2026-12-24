@@ -28,6 +28,7 @@ export interface ExecutionSchedulerOptions {
 }
 
 const BLOCKING_CODES = new Set(['PLANNER_TASK_FORBIDDEN', 'AGENT_ROLE_MISMATCH']);
+const CONFIGURATION_CODES = new Set(['ENVIRONMENT_SECRET_HYDRATION_FAILED']);
 const STOP_CODES = new Set(['RUN_STOPPED']);
 const INTEGRATION_CODES = new Set([
   'TASK_MERGE_CONFLICT',
@@ -345,6 +346,36 @@ export class ExecutionScheduler {
       })
       .catch((error) => {
         if (error instanceof AppError && STOP_CODES.has(error.code)) return;
+        if (error instanceof AppError && CONFIGURATION_CODES.has(error.code)) {
+          const run = this.options.store.getRun(runId);
+          if (run?.status !== 'executing') return;
+          this.options.store.appendEvent({
+            runId,
+            taskId: task.id,
+            type: 'run.task.dispatch_failed',
+            payload: { error: error.message, code: error.code, configuration: true },
+          });
+          const updated = this.options.store.setRunStatus(runId, 'waiting_for_user', {
+            fromStatus: 'executing',
+            error: error.message,
+          });
+          if (updated) {
+            this.options.store.appendEvent({
+              runId,
+              type: 'run.execution_paused',
+              payload: {
+                failed: [],
+                blocked: [],
+                error: error.message,
+                reason: 'configuration',
+                code: error.code,
+                taskId: task.id,
+                planTaskId: task.planTaskId,
+              },
+            });
+          }
+          return;
+        }
         this.options.store.appendEvent({
           runId,
           taskId: task.id,

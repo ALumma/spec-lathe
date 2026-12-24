@@ -519,6 +519,28 @@ export class AgentRuntime {
       throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
     }
     const tools = availableTools(agent.tools);
+    // Hydration must succeed before claiming an attempt or worktree. A missing
+    // or unreadable VM secret is a run-level configuration error, not a task
+    // attempt failure, so the task stays queued for retry after resume.
+    const appliedEnvironment = resolveAppliedEnvironment(this.options.store, runId);
+    let hydrationFailure: unknown = null;
+    try {
+      await hydrateEnvironmentSecrets(this.options.vm, appliedEnvironment);
+    } catch (error) {
+      hydrationFailure = error;
+    }
+    const currentRun = this.options.store.getRun(runId);
+    if (!currentRun || currentRun.status !== 'executing') {
+      throw new AppError(
+        409,
+        'RUN_STOPPED',
+        'Execution was stopped before the task attempt started',
+      );
+    }
+    if (hydrationFailure) {
+      throw hydrationFailure;
+    }
+
     // A crash after this claim leaves the task, attempt, agent, and session
     // running. Startup reconciliation must reset those rows before retrying.
     const attempt = this.options.store.createTaskAttempt({ taskId, agentId: agent.id });
@@ -552,8 +574,6 @@ export class AgentRuntime {
 
     let completion: TaskCompletion;
     try {
-      const appliedEnvironment = resolveAppliedEnvironment(this.options.store, runId);
-      await hydrateEnvironmentSecrets(this.options.vm, appliedEnvironment);
       completion = await this.executeLoop(context, project.name, project.prdMarkdown);
     } catch (error) {
       if (error instanceof AppError && error.code === 'RUN_STOPPED') {

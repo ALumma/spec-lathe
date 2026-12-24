@@ -530,6 +530,9 @@ describe('AgentRuntime', () => {
     expect(store.listToolCalls(run.id)).toEqual([]);
     expect(store.listTerminalCommands(run.id)).toEqual([]);
     expect(inference.requests).toHaveLength(0);
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+    expect(store.countFailedTaskAttempts(task.id)).toBe(0);
   });
 
   it('blocks tool execution when secret hydration fails transiently', async () => {
@@ -558,6 +561,31 @@ describe('AgentRuntime', () => {
     expect(store.listToolCalls(run.id)).toEqual([]);
     expect(store.listTerminalCommands(run.id)).toEqual([]);
     expect(inference.requests).toHaveLength(0);
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+  });
+
+  it('records RUN_STOPPED instead of a task failure if stopped during hydration', async () => {
+    const { run, task, runtime } = await createRun();
+    store.upsertEnvironmentSecret({
+      name: 'MISSING_TOKEN',
+      vmPath: join(root, 'missing-secret'),
+    });
+    const originalRun = vm.run.bind(vm);
+    vm.run = async (command, options) => {
+      if (command.startsWith('cat -- ') && command.includes('missing-secret')) {
+        store.stopRun(run.id);
+        throw new Error('ssh timeout');
+      }
+      return originalRun(command, options);
+    };
+
+    await expect(runtime.runTask(run.id, task.id)).rejects.toMatchObject({
+      code: 'RUN_STOPPED',
+    });
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+    expect(store.getRun(run.id)?.status).toBe('stopped');
   });
 
   it('uses the applied run environment snapshot instead of live edits', async () => {

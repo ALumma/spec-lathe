@@ -342,6 +342,63 @@ describe('ExecutionScheduler', () => {
     );
   });
 
+  it('pauses on secret hydration failure without consuming attempts and runs after resume', async () => {
+    const { runId, taskIds } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const taskId = taskIds.get('T-1')!;
+    let missingSecret = true;
+    let calls = 0;
+    const runtime: SchedulerRuntime = {
+      async runTask(_runId, currentTaskId) {
+        calls += 1;
+        if (missingSecret) {
+          throw new AppError(
+            502,
+            'ENVIRONMENT_SECRET_HYDRATION_FAILED',
+            'Could not read secret MISSING_TOKEN from the VM for redaction',
+          );
+        }
+        store.setTaskStatus(currentTaskId, 'succeeded');
+      },
+    };
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(calls).toBe(1);
+    expect(store.getRun(runId)).toMatchObject({
+      status: 'waiting_for_user',
+      error: expect.stringContaining('MISSING_TOKEN'),
+    });
+    expect(store.getTask(taskId)?.status).toBe('queued');
+    expect(store.countFailedTaskAttempts(taskId)).toBe(0);
+    expect(
+      store
+        .listEvents(runId)
+        .some(
+          (event) =>
+            event.type === 'run.execution_paused' &&
+            (event.payload as { reason?: string }).reason === 'configuration',
+        ),
+    ).toBe(true);
+
+    store.stopRun(runId);
+    missingSecret = false;
+    store.resumeRun(runId, 'approved');
+    const plan = store.getPlan(runId)!;
+    store.startExecution(runId, plan);
+    await scheduler.run(runId);
+
+    expect(calls).toBe(2);
+    expect(store.getTask(taskId)?.status).toBe('succeeded');
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
   it('waits for task integration before dispatching dependents', async () => {
     const { runId, taskIds } = createRun(
       [

@@ -161,14 +161,10 @@ describe('EnvironmentConfigService', () => {
     const deleted = await service.deleteSecret('DEPLOY_TOKEN');
     expect(deleted.secrets).toEqual([]);
     const deleteCommands = vm.calls.slice(1).map((call) => call.command);
-    expect(deleteCommands[0]).toContain('mv --');
-    expect(
-      deleteCommands.some(
-        (command) =>
-          command.includes('rm -f --') &&
-          command.includes('/Users/admin/spec-lathe/.spec-lathe/secrets/DEPLOY_TOKEN'),
-      ),
-    ).toBe(true);
+    expect(deleteCommands).toHaveLength(1);
+    expect(deleteCommands[0]).toMatch(/^rm -f -- /);
+    expect(deleteCommands[0]).toContain('/Users/admin/spec-lathe/.spec-lathe/secrets/DEPLOY_TOKEN');
+    expect(deleteCommands[0]).not.toContain('.delete-');
   });
 
   it('deletes metadata when the VM secret file is already missing', async () => {
@@ -179,9 +175,7 @@ describe('EnvironmentConfigService', () => {
     const vm: VmCommandExecutor = {
       async run(command) {
         calls.push(command);
-        return command.includes('SECRET_ABSENT')
-          ? { stdout: 'SECRET_ABSENT\n', stderr: '', exitCode: 0 }
-          : { stdout: '', stderr: '', exitCode: 0 };
+        return { stdout: '', stderr: '', exitCode: 0 };
       },
     };
     const service = new EnvironmentConfigService({
@@ -195,10 +189,11 @@ describe('EnvironmentConfigService', () => {
     expect(state.secrets).toEqual([]);
     expect(store.listEnvironmentSecrets()).toEqual([]);
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain('[ -e ');
+    expect(calls[0]).toMatch(/^rm -f -- /);
+    expect(calls[0]).not.toContain('.delete-');
   });
 
-  it('surfaces backup cleanup failure and restores the secret instead of reporting deletion', async () => {
+  it('surfaces VM deletion failure while retaining metadata and without backup copies', async () => {
     const store = createStore();
     const vmPath = '/Users/admin/spec-lathe/.spec-lathe/secrets/CLEANUP_TOKEN';
     store.upsertEnvironmentSecret({ name: 'CLEANUP_TOKEN', vmPath });
@@ -206,13 +201,7 @@ describe('EnvironmentConfigService', () => {
     const vm: VmCommandExecutor = {
       async run(command) {
         calls.push(command);
-        if (command.startsWith('set -e')) {
-          return { stdout: 'SECRET_MOVED\n', stderr: '', exitCode: 0 };
-        }
-        if (command.startsWith('rm -f --')) {
-          return { stdout: '', stderr: 'permission denied', exitCode: 1 };
-        }
-        return { stdout: '', stderr: '', exitCode: 0 };
+        return { stdout: '', stderr: 'permission denied', exitCode: 1 };
       },
     };
     const service = new EnvironmentConfigService({
@@ -225,10 +214,10 @@ describe('EnvironmentConfigService', () => {
       code: 'ENVIRONMENT_SECRET_DELETE_FAILED',
     });
     expect(store.listEnvironmentSecrets()).toHaveLength(1);
-    expect(calls).toHaveLength(3);
-    expect(calls[1]).toMatch(/^rm -f -- /);
-    expect(calls[2]).toMatch(/^mv -- .*\.delete-/);
-    expect(calls[2]).toContain(vmPath);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/^rm -f -- /);
+    expect(calls[0]).toContain(vmPath);
+    expect(calls.every((command) => !command.includes('.delete-'))).toBe(true);
   });
 
   it('rejects secret storage without a configured VM or when the VM write fails', async () => {

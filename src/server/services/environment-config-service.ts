@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { EnvironmentState, VmPublicConfig } from '../../shared/environment';
 import {
@@ -306,19 +305,13 @@ export class EnvironmentConfigService {
         );
       }
       const vm = this.requireSecretVm();
-      const backupPath = `${secret.vmPath}.delete-${randomUUID()}`;
-      const stageScript = [
-        'set -e',
-        `if [ -e ${shellQuote(secret.vmPath)} ]; then`,
-        `  mv -- ${shellQuote(secret.vmPath)} ${shellQuote(backupPath)}`,
-        '  echo SECRET_MOVED',
-        'else',
-        '  echo SECRET_ABSENT',
-        'fi',
-      ].join('\n');
-      let stage: Awaited<ReturnType<VmCommandExecutor['run']>>;
+      let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
       try {
-        stage = await vm.run(stageScript, { timeoutMs: SECRET_COMMAND_TIMEOUT_MS });
+        // rm -f treats an already-missing VM file as success, which allows
+        // deleting stale metadata without first overwriting the secret.
+        result = await vm.run(`rm -f -- ${shellQuote(secret.vmPath)}`, {
+          timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
+        });
       } catch (error) {
         throw new AppError(
           502,
@@ -326,88 +319,23 @@ export class EnvironmentConfigService {
           `Could not remove the secret from the VM: ${errorMessage(error)}`,
         );
       }
-      if (
-        stage.exitCode !== 0 ||
-        (!stage.stdout.includes('SECRET_MOVED') && !stage.stdout.includes('SECRET_ABSENT'))
-      ) {
+      if (result.exitCode !== 0) {
         throw new AppError(
           502,
           'ENVIRONMENT_SECRET_DELETE_FAILED',
           'Could not remove the secret from the VM',
           redactValue({
-            exitCode: stage.exitCode,
-            stdout: stage.stdout,
-            stderr: stage.stderr,
+            exitCode: result.exitCode,
+            stderr: result.stderr,
           }),
         );
       }
-      const moved = stage.stdout.includes('SECRET_MOVED');
-
       if (this.options.store.findActiveRun()) {
-        if (moved) {
-          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
-        }
         this.assertEditable();
       }
-
-      if (moved) {
-        let cleanup: Awaited<ReturnType<VmCommandExecutor['run']>>;
-        try {
-          cleanup = await vm.run(`rm -f -- ${shellQuote(backupPath)}`, {
-            timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
-          });
-        } catch (error) {
-          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
-          throw new AppError(
-            502,
-            'ENVIRONMENT_SECRET_DELETE_FAILED',
-            `Could not remove the secret from the VM: ${errorMessage(error)}`,
-          );
-        }
-        if (cleanup.exitCode !== 0) {
-          await this.restoreSecretBackup(vm, backupPath, secret.vmPath);
-          throw new AppError(
-            502,
-            'ENVIRONMENT_SECRET_DELETE_FAILED',
-            'Could not remove the secret from the VM',
-            redactValue({
-              exitCode: cleanup.exitCode,
-              stderr: cleanup.stderr,
-            }),
-          );
-        }
-      }
-
       this.options.store.deleteEnvironmentSecret(normalized);
       return this.getState();
     });
-  }
-
-  private async restoreSecretBackup(
-    vm: VmCommandExecutor,
-    backupPath: string,
-    originalPath: string,
-  ): Promise<void> {
-    let result: Awaited<ReturnType<VmCommandExecutor['run']>>;
-    try {
-      result = await vm.run(`mv -- ${shellQuote(backupPath)} ${shellQuote(originalPath)}`, {
-        timeoutMs: SECRET_COMMAND_TIMEOUT_MS,
-      });
-    } catch (error) {
-      throw new AppError(
-        502,
-        'ENVIRONMENT_SECRET_DELETE_FAILED',
-        `Could not restore the secret after delete failure: ${errorMessage(error)}`,
-      );
-    }
-    if (result.exitCode !== 0) {
-      throw new AppError(
-        502,
-        'ENVIRONMENT_SECRET_DELETE_FAILED',
-        'Could not restore the secret after delete failure',
-        redactValue({ exitCode: result.exitCode, stderr: result.stderr }),
-      );
-    }
   }
 
   async startVm(): Promise<EnvironmentState> {
