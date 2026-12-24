@@ -437,6 +437,7 @@ input[type='number'] {
 }
 
 .credential-heading-actions,
+.environment-heading-actions,
 .template-editor__heading-actions {
   display: flex;
   align-items: center;
@@ -453,6 +454,100 @@ input[type='number'] {
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.8rem;
+}
+
+/* Environment and VM configuration */
+
+.environment-panel {
+  margin-bottom: 1rem;
+}
+
+.environment-section {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.environment-section__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.environment-section__heading h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.environment-meta {
+  margin: 0.6rem 0 0.8rem;
+}
+
+.environment-actions {
+  margin-bottom: 0.4rem;
+}
+
+.environment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.6rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.environment-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: #0f1318;
+}
+
+.environment-list__entry {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.environment-list__entry code {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.environment-list__entry span {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 0.71rem;
+  overflow-wrap: anywhere;
+}
+
+.environment-list__entry .environment-list__meta {
+  color: var(--text-faint);
+}
+
+.environment-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 0.6rem;
+  align-items: end;
+  margin-top: 0.65rem;
+}
+
+.environment-form .field {
+  margin-bottom: 0;
+}
+
+.environment-form .button {
+  align-self: end;
 }
 
 .credential-public-key {
@@ -1499,6 +1594,14 @@ td strong {
   .run-setup__footer {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .environment-form {
+    grid-template-columns: 1fr;
+  }
+
+  .environment-form .button {
+    justify-self: start;
   }
 
   .prd-disclosure {

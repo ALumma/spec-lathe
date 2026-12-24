@@ -43,6 +43,7 @@ function configuration(overrides: Partial<RunConfigurationState> = {}): RunConfi
         reason: 'run_created',
         agentCounts: { worker: 1 },
         templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
+        environment: { variables: ['API_BASE_URL'], secrets: ['DEPLOY_TOKEN'] },
         createdAt: '2026-12-21T00:00:00.000Z',
       },
     ],
@@ -68,6 +69,8 @@ describe('RunConfigurationPanel', () => {
     expect(screen.getAllByText('v1').length).toBeGreaterThan(0);
     expect(screen.getByText(/No pending configuration changes/)).toBeInTheDocument();
     expect(screen.getByText('Configuration versions (1)')).toBeInTheDocument();
+    expect(screen.getByText(/Environment variables: API_BASE_URL/)).toBeInTheDocument();
+    expect(screen.getByText(/Secrets: DEPLOY_TOKEN/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save configuration' })).toBeDisabled();
 
     const workerInput = screen.getByLabelText('Worker instances');

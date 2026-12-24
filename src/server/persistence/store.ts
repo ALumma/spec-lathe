@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { EnvironmentSecretSummary, EnvironmentVariable } from '../../shared/environment';
 import type { Plan } from '../../shared/plan';
 import { planSchema } from '../../shared/plan';
 import type { AgentStatus, RunStatus, TaskStatus } from '../../shared/status';
@@ -45,7 +46,7 @@ import type {
   ToolCallStatus,
   UsageLedgerEntry,
 } from '../../shared/types';
-import { redactText, redactValue } from '../redaction';
+import { redactRunConfigurationValue, redactText, redactValue } from '../redaction';
 import type {
   RepoAccess,
   RepoCredentialKind,
@@ -173,6 +174,20 @@ interface VmInstanceRow {
   last_started_at: string | null;
   last_stopped_at: string | null;
   error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface EnvironmentVariableRow {
+  name: string;
+  value: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface EnvironmentSecretRow {
+  name: string;
+  vm_path: string;
   created_at: string;
   updated_at: string;
 }
@@ -432,6 +447,14 @@ function now(): string {
   return new Date().toISOString();
 }
 
+function nextTimestamp(previous?: string): string {
+  const current = Date.now();
+  const previousMs = previous ? Date.parse(previous) : Number.NaN;
+  return new Date(
+    Number.isFinite(previousMs) && current <= previousMs ? previousMs + 1 : current,
+  ).toISOString();
+}
+
 function mapProject(row: ProjectRow): Project {
   return {
     id: row.id,
@@ -572,6 +595,24 @@ function mapVmInstance(row: VmInstanceRow): VmInstance {
     lastStartedAt: row.last_started_at,
     lastStoppedAt: row.last_stopped_at,
     error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapEnvironmentVariable(row: EnvironmentVariableRow): EnvironmentVariable {
+  return {
+    name: row.name,
+    value: row.value,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapEnvironmentSecret(row: EnvironmentSecretRow): EnvironmentSecretSummary {
+  return {
+    name: row.name,
+    vmPath: row.vm_path,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -967,7 +1008,13 @@ export class Store {
     );
 
     this.db.transaction(() => {
-      insertRun.run(input.id, input.projectId, JSON.stringify(input.config), timestamp, timestamp);
+      insertRun.run(
+        input.id,
+        input.projectId,
+        JSON.stringify(redactRunConfigurationValue(input.config)),
+        timestamp,
+        timestamp,
+      );
       for (const agent of input.roster) {
         insertAgent.run(
           agent.id,
@@ -1010,7 +1057,11 @@ export class Store {
     const timestamp = now();
     this.db
       .prepare('UPDATE runs SET config_json = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify({ ...current, agentCounts }), timestamp, runId);
+      .run(
+        JSON.stringify(redactRunConfigurationValue({ ...current, agentCounts })),
+        timestamp,
+        runId,
+      );
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after configuration update');
     return run;
@@ -1031,7 +1082,7 @@ export class Store {
         input.runId,
         input.version,
         input.reason,
-        JSON.stringify(redactValue(input.config)),
+        JSON.stringify(redactRunConfigurationValue(input.config)),
         now(),
       );
     const row = this.db
@@ -1063,22 +1114,17 @@ export class Store {
     retiredAgentIds: string[];
   }): { run: Run; inserted: number; updated: number; retired: number } {
     const timestamp = now();
+    const serializedConfig = JSON.stringify(redactRunConfigurationValue(input.config));
     const applied = this.db.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO run_config_versions (run_id, version, reason, config_json, created_at)
            VALUES (?, ?, ?, ?, ?)`,
         )
-        .run(
-          input.runId,
-          input.version,
-          input.reason,
-          JSON.stringify(redactValue(input.config)),
-          timestamp,
-        );
+        .run(input.runId, input.version, input.reason, serializedConfig, timestamp);
       this.db
         .prepare(`UPDATE runs SET config_version = ?, config_json = ?, updated_at = ? WHERE id = ?`)
-        .run(input.version, JSON.stringify(input.config), timestamp, input.runId);
+        .run(input.version, serializedConfig, timestamp, input.runId);
 
       const findAgent = this.db.prepare('SELECT id FROM run_agents WHERE run_id = ? AND id = ?');
       const updateAgent = this.db.prepare(
@@ -1246,7 +1292,7 @@ export class Store {
 
   savePlan(runId: string, plan: Plan, status: RunStatus = 'plan_review'): Run {
     const timestamp = now();
-    const planJson = JSON.stringify(plan);
+    const planJson = JSON.stringify(redactValue(plan));
     this.db.transaction(() => {
       this.db
         .prepare(
@@ -2064,9 +2110,9 @@ export class Store {
         input.status,
         now(),
         JSON.stringify(input.usage),
-        input.resultSummary,
-        JSON.stringify(input.evidence),
-        input.error,
+        input.resultSummary === null ? null : redactText(input.resultSummary),
+        JSON.stringify(redactValue(input.evidence)),
+        input.error === null ? null : redactText(input.error),
         id,
       );
     const attempt = this.getTaskAttempt(id);
@@ -2176,7 +2222,7 @@ export class Store {
   setTaskStatus(taskId: string, status: TaskStatus, error: string | null = null): RunTask {
     this.db
       .prepare('UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?')
-      .run(status, error, now(), taskId);
+      .run(status, error === null ? null : redactText(error), now(), taskId);
     const task = this.getTask(taskId);
     if (!task) throw new Error('Task not found after status update');
     return task;
@@ -2198,7 +2244,13 @@ export class Store {
         `UPDATE runs SET status = ?, error = ?, updated_at = ?
          WHERE id = ? AND status = ?`,
       )
-      .run(status, input.error ?? null, timestamp, runId, input.fromStatus);
+      .run(
+        status,
+        input.error ? redactText(input.error) : (input.error ?? null),
+        timestamp,
+        runId,
+        input.fromStatus,
+      );
     if (result.changes === 0) return null;
     const run = this.getRun(runId);
     if (!run) throw new Error('Run not found after status update');
@@ -2562,7 +2614,7 @@ export class Store {
         input.healthState,
         input.lastStartedAt,
         input.lastStoppedAt,
-        input.error,
+        input.error ? redactText(input.error) : (input.error ?? null),
         timestamp,
         timestamp,
       );
@@ -2570,6 +2622,76 @@ export class Store {
     const instance = this.getVmInstance(input.provider, input.vmName);
     if (!instance) throw new Error('VM instance upsert failed');
     return instance;
+  }
+
+  listEnvironmentVariables(): EnvironmentVariable[] {
+    const rows = this.db
+      .prepare('SELECT * FROM environment_variables ORDER BY name ASC')
+      .all() as EnvironmentVariableRow[];
+    return rows.map(mapEnvironmentVariable);
+  }
+
+  getEnvironmentVariable(name: string): EnvironmentVariable | null {
+    const row = this.db.prepare('SELECT * FROM environment_variables WHERE name = ?').get(name) as
+      EnvironmentVariableRow | undefined;
+    return row ? mapEnvironmentVariable(row) : null;
+  }
+
+  upsertEnvironmentVariable(input: { name: string; value: string }): EnvironmentVariable {
+    const existing = this.getEnvironmentVariable(input.name);
+    const timestamp = nextTimestamp(existing?.updatedAt);
+    this.db
+      .prepare(
+        `INSERT INTO environment_variables (name, value, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run(input.name, input.value, existing?.createdAt ?? timestamp, timestamp);
+    const variable = this.getEnvironmentVariable(input.name);
+    if (!variable) throw new Error('Environment variable upsert failed');
+    return variable;
+  }
+
+  deleteEnvironmentVariable(name: string): boolean {
+    const result = this.db.prepare('DELETE FROM environment_variables WHERE name = ?').run(name);
+    return result.changes > 0;
+  }
+
+  listEnvironmentSecrets(): EnvironmentSecretSummary[] {
+    const rows = this.db
+      .prepare('SELECT * FROM environment_secrets ORDER BY name ASC')
+      .all() as EnvironmentSecretRow[];
+    return rows.map(mapEnvironmentSecret);
+  }
+
+  getEnvironmentSecret(name: string): EnvironmentSecretSummary | null {
+    const row = this.db.prepare('SELECT * FROM environment_secrets WHERE name = ?').get(name) as
+      EnvironmentSecretRow | undefined;
+    return row ? mapEnvironmentSecret(row) : null;
+  }
+
+  upsertEnvironmentSecret(input: { name: string; vmPath: string }): EnvironmentSecretSummary {
+    const existing = this.getEnvironmentSecret(input.name);
+    const timestamp = nextTimestamp(existing?.updatedAt);
+    this.db
+      .prepare(
+        `INSERT INTO environment_secrets (name, vm_path, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           vm_path = excluded.vm_path,
+           updated_at = excluded.updated_at`,
+      )
+      .run(input.name, input.vmPath, existing?.createdAt ?? timestamp, timestamp);
+    const secret = this.getEnvironmentSecret(input.name);
+    if (!secret) throw new Error('Environment secret upsert failed');
+    return secret;
+  }
+
+  deleteEnvironmentSecret(name: string): boolean {
+    const result = this.db.prepare('DELETE FROM environment_secrets WHERE name = ?').run(name);
+    return result.changes > 0;
   }
 
   getGitOperation(id: string): GitOperation | null {
@@ -2633,11 +2755,11 @@ export class Store {
         input.sourceCommit ?? null,
         input.targetCommit ?? null,
         input.prNumber ?? null,
-        input.prUrl ?? null,
+        input.prUrl ? redactText(input.prUrl) : (input.prUrl ?? null),
         input.idempotencyKey,
         input.status ?? 'running',
-        input.error ?? null,
-        JSON.stringify(input.metadata ?? {}),
+        input.error ? redactText(input.error) : (input.error ?? null),
+        JSON.stringify(redactValue(input.metadata ?? {})),
         timestamp,
         timestamp,
       );
@@ -2677,9 +2799,19 @@ export class Store {
         'sourceCommit' in patch ? (patch.sourceCommit ?? null) : existing.sourceCommit,
         'targetCommit' in patch ? (patch.targetCommit ?? null) : existing.targetCommit,
         'prNumber' in patch ? (patch.prNumber ?? null) : existing.prNumber,
-        'prUrl' in patch ? (patch.prUrl ?? null) : existing.prUrl,
-        'error' in patch ? (patch.error ?? null) : existing.error,
-        JSON.stringify(patch.metadata !== undefined ? patch.metadata : existing.metadata),
+        'prUrl' in patch
+          ? patch.prUrl
+            ? redactText(patch.prUrl)
+            : (patch.prUrl ?? null)
+          : existing.prUrl,
+        'error' in patch
+          ? patch.error
+            ? redactText(patch.error)
+            : (patch.error ?? null)
+          : existing.error,
+        JSON.stringify(
+          redactValue(patch.metadata !== undefined ? patch.metadata : existing.metadata),
+        ),
         now(),
         id,
       );

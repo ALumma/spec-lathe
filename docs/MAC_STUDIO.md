@@ -185,6 +185,18 @@ Successful inspection emits `planner.repository.inspected`. Failures emit `plann
 
 During chat and plan synthesis the planner can also call the read-only workspace tools `repo_list`, `repo_read` (with bounded line ranges), and `repo_search` (fixed-string search). Tool calls and results are confined to the run workspace, reject `.git` and symlink escapes, and emit `planner.repository.tool` and `planner.chat.tool_round` or `planner.plan.tool_round` events. Plan synthesis omits planner tools while trying native structured output because some OpenAI-compatible servers reject tools together with a strict `response_format`; tool-driven inspection is enabled on the prompt-fallback path used by the served model.
 
+## 8.1 Verify environment variables and secrets
+
+The **VM and environment** panel in the operator UI displays the host `.env` VM connection/workspace settings and VM lifecycle controls. Starting/stopping/checking health uses the same Tart/SSH contract as `npm run vm:smoke`; stopping the VM is blocked while a run is active.
+
+Non-secret environment variables can be saved without a VM and are injected into agent `shell` and `tests_run` commands. Secrets require a configured VM, must be at least 8 characters, and cannot end with a newline; values are written over SSH stdin to a unique temporary file and moved to:
+
+```text
+<SPEC_LATHE_VM_WORKSPACE_ROOT>/.spec-lathe/secrets/<NAME>
+```
+
+Files are mode `600` inside a mode-`700` directory. SQLite stores only the secret name, VM path, and timestamps; the API and UI never return or display the secret value. Secret and variable edits are frozen while a run is active; environment/VM mutations and run start/resume are serialized through a shared configuration lock. Agent commands use the run's applied environment snapshot, fail fast if a secret file is missing or unreadable, and persisted VM secret files are re-read into the redaction registry before task execution so arbitrary values stay redacted after a server restart. Environment configuration changes are snapshotted into run configuration versions and applied on start/resume.
+
 ## 9. Run the server
 
 ```bash

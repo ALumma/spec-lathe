@@ -132,6 +132,14 @@ export function RunConfigurationPanel({
                     .map(([key, count]) => `${key}: ${count}`)
                     .join(', ') || 'no configurable agents'}
                 </p>
+                {version.environment &&
+                (version.environment.variables.length > 0 ||
+                  version.environment.secrets.length > 0) ? (
+                  <p className="fine-print">
+                    Environment variables: {version.environment.variables.join(', ') || 'none'} ·
+                    Secrets: {version.environment.secrets.join(', ') || 'none'}
+                  </p>
+                ) : null}
               </li>
             ))}
           </ol>

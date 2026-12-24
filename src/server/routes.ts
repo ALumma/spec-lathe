@@ -1,6 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
+  environmentVariableNameSchema,
+  setEnvironmentSecretSchema,
+  setEnvironmentVariableSchema,
+} from '../shared/environment';
+import {
   DEFAULT_BASE_BRANCH,
   gitBranchNameSchema,
   gitHubRemoteUrlSchema,
@@ -14,6 +19,8 @@ import {
 } from '../shared/templates';
 import type { RunEvent, RunHistoryFilter } from '../shared/types';
 import { AppError, badRequest } from './errors';
+import { redactValue } from './redaction';
+import type { EnvironmentConfigService } from './services/environment-config-service';
 import type { PlannerService } from './services/planner-service';
 import type { RepoCredentialService } from './services/repo-credential-service';
 import type { RunService } from './services/run-service';
@@ -50,6 +57,10 @@ const runIdParamsSchema = z.object({
 
 const templateKeyParamsSchema = z.object({
   key: agentTemplateKeySchema,
+});
+
+const environmentVariableParamsSchema = z.object({
+  name: environmentVariableNameSchema,
 });
 
 const questionParamsSchema = z.object({
@@ -151,11 +162,66 @@ export async function registerApi(
   service: RunService,
   planner: PlannerService,
   credentials: RepoCredentialService | null,
+  environment: EnvironmentConfigService,
 ): Promise<void> {
   app.get('/health', async () => ({
     status: 'ok' as const,
     service: 'spec-lathe',
     time: new Date().toISOString(),
+  }));
+
+  app.get('/environment', async () => ({
+    environment: environment.getState(),
+  }));
+
+  app.put('/environment/variables/:name', async (request) => {
+    const { name } = parse(
+      environmentVariableParamsSchema,
+      request.params,
+      'environment variable name',
+    );
+    const body = parse(setEnvironmentVariableSchema, request.body, 'environment variable');
+    return { environment: await environment.setVariable(name, body.value) };
+  });
+
+  app.delete('/environment/variables/:name', async (request) => {
+    const { name } = parse(
+      environmentVariableParamsSchema,
+      request.params,
+      'environment variable name',
+    );
+    return { environment: await environment.deleteVariable(name) };
+  });
+
+  app.put('/environment/secrets/:name', async (request) => {
+    const { name } = parse(
+      environmentVariableParamsSchema,
+      request.params,
+      'environment secret name',
+    );
+    const body = parse(setEnvironmentSecretSchema, request.body, 'environment secret');
+    return { environment: await environment.setSecret(name, body.value) };
+  });
+
+  app.delete('/environment/secrets/:name', async (request) => {
+    const { name } = parse(
+      environmentVariableParamsSchema,
+      request.params,
+      'environment secret name',
+    );
+    return { environment: await environment.deleteSecret(name) };
+  });
+
+  app.post('/vm/start', async () => ({
+    environment: await environment.startVm(),
+  }));
+
+  app.post('/vm/stop', async () => ({
+    environment: await environment.stopVm(),
+  }));
+
+  app.post('/vm/health', async () => ({
+    environment: await environment.checkVmHealth(),
   }));
 
   app.get('/templates', async () => ({
@@ -204,7 +270,11 @@ export async function registerApi(
   app.post('/projects/:id/repository/verify', async (request) => {
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     const repoCredentials = requireRepoCredentials(credentials);
-    return repoCredentials.verify(id);
+    const result = await repoCredentials.verify(id);
+    return {
+      credential: redactValue(result.credential),
+      verification: redactValue(result.verification),
+    };
   });
 
   app.put('/projects/:id/repository/credential/pat', async (request) => {
@@ -217,7 +287,11 @@ export async function registerApi(
   app.post('/projects/:id/repository/credential/pat/verify', async (request) => {
     const { id } = parse(projectIdParamsSchema, request.params, 'project id');
     const repoCredentials = requireRepoCredentials(credentials);
-    return repoCredentials.verifyPat(id);
+    const result = await repoCredentials.verifyPat(id);
+    return {
+      credential: redactValue(result.credential),
+      verification: redactValue(result.verification),
+    };
   });
 
   app.post('/projects/:id/runs', async (request, reply) => {

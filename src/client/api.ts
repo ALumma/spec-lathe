@@ -1,3 +1,4 @@
+import type { EnvironmentState } from '../shared/environment';
 import type { PlanContent } from '../shared/plan';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../shared/templates';
 import type {
@@ -67,6 +68,48 @@ function jsonBody(value: unknown): string {
 export const api = {
   health(): Promise<HealthResponse> {
     return request('/health');
+  },
+
+  getEnvironment(): Promise<{ environment: EnvironmentState }> {
+    return request('/environment');
+  },
+
+  startVm(): Promise<{ environment: EnvironmentState }> {
+    return request('/vm/start', { method: 'POST' });
+  },
+
+  stopVm(): Promise<{ environment: EnvironmentState }> {
+    return request('/vm/stop', { method: 'POST' });
+  },
+
+  checkVmHealth(): Promise<{ environment: EnvironmentState }> {
+    return request('/vm/health', { method: 'POST' });
+  },
+
+  setEnvironmentVariable(name: string, value: string): Promise<{ environment: EnvironmentState }> {
+    return request(`/environment/variables/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: jsonBody({ value }),
+    });
+  },
+
+  deleteEnvironmentVariable(name: string): Promise<{ environment: EnvironmentState }> {
+    return request(`/environment/variables/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  setEnvironmentSecret(name: string, value: string): Promise<{ environment: EnvironmentState }> {
+    return request(`/environment/secrets/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: jsonBody({ value }),
+    });
+  },
+
+  deleteEnvironmentSecret(name: string): Promise<{ environment: EnvironmentState }> {
+    return request(`/environment/secrets/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    });
   },
 
   listTemplates(): Promise<{ templates: AgentTemplateSummary[] }> {

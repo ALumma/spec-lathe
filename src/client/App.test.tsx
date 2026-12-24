@@ -12,6 +12,7 @@ const apiMocks = vi.hoisted(() => ({
   listTemplates: vi.fn(),
   listProjects: vi.fn(),
   getActiveRun: vi.fn(),
+  getEnvironment: vi.fn(),
   getProject: vi.fn(),
   verifyRepoAccess: vi.fn(),
   verifyPat: vi.fn(),
@@ -119,6 +120,15 @@ describe('App PAT verification state', () => {
     });
     apiMocks.listProjects.mockResolvedValue({ projects: [project] });
     apiMocks.getActiveRun.mockResolvedValue({ run: null });
+    apiMocks.getEnvironment.mockResolvedValue({
+      environment: {
+        vm: { configured: false, config: null, instance: null },
+        variables: [],
+        secrets: [],
+        canEdit: true,
+        activeRunId: null,
+      },
+    });
     apiMocks.getProject.mockResolvedValue(detail);
     apiMocks.verifyPat.mockResolvedValue({
       credential: patVerified,
