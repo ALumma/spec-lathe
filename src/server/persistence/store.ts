@@ -82,6 +82,7 @@ interface RunRow {
   design_approved_at: string | null;
   remediation_decision_json: string | null;
   config_version: number;
+  execution_generation: number;
   created_at: string;
   updated_at: string;
   started_at: string | null;
@@ -1202,6 +1203,12 @@ export class Store {
     return row ? mapRun(row) : null;
   }
 
+  getRunExecutionGeneration(runId: string): number {
+    const row = this.db.prepare('SELECT execution_generation FROM runs WHERE id = ?').get(runId) as
+      { execution_generation: number } | undefined;
+    return row?.execution_generation ?? 0;
+  }
+
   listRunsForProject(projectId: string): Run[] {
     const rows = this.db
       .prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC')
@@ -1528,7 +1535,9 @@ export class Store {
       ON CONFLICT(run_id, plan_task_id) DO NOTHING`,
     );
     const updateRun = this.db.prepare(
-      `UPDATE runs SET status = 'executing', error = NULL, updated_at = ?
+      `UPDATE runs
+       SET status = 'executing', error = NULL,
+           execution_generation = execution_generation + 1, updated_at = ?
        WHERE id = ? AND status = 'approved'`,
     );
 

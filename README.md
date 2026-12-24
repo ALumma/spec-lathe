@@ -58,6 +58,7 @@ Implemented:
   - retries failed tasks up to their attempt limit with a bounded delay; stopped attempts do not consume retry budget
   - pauses at `waiting_for_user` when all tasks succeed, attempts are exhausted, or tasks are blocked
   - stops dispatching when the run leaves `executing`; the agent loop checks the stop signal between turns
+  - reserves tasks and idle-agent slots for in-flight launches across async secret hydration; identity-safe cleanup and execution-generation tokens prevent duplicate launches or stale hydration claims after stop/resume
   - a deliberate stop records a stopped attempt/session, returns the task to `queued`, and emits `run.task.stopped` instead of a failure event
   - in-flight inference or VM commands may finish before the next turn-boundary stop check
 - Deterministic task-branch integration:

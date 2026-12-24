@@ -514,6 +514,10 @@ CREATE TABLE IF NOT EXISTS environment_secrets (
 );
 `;
 
+const RUN_EXECUTION_GENERATION_MIGRATION = `
+ALTER TABLE runs ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0;
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -525,6 +529,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 8, name: 'execution_observability', sql: EXECUTION_OBSERVABILITY_MIGRATION },
   { version: 9, name: 'run_configuration_versioning', sql: RUN_CONFIGURATION_VERSIONING_MIGRATION },
   { version: 10, name: 'environment_configuration', sql: ENVIRONMENT_CONFIGURATION_MIGRATION },
+  { version: 11, name: 'run_execution_generation', sql: RUN_EXECUTION_GENERATION_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

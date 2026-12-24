@@ -146,6 +146,12 @@ function buildReReviewDescription(
   return lines.join('\n');
 }
 
+interface InflightLaunch {
+  runId: string;
+  generation: number;
+  promise: Promise<void>;
+}
+
 /**
  * Persisted task dispatcher. Task and agent state live in SQLite; this class
  * only tracks in-flight promises for the current server process. A restart
@@ -156,8 +162,8 @@ export class ExecutionScheduler {
   private readonly retryDelayMs: number;
   private readonly maxIntegrationAttempts: number;
   private readonly completionGate: CompletionGate;
-  private readonly activeRuns = new Map<string, Promise<void>>();
-  private readonly inflight = new Map<string, Promise<void>>();
+  private readonly activeRuns = new Map<string, { generation: number; promise: Promise<void> }>();
+  private readonly inflight = new Map<string, InflightLaunch>();
   private readonly retryNotBefore = new Map<string, number>();
 
   constructor(private readonly options: ExecutionSchedulerOptions) {
@@ -168,42 +174,81 @@ export class ExecutionScheduler {
   }
 
   start(runId: string): void {
-    if (this.activeRuns.has(runId)) return;
-    const promise = this.run(runId)
+    const generation = this.options.store.getRunExecutionGeneration(runId);
+    const existing = this.activeRuns.get(runId);
+    if (existing && existing.generation === generation) return;
+    let promise!: Promise<void>;
+    promise = this.run(runId, generation)
       .catch((error) => {
+        const run = this.options.store.getRun(runId);
+        if (
+          run?.status !== 'executing' ||
+          this.options.store.getRunExecutionGeneration(runId) !== generation
+        ) {
+          return;
+        }
         const message = errorMessage(error);
         this.options.store.appendEvent({
           runId,
           type: 'run.scheduler.failed',
           payload: { error: message },
         });
-        const run = this.options.store.getRun(runId);
-        if (run?.status === 'executing') {
-          this.options.store.setRunStatus(runId, 'waiting_for_user', {
-            error: message,
-            fromStatus: 'executing',
-          });
-        }
+        this.options.store.setRunStatus(runId, 'waiting_for_user', {
+          error: message,
+          fromStatus: 'executing',
+        });
       })
       .finally(() => {
-        this.activeRuns.delete(runId);
+        if (this.activeRuns.get(runId)?.promise === promise) {
+          this.activeRuns.delete(runId);
+        }
       });
-    this.activeRuns.set(runId, promise);
+    this.activeRuns.set(runId, { generation, promise });
   }
 
-  async run(runId: string): Promise<void> {
+  async run(
+    runId: string,
+    generation = this.options.store.getRunExecutionGeneration(runId),
+  ): Promise<void> {
     const initial = this.options.store.getRun(runId);
-    if (!initial || initial.status !== 'executing') return;
+    if (
+      !initial ||
+      initial.status !== 'executing' ||
+      this.options.store.getRunExecutionGeneration(runId) !== generation
+    ) {
+      return;
+    }
+    // A new execution generation supersedes stale in-flight launches from the
+    // previous generation. Their promises still resolve, but identity-safe
+    // cleanup will not disturb the new generation's entries.
+    for (const [taskId, entry] of this.inflight) {
+      if (entry.runId === runId && entry.generation !== generation) {
+        this.inflight.delete(taskId);
+      }
+    }
     await this.reconcileSucceededTaskIntegrations(runId);
+    if (
+      this.options.store.getRunExecutionGeneration(runId) !== generation ||
+      this.options.store.getRun(runId)?.status !== 'executing'
+    ) {
+      return;
+    }
 
     while (true) {
       const run = this.options.store.getRun(runId);
-      if (!run || run.status !== 'executing') return;
+      if (
+        !run ||
+        run.status !== 'executing' ||
+        this.options.store.getRunExecutionGeneration(runId) !== generation
+      ) {
+        return;
+      }
 
       this.blockUnrunnableTasks(runId);
-      this.dispatch(runId);
+      this.dispatch(runId, generation);
+      const activeInflight = this.inflightForRun(runId, generation);
 
-      if (this.inflight.size === 0) {
+      if (activeInflight.length === 0) {
         const wait = this.retryWaitMs(runId);
         if (wait > 0) {
           await sleep(wait);
@@ -214,15 +259,28 @@ export class ExecutionScheduler {
         return;
       }
 
-      await Promise.race([...this.inflight.values()].map((promise) => promise.catch(() => {})));
+      await Promise.race(activeInflight.map(([, entry]) => entry.promise.catch(() => undefined)));
     }
   }
 
-  private dispatch(runId: string): number {
+  private inflightForRun(runId: string, generation: number): [string, InflightLaunch][] {
+    return [...this.inflight.entries()].filter(
+      ([, entry]) => entry.runId === runId && entry.generation === generation,
+    );
+  }
+
+  private isInflightTask(taskId: string, runId: string, generation: number): boolean {
+    const entry = this.inflight.get(taskId);
+    return entry?.runId === runId && entry.generation === generation;
+  }
+
+  private dispatch(runId: string, generation: number): number {
     const tasks = this.options.store.listRunTasks(runId);
     const agents = this.options.store.listRunAgents(runId);
+    const inflight = this.inflightForRun(runId, generation);
+    const inflightIds = new Set(inflight.map(([taskId]) => taskId));
     const occupiedScopes = tasks
-      .filter((task) => task.status === 'running')
+      .filter((task) => task.status === 'running' || inflightIds.has(task.id))
       .map((task) => task.fileScopes);
     const selectedScopes: string[][] = [];
     const availableByRole = new Map<string, number>();
@@ -230,20 +288,29 @@ export class ExecutionScheduler {
       if (agent.role === 'planner' || agent.status !== 'idle') continue;
       availableByRole.set(agent.role, (availableByRole.get(agent.role) ?? 0) + 1);
     }
+    // In-flight launches that have not yet claimed an agent still reserve one
+    // idle agent slot for their role while async hydration is running.
+    for (const [taskId] of inflight) {
+      const pending = tasks.find((candidate) => candidate.id === taskId);
+      if (!pending) continue;
+      if (pending.status !== 'queued' && pending.status !== 'failed') continue;
+      availableByRole.set(pending.role, Math.max((availableByRole.get(pending.role) ?? 0) - 1, 0));
+    }
 
-    let capacity = this.maxConcurrent - this.inflight.size;
+    let capacity = this.maxConcurrent - inflight.length;
     let launched = 0;
     const now = Date.now();
 
     for (const task of tasks) {
       if (capacity <= 0) break;
+      if (inflightIds.has(task.id)) continue;
       if (!this.isRunnable(task)) continue;
       const retryAt = this.retryNotBefore.get(task.id);
       if (retryAt !== undefined) {
         if (retryAt > now) continue;
         this.retryNotBefore.delete(task.id);
       }
-      if (!this.dependenciesSucceeded(tasks, task)) continue;
+      if (!this.dependenciesSucceeded(tasks, task, runId, generation)) continue;
       const available = availableByRole.get(task.role) ?? 0;
       if (available <= 0) continue;
       if (
@@ -258,7 +325,7 @@ export class ExecutionScheduler {
       selectedScopes.push(task.fileScopes);
       capacity -= 1;
       launched += 1;
-      this.launch(runId, task);
+      this.launch(runId, task, generation);
     }
 
     return launched;
@@ -311,10 +378,12 @@ export class ExecutionScheduler {
     }
   }
 
-  private launch(runId: string, task: RunTask): void {
-    const promise = this.options.runtime
+  private launch(runId: string, task: RunTask, generation: number): void {
+    let promise!: Promise<void>;
+    promise = this.options.runtime
       .runTask(runId, task.id)
       .then(async () => {
+        if (this.options.store.getRunExecutionGeneration(runId) !== generation) return;
         if (!this.options.integrator) return;
         const current = this.options.store.getTask(task.id);
         if (current?.status !== 'succeeded') return;
@@ -346,6 +415,7 @@ export class ExecutionScheduler {
       })
       .catch((error) => {
         if (error instanceof AppError && STOP_CODES.has(error.code)) return;
+        if (this.options.store.getRunExecutionGeneration(runId) !== generation) return;
         if (error instanceof AppError && CONFIGURATION_CODES.has(error.code)) {
           const run = this.options.store.getRun(runId);
           if (run?.status !== 'executing') return;
@@ -394,9 +464,11 @@ export class ExecutionScheduler {
         }
       })
       .finally(() => {
-        this.inflight.delete(task.id);
+        if (this.inflight.get(task.id)?.promise === promise) {
+          this.inflight.delete(task.id);
+        }
       });
-    this.inflight.set(task.id, promise);
+    this.inflight.set(task.id, { runId, generation, promise });
   }
 
   private isRunnable(task: RunTask): boolean {
@@ -409,11 +481,18 @@ export class ExecutionScheduler {
     return this.options.store.countFailedTaskAttempts(taskId);
   }
 
-  private dependenciesSucceeded(tasks: RunTask[], task: RunTask): boolean {
+  private dependenciesSucceeded(
+    tasks: RunTask[],
+    task: RunTask,
+    runId: string,
+    generation: number,
+  ): boolean {
     const byPlanId = new Map(tasks.map((candidate) => [candidate.planTaskId, candidate]));
     return task.dependsOn.every((dependency) => {
       const candidate = byPlanId.get(dependency);
-      return candidate?.status === 'succeeded' && !this.inflight.has(candidate.id);
+      return (
+        candidate?.status === 'succeeded' && !this.isInflightTask(candidate.id, runId, generation)
+      );
     });
   }
 

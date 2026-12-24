@@ -298,6 +298,7 @@ interface RuntimeState {
 
 interface LoopContext {
   runId: string;
+  executionGeneration: number;
   task: RunTask;
   plan: Plan;
   agent: RunAgentConfig;
@@ -492,6 +493,7 @@ export class AgentRuntime {
         `Run ${runId} is ${run.status}; tasks can only run while executing`,
       );
     }
+    const executionGeneration = this.options.store.getRunExecutionGeneration(runId);
     if (task.status !== 'queued' && task.status !== 'failed') {
       throw conflict(
         'TASK_NOT_RUNNABLE',
@@ -514,14 +516,9 @@ export class AgentRuntime {
     const project = this.options.store.getProject(run.projectId);
     if (!project) throw notFound('PROJECT_NOT_FOUND', `Project not found for run ${runId}`);
 
-    const agent = this.selectAgent(runId, task, options.agentId);
-    if (agent.role === 'planner') {
-      throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
-    }
-    const tools = availableTools(agent.tools);
-    // Hydration must succeed before claiming an attempt or worktree. A missing
-    // or unreadable VM secret is a run-level configuration error, not a task
-    // attempt failure, so the task stays queued for retry after resume.
+    // Hydration must succeed before claiming an attempt, agent, or worktree. A
+    // missing or unreadable VM secret is a run-level configuration error, not
+    // a task attempt failure, so the task stays queued for retry after resume.
     const appliedEnvironment = resolveAppliedEnvironment(this.options.store, runId);
     let hydrationFailure: unknown = null;
     try {
@@ -530,7 +527,11 @@ export class AgentRuntime {
       hydrationFailure = error;
     }
     const currentRun = this.options.store.getRun(runId);
-    if (!currentRun || currentRun.status !== 'executing') {
+    if (
+      !currentRun ||
+      currentRun.status !== 'executing' ||
+      this.options.store.getRunExecutionGeneration(runId) !== executionGeneration
+    ) {
       throw new AppError(
         409,
         'RUN_STOPPED',
@@ -540,6 +541,12 @@ export class AgentRuntime {
     if (hydrationFailure) {
       throw hydrationFailure;
     }
+
+    const agent = this.selectAgent(runId, task, options.agentId);
+    if (agent.role === 'planner') {
+      throw conflict('PLANNER_TASK_FORBIDDEN', 'The planner cannot execute tasks');
+    }
+    const tools = availableTools(agent.tools);
 
     // A crash after this claim leaves the task, attempt, agent, and session
     // running. Startup reconciliation must reset those rows before retrying.
@@ -562,6 +569,7 @@ export class AgentRuntime {
 
     const context: LoopContext = {
       runId,
+      executionGeneration,
       task,
       plan,
       agent,
@@ -678,9 +686,13 @@ export class AgentRuntime {
     });
   }
 
-  private assertRunExecuting(runId: string, message: string): void {
+  private assertRunExecuting(runId: string, executionGeneration: number, message: string): void {
     const run = this.options.store.getRun(runId);
-    if (!run || run.status !== 'executing') {
+    if (
+      !run ||
+      run.status !== 'executing' ||
+      this.options.store.getRunExecutionGeneration(runId) !== executionGeneration
+    ) {
       throw new AppError(409, 'RUN_STOPPED', message);
     }
   }
@@ -713,7 +725,11 @@ export class AgentRuntime {
     const maxTurns = Math.max(1, context.agent.maxTurns);
     let noToolNudges = 0;
     for (let turn = 0; turn < maxTurns; turn += 1) {
-      this.assertRunExecuting(context.runId, 'Execution was stopped before the next turn');
+      this.assertRunExecuting(
+        context.runId,
+        context.executionGeneration,
+        'Execution was stopped before the next turn',
+      );
       const request = {
         messages,
         tools: context.tools,
@@ -832,6 +848,7 @@ export class AgentRuntime {
       for (const call of response.toolCalls) {
         this.assertRunExecuting(
           context.runId,
+          context.executionGeneration,
           'Execution was stopped before dispatching tool calls',
         );
         const toolStartedAt = Date.now();

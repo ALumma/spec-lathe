@@ -654,6 +654,68 @@ describe('AgentRuntime', () => {
     expect(store.listTerminalCommands(run.id)).toEqual([]);
   });
 
+  it('does not claim from an old execution generation after stop/resume during hydration', async () => {
+    const { run, task, runtime } = await createRun();
+    const secretPath = join(root, 'generation-secret');
+    await writeFile(secretPath, '12345678');
+    store.upsertEnvironmentSecret({ name: 'GENERATION_TOKEN', vmPath: secretPath });
+    const plan = store.getPlan(run.id)!;
+    const originalRun = vm.run.bind(vm);
+    let releaseHydration!: () => void;
+    let hydrationStarted!: () => void;
+    const hydrationGate = new Promise<void>((resolve) => {
+      releaseHydration = resolve;
+    });
+    const hydrationStartedPromise = new Promise<void>((resolve) => {
+      hydrationStarted = resolve;
+    });
+    let interceptHydration = true;
+    vm.run = async (command, options) => {
+      if (
+        interceptHydration &&
+        command.startsWith('cat -- ') &&
+        command.includes('generation-secret')
+      ) {
+        hydrationStarted();
+        await hydrationGate;
+        return originalRun(command, options);
+      }
+      return originalRun(command, options);
+    };
+
+    const staleRun = runtime.runTask(run.id, task.id);
+    await hydrationStartedPromise;
+    store.stopRun(run.id);
+    store.resumeRun(run.id, 'approved');
+    store.startExecution(run.id, plan);
+    expect(store.getRunExecutionGeneration(run.id)).toBe(2);
+    interceptHydration = false;
+    releaseHydration();
+
+    await expect(staleRun).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(store.getTask(task.id)?.status).toBe('queued');
+    expect(store.listTaskAttempts(task.id)).toEqual([]);
+
+    inference.responses.push(
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Completed after resuming with a new generation.',
+            acceptanceCriteria: [
+              { criterion: 'The project can be fetched', evidence: 'Verified generation guard.' },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+    const result = await runtime.runTask(run.id, task.id);
+    expect(result.task.status).toBe('succeeded');
+    expect(store.listTaskAttempts(task.id)).toHaveLength(1);
+  });
+
   it('blocks destructive shell commands and continues with evidence', async () => {
     const { run, task, runtime } = await createRun();
     inference.responses.push(

@@ -399,6 +399,137 @@ describe('ExecutionScheduler', () => {
     expect(store.getRun(runId)?.status).toBe('waiting_for_user');
   });
 
+  it('does not redispatch a task or release its agent while hydration is in flight', async () => {
+    const { runId, taskIds } = createRun(
+      [
+        task('T-1', 'worker', { fileScopes: ['src/one'] }),
+        task('T-2', 'worker', { fileScopes: ['src/two'] }),
+      ],
+      [agentSnapshot('worker', 1), agentSnapshot('worker', 2)],
+    );
+    const first = taskIds.get('T-1')!;
+    const second = taskIds.get('T-2')!;
+    let releaseHydration!: () => void;
+    let hydrationStarted!: () => void;
+    const hydrationGate = new Promise<void>((resolve) => {
+      releaseHydration = resolve;
+    });
+    const hydrationStartedPromise = new Promise<void>((resolve) => {
+      hydrationStarted = resolve;
+    });
+    const calls: string[] = [];
+    const runtime: SchedulerRuntime = {
+      async runTask(currentRunId, taskId) {
+        calls.push(taskId);
+        if (taskId === first) {
+          hydrationStarted();
+          await hydrationGate;
+        }
+        const currentTask = store.getTask(taskId)!;
+        const agent = store
+          .listRunAgents(currentRunId)
+          .find((candidate) => candidate.role === currentTask.role && candidate.status === 'idle');
+        if (!agent) throw new AppError(409, 'AGENT_UNAVAILABLE', 'No idle agent');
+        const attempt = store.createTaskAttempt({ taskId, agentId: agent.id });
+        const session = store.startAgentSession({ agentId: agent.id, taskId });
+        store.finishTaskAttempt(attempt.id, {
+          status: 'succeeded',
+          usage: EMPTY_TASK_USAGE,
+          resultSummary: 'done',
+          evidence: [],
+          error: null,
+        });
+        store.finishAgentSession(session.id, 'completed');
+        store.setTaskStatus(taskId, 'succeeded');
+        store.setRunAgentStatus(agent.id, 'idle');
+      },
+    };
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 2,
+      retryDelayMs: 0,
+    });
+
+    const running = scheduler.run(runId);
+    await hydrationStartedPromise;
+    await tick();
+    await tick();
+
+    expect(store.getTask(second)?.status).toBe('succeeded');
+    expect(store.getTask(first)?.status).toBe('queued');
+    expect(calls.filter((taskId) => taskId === first)).toHaveLength(1);
+    expect(calls.filter((taskId) => taskId === second)).toHaveLength(1);
+    expect(store.getRun(runId)?.status).toBe('executing');
+    expect(store.getTask(first)?.assignedAgentId).toBeNull();
+
+    releaseHydration();
+    await running;
+
+    expect(calls.filter((taskId) => taskId === first)).toHaveLength(1);
+    expect(calls.filter((taskId) => taskId === second)).toHaveLength(1);
+    expect(store.getTask(first)?.status).toBe('succeeded');
+    expect(store.listTaskAttempts(first)).toHaveLength(1);
+    expect(store.listTaskAttempts(second)).toHaveLength(1);
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
+  it('supersedes stale in-flight hydration when a new execution generation starts', async () => {
+    const { runId, taskIds } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const taskId = taskIds.get('T-1')!;
+    let releaseOldHydration!: () => void;
+    let oldHydrationStarted!: () => void;
+    const oldHydrationGate = new Promise<void>((resolve) => {
+      releaseOldHydration = resolve;
+    });
+    const oldHydrationStartedPromise = new Promise<void>((resolve) => {
+      oldHydrationStarted = resolve;
+    });
+    const calls: string[] = [];
+    let generation = 1;
+    const runtime: SchedulerRuntime = {
+      async runTask(_runId, currentTaskId) {
+        calls.push(currentTaskId);
+        if (generation === 1) {
+          oldHydrationStarted();
+          await oldHydrationGate;
+          return;
+        }
+        store.setTaskStatus(currentTaskId, 'succeeded');
+      },
+    };
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    scheduler.start(runId);
+    await oldHydrationStartedPromise;
+    store.stopRun(runId);
+    store.resumeRun(runId, 'approved');
+    const plan = store.getPlan(runId)!;
+    store.startExecution(runId, plan);
+    generation = store.getRunExecutionGeneration(runId);
+    scheduler.start(runId);
+    await tick();
+    await tick();
+
+    expect(generation).toBe(2);
+    expect(store.getTask(taskId)?.status).toBe('succeeded');
+    expect(calls).toEqual([taskId, taskId]);
+
+    releaseOldHydration();
+    await tick();
+    await tick();
+    expect(calls).toEqual([taskId, taskId]);
+    expect(store.getTask(taskId)?.status).toBe('succeeded');
+    expect(store.getRun(runId)?.status).toBe('waiting_for_user');
+  });
+
   it('waits for task integration before dispatching dependents', async () => {
     const { runId, taskIds } = createRun(
       [
