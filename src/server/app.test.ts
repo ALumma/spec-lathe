@@ -210,6 +210,28 @@ describe('control-plane API', () => {
     expect(planner).toMatchObject({ key: 'planner', locked: true });
   });
 
+  it('stops the configured VM through the shutdown hook when the app closes', async () => {
+    const instance = {
+      vmName: 'spec-lathe-base',
+      status: 'stopped',
+      ipAddress: null,
+    };
+    const reconcile = vi.fn().mockResolvedValue(instance);
+    const shutdown = vi.fn().mockResolvedValue(instance);
+    const configuredApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      vmService: { reconcile, shutdown } as unknown as VmService,
+    });
+
+    await configuredApp.ready();
+    await configuredApp.close();
+
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(shutdown).toHaveBeenCalledOnce();
+  });
+
   it('reconciles the configured VM on startup', async () => {
     const reconcile = vi.fn().mockResolvedValue({
       vmName: 'spec-lathe-base',
@@ -500,6 +522,57 @@ describe('control-plane API', () => {
     } finally {
       controller.abort();
       await readerRef.current?.cancel().catch(() => undefined);
+    }
+  });
+
+  it('closes active SSE streams during app shutdown', async () => {
+    const shutdownApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+    });
+    await shutdownApp.ready();
+    const projectResponse = await shutdownApp.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        name: 'SSE shutdown project',
+        prdMarkdown: '# PRD\n\nBuild a thing.',
+        repoUrl: 'https://github.com/example/spec-lathe.git',
+      },
+    });
+    const projectId = projectResponse.json().project.id as string;
+    const runResponse = await shutdownApp.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/runs`,
+      payload: { agentCounts: {} },
+    });
+    const runId = runResponse.json().run.id as string;
+    await shutdownApp.inject({ method: 'POST', url: `/api/runs/${runId}/start` });
+    const baseUrl = await shutdownApp.listen({ port: 0, host: '127.0.0.1' });
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      const response = await fetch(`${baseUrl}/api/runs/${runId}/events/stream?after=0`, {
+        signal: controller.signal,
+      });
+      expect(response.status).toBe(200);
+      reader = response.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(firstChunk.done).toBe(false);
+
+      let timer: NodeJS.Timeout | undefined;
+      const closed = await Promise.race([
+        shutdownApp.close().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 2_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      expect(closed).toBe(true);
+    } finally {
+      controller.abort();
+      await reader?.cancel().catch(() => undefined);
     }
   });
 

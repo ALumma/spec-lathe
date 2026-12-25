@@ -5,7 +5,7 @@ import type { CommandResult } from './command-runner';
 import type { VmConfig } from './config';
 import type { RemoteExecutor } from './ssh';
 import type { TartVmInfo, VmProvider } from './tart';
-import { VmService } from './service';
+import { VmService, type VmServiceOptions } from './service';
 
 class FakeProvider implements VmProvider {
   vms: TartVmInfo[] = [];
@@ -53,6 +53,60 @@ class FakeSsh implements RemoteExecutor {
   }
 }
 
+class FakeTimers {
+  private nextId = 1;
+  readonly scheduled = new Map<number, { callback: () => void; delayMs: number }>();
+
+  setTimer = (callback: () => void, delayMs: number): unknown => {
+    const id = this.nextId;
+    this.nextId += 1;
+    this.scheduled.set(id, { callback, delayMs });
+    return id;
+  };
+
+  clearTimer = (handle: unknown): void => {
+    this.scheduled.delete(handle as number);
+  };
+
+  nextDelay(): number | undefined {
+    return this.scheduled.values().next().value?.delayMs;
+  }
+
+  async fireNext(): Promise<void> {
+    const entry = this.scheduled.entries().next().value as
+      [number, { callback: () => void; delayMs: number }] | undefined;
+    if (!entry) throw new Error('No timer scheduled');
+    this.scheduled.delete(entry[0]);
+    entry[1].callback();
+    await flushAsync();
+  }
+}
+
+async function flushAsync(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function createActiveRun(store: Store): { runId: string; stop: () => void } {
+  const project = store.createProject({
+    id: 'project-vm-idle',
+    name: 'VM idle project',
+    prdMarkdown: '# PRD',
+    prdHash: 'hash',
+    repoUrl: 'https://github.com/example/spec-lathe.git',
+    baseBranch: 'main',
+    repoAccess: 'read',
+    credentialRef: null,
+  });
+  const run = store.createRunWithAgents({
+    id: 'run-vm-idle',
+    projectId: project.id,
+    config: {},
+    roster: [],
+  });
+  store.startRun(run.id);
+  return { runId: run.id, stop: () => store.stopRun(run.id) };
+}
+
 function vmConfig(overrides: Partial<VmConfig> = {}): VmConfig {
   return {
     provider: 'tart',
@@ -91,7 +145,10 @@ describe('VmService', () => {
     db.close();
   });
 
-  function service(overrides: Partial<VmConfig> = {}): VmService {
+  function service(
+    overrides: Partial<VmConfig> = {},
+    options: Pick<Partial<VmServiceOptions>, 'setTimer' | 'clearTimer' | 'isQuiescent'> = {},
+  ): VmService {
     return new VmService({
       config: vmConfig(overrides),
       store,
@@ -99,6 +156,7 @@ describe('VmService', () => {
       ssh,
       sleep: async () => undefined,
       now: () => '2026-12-08T00:00:00.000Z',
+      ...options,
     });
   }
 
@@ -303,5 +361,128 @@ describe('VmService', () => {
       healthState: 'failed',
       error: expect.stringContaining('tart: command not found'),
     });
+  });
+
+  it('stops a running VM after the configured idle timeout', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    await vm.start();
+    expect(timers.scheduled.size).toBe(1);
+    expect(timers.nextDelay()).toBe(1_000);
+    expect(provider.stopCalls).toEqual([]);
+
+    await timers.fireNext();
+
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+    expect(timers.scheduled.size).toBe(0);
+  });
+
+  it('does not schedule idle stop when the idle timeout is disabled', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 0 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    await vm.start();
+
+    expect(timers.scheduled.size).toBe(0);
+    expect(provider.stopCalls).toEqual([]);
+    await vm.shutdown();
+  });
+
+  it('schedules idle stop for a VM reconciled as running at startup', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: true, state: 'Running' }];
+    const vm = service(
+      { idleStopMs: 2_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    await vm.reconcile();
+
+    expect(timers.scheduled.size).toBe(1);
+    expect(timers.nextDelay()).toBe(2_000);
+  });
+
+  it('waits for execution to become quiescent before stopping an idle VM', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 60_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+    const active = createActiveRun(store);
+    await vm.start();
+    expect(timers.nextDelay()).toBe(60_000);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual([]);
+    expect(timers.nextDelay()).toBe(30_000);
+
+    active.stop();
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual([]);
+    expect(timers.nextDelay()).toBe(60_000);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+  });
+
+  it('waits for in-flight command leases before stopping or shutting down', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    const running = await vm.acquireCommand();
+    expect(running.status).toBe('running');
+    expect(timers.scheduled.size).toBe(0);
+
+    const stopPromise = vm.stop();
+    await flushAsync();
+    expect(provider.stopCalls).toEqual([]);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('running');
+
+    vm.releaseCommand();
+    await stopPromise;
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+    expect(timers.scheduled.size).toBe(0);
+  });
+
+  it('stops the VM on shutdown, waits for commands, clears timers, and rejects new work', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+    await vm.start();
+    await vm.acquireCommand();
+
+    const shutdownPromise = vm.shutdown();
+    await flushAsync();
+    expect(provider.stopCalls).toEqual([]);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('running');
+
+    vm.releaseCommand();
+    await shutdownPromise;
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+    expect(timers.scheduled.size).toBe(0);
+
+    await expect(vm.start()).rejects.toMatchObject({ code: 'VM_SHUTTING_DOWN' });
+    await expect(vm.acquireCommand()).rejects.toMatchObject({ code: 'VM_SHUTTING_DOWN' });
   });
 });

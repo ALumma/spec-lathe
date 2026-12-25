@@ -63,7 +63,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Tool-driven planner repository inspection with read-only `repo_list`, `repo_read`, and `repo_search` tools in planner chat and plan synthesis, with workspace path confinement, `.git` exclusion, bounded line ranges/output, and planner turn limits; native structured-output plan attempts omit tools and tool-driven inspection runs on the prompt-fallback path
 - Integration policy (`auto-merge` or `review`) in the plan artifact and plan-review UI
 - Structured planner blocking questions and assumptions: plan synthesis records `blockingQuestions`/`assumptions`, moves runs to `awaiting_answers`, blocks approval/execution until every question is answered or explicitly overridden, persists per-version answers/overrides with events, feeds recorded answers into redrafts, and exposes answer/override controls plus question/assumption summaries in the UI
-- Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, and startup reconciliation
+- Tart VM lifecycle adapter with typed config, programmatic start/stop, IP wait, SSH health checks, `vm_instances` persistence, startup reconciliation, quiescent idle-stop enforcement (default 15 minutes, `0` disables), in-flight command leases, graceful `SIGINT`/`SIGTERM` shutdown that closes SSE streams and waits for VM commands before stopping the VM, and documented manual `tart clone` snapshot/restore
 - Fake-runner VM tests plus a Mac Studio `vm:smoke` CLI
 - Plan validation, traceability, dependency checks, and approval gate
 - Stop/resume lifecycle
@@ -89,7 +89,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - `startExecution()` creates the integration worktree, materializes tasks, and starts persisted dispatch when a VM is configured. Stop handling is cooperative and checked between agent turns, not during an in-flight inference or VM command, which can remain active until the request times out (up to the configured 300s inference timeout).
 - The scheduler is connected to persisted tasks/agents and the runtime; live TensorFold execution is validated for one small plan, but real-model edge cases and larger plans remain.
 - Repository metadata, deploy-key provisioning, fine-grained PAT storage/verification, run-workspace cloning, bounded and tool-driven planner repository inspection, the worktree manager, the agent runtime, persisted dispatch, task-branch integration, reviewer/tester completion gates, bounded reviewer remediation, the explicit post-exhaustion choice, orchestrator-owned push/PR/merge finalization, and immediate merged-task worktree/local-branch cleanup exist. Base-branch integration is performed through the GitHub PR merge API (not by pushing directly from the local workspace); live GitHub-backed push/PR/merge validation remains.
-- The Tart VM lifecycle, SSH path, deploy-key credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; PAT/PR finalization and startup Git-operation recovery are covered by unit tests with fakes and real-git cleanup tests, but no live crash/restart or live GitHub-backed acceptance test has been run.
+- The Tart VM lifecycle, SSH path, deploy-key credential flow, and run-workspace clone have been smoke-tested on the Mac Studio; PAT/PR finalization and startup Git-operation recovery are covered by unit tests with fakes and real-git cleanup tests, but no live crash/restart or live GitHub-backed acceptance test has been run. Idle-stop, command leases, graceful shutdown, and manual `tart clone` snapshot/restore are implemented/documented and covered by unit tests.
 - Tool guardrails are advisory and cover only the implemented tool set; shell and test commands are not a security boundary.
 - Planner repository tools are read-only (`repo_list`, `repo_read`, `repo_search`); the planner has no shell or write access.
 - Fine-grained PATs are stored only inside the VM (never SQLite, argv, logs, events, or repo) and deploy keys remain Git-only; deploy keys cannot create or manage PRs, so finalization with push/PR policy requires a verified project PAT.
@@ -97,7 +97,6 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Plan-version history and diff review are not implemented yet; answers and overrides are stored per plan version, so a redrafted plan requires fresh answers or a new override for its blocking questions.
 - Successful task merges clean up the task worktree and local task branch immediately; failed/blocked/dirty worktrees are preserved, but there is not yet a UI/API flow for explicitly confirming cleanup of preserved worktrees.
 - The UI exposes execution start/stop/resume, a task board, selected-agent conversation/tool/terminal/checkpoint/artifact history, agent-to-agent messages, a live configured-vs-active agent graph with edge transcripts, usage totals, integration/PR results, full PR checks/comments/reviews, task attempts/evidence/diffs, the final run report with explicit completion acceptance, preserved-worktree cleanup confirmations, blocked-integration retry, and SSE-driven live refresh.
-- VM idle-stop enforcement and manual snapshot/restore tooling are not implemented yet.
 - Broader per-agent resource-access configuration beyond template tools/permissions and shared environment variables/secrets is not implemented. VM connection details remain host-local `.env` settings displayed read-only in the environment UI; VM lifecycle controls, environment variables/secrets, editable communication topology, and messaging are implemented.
 - Context summarization/compaction, persistent working notes, and retrieval of historical context are not implemented.
 - Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs are not implemented.
@@ -671,15 +670,15 @@ Completed in the current foundation pass:
 - Configuration versioning and stop/edit/resume migration: versioned effective configuration snapshots, staged draft/stopped roster edits, frozen template edits during active runs, start/resume migration preserving agent identities/histories and retiring removed slots, plan revalidation and rollback to `plan_review` when migration invalidates an approved plan, provisioning-before-migration failure safety, retired-agent exclusion from planning/scheduling, configuration version/history UI for all run states, and regression coverage.
 - VM/environment/secrets configuration and redaction hardening: VM connection details display and lifecycle/health controls, environment variable and VM-backed secret management with active-run edit freezes, agent command injection, environment metadata in run configuration versions, environment UI, and expanded recursive secret redaction across persistence, responses, errors, logs, and agent tool outcomes.
 - Agent-to-agent messaging and editable communication topology: versioned directed roster-slot edges with draft/stopped editing and active-run freeze, `agent_message` template gating, runtime/planner topology enforcement and rejection, redacted message persistence and delivery into recipient/planner contexts, `GET /api/runs/:id/agent-messages` plus run-detail/history exposure, live configured-vs-active graph edges with SSE updates and selectable edge transcripts, and topology editor UI.
+- VM idle-stop, graceful shutdown, and manual recovery: configurable quiescent idle timeout (default 15 minutes; `0` disables) that waits for inactive runs and polls quiescence, command activity leases that prevent mid-command stops and reset idle timing, explicit stop/shutdown waiting for in-flight VM commands, `SIGINT`/`SIGTERM` graceful shutdown closing SSE streams before stopping the VM and closing SQLite, `VM_SHUTTING_DOWN` rejection for new work during shutdown, and documented manual `tart clone` snapshot/restore.
 
 Next:
 
 1. Implement context summarization/compaction, persistent working notes, and historical context retrieval.
-2. Implement VM idle-stop enforcement and document manual `tart clone` snapshot/restore.
-3. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
-4. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
-5. Harden stop semantics for in-flight inference and VM commands.
-6. Add broader per-agent resource-access configuration if needed beyond template tools/permissions and shared env/secrets.
+2. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
+3. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
+4. Harden stop semantics for in-flight inference (VM commands are lease-protected and awaited by stop/shutdown; run stop still waits for turn boundaries).
+5. Add broader per-agent resource-access configuration if needed beyond template tools/permissions and shared env/secrets.
 
 ---
 

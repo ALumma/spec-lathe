@@ -5,6 +5,7 @@ import {
   DEFAULT_VM_HEALTH_COMMAND,
   DEFAULT_VM_HEALTH_ATTEMPTS,
   DEFAULT_VM_HEALTH_INTERVAL_MS,
+  DEFAULT_VM_IDLE_STOP_MS,
   DEFAULT_VM_IP_WAIT_SECONDS,
   loadVmConfig,
 } from './config';
@@ -33,7 +34,7 @@ describe('VM configuration', () => {
       healthCommand: DEFAULT_VM_HEALTH_COMMAND,
       healthAttempts: DEFAULT_VM_HEALTH_ATTEMPTS,
       healthIntervalMs: DEFAULT_VM_HEALTH_INTERVAL_MS,
-      idleStopMs: 0,
+      idleStopMs: DEFAULT_VM_IDLE_STOP_MS,
     });
   });
 

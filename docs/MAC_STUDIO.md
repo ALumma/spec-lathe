@@ -139,6 +139,31 @@ npm run vm:smoke -- --cycle
 
 The cycle starts the VM headlessly, waits for `tart ip`, waits for SSH health, records the running state, stops the VM, and records the stopped state.
 
+## 5.1 VM idle stop, graceful shutdown, and manual snapshots
+
+Spec Lathe automatically stops the configured VM after `SPEC_LATHE_VM_IDLE_STOP_MS` (default `900000`, or 15 minutes; `0` disables idle stop) once no project run is active and no VM command is in flight. While a run is active, idle stop waits and polls for quiescence, then waits a full idle timeout before stopping. Guest commands hold activity leases, so explicit `POST /api/vm/stop` and server shutdown wait for in-flight VM commands to finish before stopping the VM; the VM disk, workspaces, worktrees, and secrets persist across stops.
+
+On `SIGINT` or `SIGTERM` the server closes active SSE streams, runs shutdown hooks (including stopping the VM after in-flight commands complete), closes SQLite, and exits. A second signal forces the normal Node termination path.
+
+Manual snapshots use `tart clone`; Spec Lathe never takes automatic per-run VM snapshots. Quiesce the server first so the guest disk and SQLite are consistent:
+
+```bash
+# Stop active runs in the UI, then stop the server with Ctrl+C (SIGINT) or SIGTERM.
+tart list --source local
+tart clone spec-lathe-base spec-lathe-snapshot-20261224
+```
+
+Keep snapshot VMs stopped and use unique names. To restore non-destructively, clone the snapshot into a new VM and point the host-local `.env` at it:
+
+```bash
+tart clone spec-lathe-snapshot-20261224 spec-lathe-restored
+# Edit .env on the host:
+# SPEC_LATHE_TART_VM_NAME=spec-lathe-restored
+npm start
+```
+
+Spec Lathe reconciles the VM state on startup and preserves the workspace, worktrees, credential files, and secret files inside the restored guest. Keep the previous VM until the restore is verified; Spec Lathe never deletes VMs automatically. If you also need the matching host database, copy `data/spec-lathe.db` (and any `-wal`/`-shm` files) while the server is stopped. Git state and startup reconciliation remain the primary recovery mechanisms because VM snapshots and SQLite backups must stay consistent.
+
 ## 6. Verify repository credentials
 
 Start the server and create a project with the target repository URL. In the project’s **Repository access** panel:
@@ -187,7 +212,7 @@ During chat and plan synthesis the planner can also call the read-only workspace
 
 ## 8.1 Verify environment variables and secrets
 
-The **VM and environment** panel in the operator UI displays the host `.env` VM connection/workspace settings and VM lifecycle controls. Starting/stopping/checking health uses the same Tart/SSH contract as `npm run vm:smoke`; stopping the VM is blocked while a run is active.
+The **VM and environment** panel in the operator UI displays the host `.env` VM connection/workspace settings and VM lifecycle controls. Starting/stopping/checking health uses the same Tart/SSH contract as `npm run vm:smoke`; stopping the VM is blocked while a run is active, and automatic idle stop plus server shutdown wait for active execution and in-flight command leases.
 
 Non-secret environment variables can be saved without a VM and are injected into agent `shell` and `tests_run` commands. Secrets require a configured VM, must be at least 8 characters, and cannot end with a newline; values are written over SSH stdin to a unique temporary file and moved to:
 
@@ -221,4 +246,5 @@ ssh -i ~/.ssh/spec-lathe admin@<guest-ip> 'uname -s'
 - `REPOSITORY_KEY_GENERATION_FAILED` usually means `ssh-keygen` or the workspace path is unavailable in the guest.
 - `RUN_WORKSPACE_CLONE_FAILED` means `git clone` or `rev-parse` failed in the guest. Check the `run.workspace.failed` event and test the clone manually over SSH.
 - `RUN_WORKSPACE_EXISTS` means a previous workspace path is present but not marked ready. Inspect or remove that path manually before retrying.
+- `VM_SHUTTING_DOWN` means the server is closing and new VM operations are rejected while in-flight commands are allowed to finish before the VM stops.
 - The VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset.
