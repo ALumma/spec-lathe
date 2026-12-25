@@ -753,6 +753,106 @@ describe('ExecutionScheduler', () => {
     });
   });
 
+  it('continues executing when finalization requests PR-feedback remediation tasks', async () => {
+    const { runId, taskIds } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
+    const runtime = new FakeRuntime(store);
+    let finalizeCalls = 0;
+    let remediationTaskId = '';
+    const finalizer: RunFinalizer = {
+      async finalizeRun(currentRunId): Promise<RunIntegrationResult> {
+        finalizeCalls += 1;
+        if (finalizeCalls === 1) {
+          const remediationTask = store.createSyntheticTasks([
+            {
+              runId: currentRunId,
+              planVersion: 1,
+              planTaskId: 'PR-FEEDBACK-R1',
+              taskKind: 'pr_remediation',
+              remediationRound: 1,
+              supersedesTaskId: null,
+              title: 'Address PR feedback round 1',
+              description: 'Fix the failing PR check.',
+              role: 'worker',
+              dependsOn: [],
+              requirementIds: [],
+              acceptanceCriteria: ['Resolve failing PR check ci'],
+              fileScopes: [],
+            },
+          ])[0]!;
+          remediationTaskId = remediationTask.id;
+          const result: RunIntegrationResult = {
+            policy: 'auto-merge',
+            autoMergeAllowed: true,
+            status: 'remediating',
+            branch: 'integration',
+            baseBranch: 'main',
+            headCommit: 'a'.repeat(40),
+            prNumber: 1,
+            prUrl: 'https://github.com/example/spec-lathe/pull/1',
+            prState: 'open',
+            mergeCommit: null,
+            error: null,
+            feedback: {
+              checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+              reviews: [],
+              comments: [],
+            },
+            remediation: {
+              round: 1,
+              maxRounds: 4,
+              taskId: remediationTask.id,
+              planTaskId: remediationTask.planTaskId,
+              issueCount: 1,
+            },
+          };
+          store.appendEvent({
+            runId: currentRunId,
+            type: 'run.integration.remediating',
+            payload: result,
+          });
+          return result;
+        }
+        return {
+          policy: 'auto-merge',
+          autoMergeAllowed: true,
+          status: 'merged',
+          branch: 'integration',
+          baseBranch: 'main',
+          headCommit: 'b'.repeat(40),
+          prNumber: 1,
+          prUrl: 'https://github.com/example/spec-lathe/pull/1',
+          prState: 'merged',
+          mergeCommit: 'c'.repeat(40),
+          error: null,
+          feedback: null,
+        };
+      },
+    };
+    const scheduler = new ExecutionScheduler({
+      store,
+      runtime,
+      finalizer,
+      completionGate: PASS_THROUGH_GATE,
+      maxConcurrent: 1,
+      retryDelayMs: 0,
+    });
+
+    await scheduler.run(runId);
+
+    expect(finalizeCalls).toBe(2);
+    expect(runtime.calls).toContain(taskIds.get('T-1'));
+    expect(runtime.calls).toContain(remediationTaskId);
+    expect(store.listRunTasks(runId)).toHaveLength(2);
+    expect(store.getTask(remediationTaskId)?.status).toBe('succeeded');
+    expect(store.getRun(runId)).toMatchObject({ status: 'waiting_for_user', error: null });
+    const completed = store
+      .listEvents(runId)
+      .findLast((event) => event.type === 'run.execution_completed');
+    expect(completed?.payload).toMatchObject({
+      integrationResult: { status: 'merged', mergeCommit: 'c'.repeat(40) },
+    });
+  });
+
   it('pauses with a visible error when finalization is blocked', async () => {
     const { runId } = createRun([task('T-1', 'worker')], [agentSnapshot('worker', 1)]);
     const runtime = new FakeRuntime(store);

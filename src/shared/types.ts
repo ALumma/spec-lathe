@@ -9,7 +9,7 @@ import type {
   RepoPullRequestAccess,
 } from './repository';
 
-export type TaskKind = 'plan' | 'remediation' | 're_review';
+export type TaskKind = 'plan' | 'remediation' | 're_review' | 'pr_remediation';
 
 export interface Project {
   id: string;
@@ -297,17 +297,22 @@ export interface PullRequestCheck {
   name: string;
   status: string;
   conclusion: string | null;
+  id?: string | number | null;
 }
 
 export interface PullRequestReview {
   author: string | null;
   state: string;
   body: string | null;
+  id?: string | number | null;
+  submittedAt?: string | null;
 }
 
 export interface PullRequestComment {
   author: string | null;
   body: string;
+  id?: string | number | null;
+  createdAt?: string | null;
 }
 
 export interface PullRequestFeedback {
@@ -316,7 +321,15 @@ export interface PullRequestFeedback {
   comments: PullRequestComment[];
 }
 
-export type RunIntegrationStatus = 'merged' | 'pr_open' | 'blocked';
+export type RunIntegrationStatus = 'merged' | 'pr_open' | 'blocked' | 'remediating';
+
+export interface PullRequestRemediationInfo {
+  round: number;
+  maxRounds: number;
+  taskId: string;
+  planTaskId: string;
+  issueCount: number;
+}
 
 export interface RunIntegrationResult {
   policy: IntegrationPolicy;
@@ -331,6 +344,7 @@ export interface RunIntegrationResult {
   mergeCommit: string | null;
   error: string | null;
   feedback: PullRequestFeedback | null;
+  remediation?: PullRequestRemediationInfo | null;
 }
 
 export interface TaskUsage {

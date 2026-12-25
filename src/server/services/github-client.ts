@@ -243,29 +243,49 @@ export class VmGitHubClient implements GitHubClient {
     return {
       reviews: (
         reviews as {
+          id?: unknown;
           state?: unknown;
           body?: unknown;
+          submitted_at?: unknown;
           user?: { login?: unknown };
         }[]
       ).map((review): PullRequestReview => ({
         state: typeof review.state === 'string' ? review.state : 'UNKNOWN',
         body: typeof review.body === 'string' ? review.body : null,
         author: review.user && typeof review.user.login === 'string' ? review.user.login : null,
+        ...(typeof review.id === 'number' || typeof review.id === 'string'
+          ? { id: review.id }
+          : {}),
+        ...(typeof review.submitted_at === 'string' ? { submittedAt: review.submitted_at } : {}),
       })),
-      comments: (comments as { body?: unknown; user?: { login?: unknown } }[]).map(
-        (comment): PullRequestComment => ({
-          body: typeof comment.body === 'string' ? comment.body : '',
-          author:
-            comment.user && typeof comment.user.login === 'string' ? comment.user.login : null,
-        }),
-      ),
-      checks: (checks as { name?: unknown; status?: unknown; conclusion?: unknown }[]).map(
-        (check): PullRequestCheck => ({
-          name: typeof check.name === 'string' ? check.name : 'check',
-          status: typeof check.status === 'string' ? check.status : 'unknown',
-          conclusion: typeof check.conclusion === 'string' ? check.conclusion : null,
-        }),
-      ),
+      comments: (
+        comments as {
+          id?: unknown;
+          body?: unknown;
+          created_at?: unknown;
+          user?: { login?: unknown };
+        }[]
+      ).map((comment): PullRequestComment => ({
+        body: typeof comment.body === 'string' ? comment.body : '',
+        author: comment.user && typeof comment.user.login === 'string' ? comment.user.login : null,
+        ...(typeof comment.id === 'number' || typeof comment.id === 'string'
+          ? { id: comment.id }
+          : {}),
+        ...(typeof comment.created_at === 'string' ? { createdAt: comment.created_at } : {}),
+      })),
+      checks: (
+        checks as {
+          id?: unknown;
+          name?: unknown;
+          status?: unknown;
+          conclusion?: unknown;
+        }[]
+      ).map((check): PullRequestCheck => ({
+        name: typeof check.name === 'string' ? check.name : 'check',
+        status: typeof check.status === 'string' ? check.status : 'unknown',
+        conclusion: typeof check.conclusion === 'string' ? check.conclusion : null,
+        ...(typeof check.id === 'number' || typeof check.id === 'string' ? { id: check.id } : {}),
+      })),
     };
   }
 

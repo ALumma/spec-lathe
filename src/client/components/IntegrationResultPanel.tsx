@@ -31,7 +31,9 @@ export function IntegrationResultPanel({
               ? 'Merged into base branch'
               : result.status === 'pr_open'
                 ? 'Pull request open for review'
-                : 'Integration blocked'}
+                : result.status === 'remediating'
+                  ? 'PR feedback remediation in progress'
+                  : 'Integration blocked'}
           </dd>
         </div>
         <div>
@@ -63,6 +65,16 @@ export function IntegrationResultPanel({
           <div>
             <dt>Merge commit</dt>
             <dd>{result.mergeCommit.slice(0, 12)}</dd>
+          </div>
+        ) : null}
+        {result.remediation ? (
+          <div>
+            <dt>PR remediation</dt>
+            <dd>
+              Round {result.remediation.round}/{result.remediation.maxRounds} ·{' '}
+              {result.remediation.planTaskId} ({result.remediation.issueCount} issue
+              {result.remediation.issueCount === 1 ? '' : 's'})
+            </dd>
           </div>
         ) : null}
       </dl>

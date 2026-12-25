@@ -2,6 +2,7 @@ import { effectiveIntegrationPolicy, isAutoMergeAllowed } from '../../shared/rem
 import type { IntegrationPolicy, Plan } from '../../shared/plan';
 import type {
   PullRequestFeedback,
+  PullRequestRemediationInfo,
   RepoCredential,
   Run,
   RunIntegrationResult,
@@ -14,6 +15,15 @@ import { errorMessage } from '../vm/errors';
 import { shellQuote } from '../vm/shell';
 import { credentialPathsFor } from './credential-paths';
 import { buildGitPatEnvironment } from './git-remote';
+import {
+  analyzePullRequestFeedback,
+  buildPrFeedbackRemediationTaskInput,
+  findExistingPrFeedbackTask,
+  loadPrFeedbackRemediationState,
+  MAX_PR_FEEDBACK_REMEDIATION_ROUNDS,
+  selectPrFeedbackRemediationRole,
+  serializePrFeedbackIssue,
+} from './pr-feedback-remediation';
 import {
   GitHubApiError,
   VmGitHubClient,
@@ -612,6 +622,34 @@ export class RunFinalizationService implements RunFinalizer {
         return block(`Pull request #${pr.number} was closed without merging`, prFields);
       }
 
+      const feedbackRemediation = this.evaluatePullRequestFeedback({
+        runId,
+        plan,
+        prNumber: pr.number,
+        prUrl: pr.htmlUrl,
+        headCommit,
+        feedback,
+      });
+      if (feedbackRemediation.kind === 'remediating') {
+        const result: RunIntegrationResult = {
+          ...baseResult,
+          ...prFields,
+          status: 'remediating',
+          mergeCommit: null,
+          error: null,
+          remediation: feedbackRemediation.remediation,
+        };
+        this.options.store.appendEvent({
+          runId,
+          type: 'run.integration.remediating',
+          payload: result,
+        });
+        return result;
+      }
+      if (feedbackRemediation.kind === 'blocked') {
+        return block(feedbackRemediation.error, prFields);
+      }
+
       if (policy !== 'auto-merge' || !autoMergeAllowed) {
         return complete({
           ...baseResult,
@@ -726,6 +764,111 @@ export class RunFinalizationService implements RunFinalizer {
     } catch (error) {
       return block(errorMessage(error));
     }
+  }
+
+  private evaluatePullRequestFeedback(input: {
+    runId: string;
+    plan: Plan;
+    prNumber: number;
+    prUrl: string;
+    headCommit: string;
+    feedback: PullRequestFeedback | null;
+  }):
+    | { kind: 'proceed' }
+    | { kind: 'remediating'; remediation: PullRequestRemediationInfo }
+    | { kind: 'blocked'; error: string } {
+    const analysis = analyzePullRequestFeedback(input.feedback, input.headCommit);
+    if (!analysis.actionable) return { kind: 'proceed' };
+
+    const state = loadPrFeedbackRemediationState(this.options.store, input.runId);
+    const pending = analysis.issues.filter((issue) => !state.processedKeys.has(issue.key));
+    if (pending.length === 0) {
+      const unresolvedChecks = analysis.issues.filter(
+        (issue) => issue.kind === 'failing_check' && state.processedKeys.has(issue.key),
+      );
+      if (unresolvedChecks.length > 0) {
+        return {
+          kind: 'blocked',
+          error: `PR checks are still failing after remediation: ${unresolvedChecks
+            .map((issue) => issue.summary)
+            .join('; ')}`,
+        };
+      }
+      return { kind: 'proceed' };
+    }
+
+    const nextRound = state.rounds + 1;
+    if (nextRound > MAX_PR_FEEDBACK_REMEDIATION_ROUNDS) {
+      this.options.store.appendEvent({
+        runId: input.runId,
+        type: 'run.pr_feedback.remediation_exhausted',
+        payload: {
+          round: state.rounds,
+          maxRounds: MAX_PR_FEEDBACK_REMEDIATION_ROUNDS,
+          prNumber: input.prNumber,
+          prUrl: input.prUrl,
+          headCommit: input.headCommit,
+          issues: pending.map(serializePrFeedbackIssue),
+          issueKeys: pending.map((issue) => issue.key),
+        },
+      });
+      return {
+        kind: 'blocked',
+        error: `PR feedback remediation reached its ${MAX_PR_FEEDBACK_REMEDIATION_ROUNDS}-round limit; human action is required before integration can continue`,
+      };
+    }
+
+    const role = selectPrFeedbackRemediationRole(this.options.store, input.runId);
+    if (!role) {
+      return {
+        kind: 'blocked',
+        error:
+          'PR feedback requires remediation, but no writable agent role is available in this run',
+      };
+    }
+
+    const planTaskId = `PR-FEEDBACK-R${nextRound}`;
+    const existing = findExistingPrFeedbackTask(
+      this.options.store.listRunTasks(input.runId),
+      planTaskId,
+    );
+    const task =
+      existing ??
+      this.options.store.createSyntheticTasks([
+        buildPrFeedbackRemediationTaskInput({
+          runId: input.runId,
+          planVersion: input.plan.version,
+          planTaskId,
+          round: nextRound,
+          role,
+          prNumber: input.prNumber,
+          prUrl: input.prUrl,
+          headCommit: input.headCommit,
+          issues: pending,
+        }),
+      ])[0]!;
+    const remediation: PullRequestRemediationInfo = {
+      round: nextRound,
+      maxRounds: MAX_PR_FEEDBACK_REMEDIATION_ROUNDS,
+      taskId: task.id,
+      planTaskId: task.planTaskId,
+      issueCount: pending.length,
+    };
+    this.options.store.appendEvent({
+      runId: input.runId,
+      taskId: task.id,
+      type: 'run.pr_feedback.remediation_started',
+      payload: {
+        ...remediation,
+        prNumber: input.prNumber,
+        prUrl: input.prUrl,
+        headCommit: input.headCommit,
+        role,
+        issues: pending.map(serializePrFeedbackIssue),
+        issueKeys: pending.map((issue) => issue.key),
+      },
+    });
+    return { kind: 'remediating', remediation };
   }
 
   private pullRequestMismatch(

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { materializePlan, type Plan, type PlanContent } from '../../shared/plan';
+import type { PullRequestFeedback } from '../../shared/types';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
 import type { CommandResult } from '../vm/command-runner';
@@ -78,6 +79,12 @@ class FakeGitHubClient implements GitHubClient {
   readonly createCalls: unknown[] = [];
   readonly updateCalls: unknown[] = [];
   readonly mergeCalls: unknown[] = [];
+  headSha = HEAD;
+  feedback: PullRequestFeedback = {
+    checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+    reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
+    comments: [{ author: 'reviewer', body: 'Looks good' }],
+  };
 
   async findOpenPullRequest(input: {
     owner: string;
@@ -118,7 +125,7 @@ class FakeGitHubClient implements GitHubClient {
       merged: false,
       mergeable: true,
       mergeableState: 'clean',
-      headSha: HEAD,
+      headSha: this.headSha,
       headRef: input.headBranch,
       baseRef: input.baseBranch,
       mergeCommitSha: null,
@@ -162,11 +169,7 @@ class FakeGitHubClient implements GitHubClient {
   }
 
   async getPullRequestFeedback() {
-    return {
-      checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
-      reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
-      comments: [{ author: 'reviewer', body: 'Looks good' }],
-    };
+    return this.feedback;
   }
 }
 
@@ -218,6 +221,7 @@ describe('RunFinalizationService', () => {
       repoAccess?: 'read' | 'write';
       cleaner?: TaskWorktreeCleaner;
       integrator?: TaskIntegrator;
+      withWorker?: boolean;
     } = {},
   ) {
     const project = store.createProject({
@@ -267,7 +271,25 @@ describe('RunFinalizationService', () => {
           credentialRef: credentialId,
         },
       },
-      roster: [],
+      roster: options.withWorker
+        ? [
+            {
+              id: randomUUID(),
+              templateKey: 'worker',
+              templateName: 'Worker',
+              displayName: 'Worker 1',
+              role: 'worker',
+              ordinal: 1,
+              systemPrompt: 'You are a worker.',
+              tools: ['repo_read', 'repo_write', 'git_commit', 'tests_run', 'shell'],
+              permissions: [],
+              maxTurns: 40,
+              configHash: 'hash',
+              sourcePath: 'agents/worker.md',
+              status: 'idle',
+            },
+          ]
+        : [],
     });
     const plan: Plan = materializePlan(planContent(options.policy), 1);
     store.savePlan(run.id, plan);
@@ -1015,5 +1037,175 @@ describe('RunFinalizationService', () => {
     expect(github.createCalls).toHaveLength(1);
     expect(github.updateCalls).toHaveLength(1);
     expect(github.mergeCalls).toHaveLength(1);
+  });
+
+  it('creates a structured remediation task when PR feedback fails', async () => {
+    const { run, service } = await createFixture({ withWorker: true });
+    github.feedback = {
+      checks: [{ id: 101, name: 'ci', status: 'completed', conclusion: 'failure' }],
+      reviews: [
+        {
+          id: 201,
+          author: 'reviewer',
+          state: 'CHANGES_REQUESTED',
+          body: 'Fix the failing login test.',
+        },
+      ],
+      comments: [{ id: 301, author: 'reviewer', body: 'Update the docs too.' }],
+    };
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      status: 'remediating',
+      prNumber: 42,
+      error: null,
+      remediation: {
+        round: 1,
+        maxRounds: 4,
+        planTaskId: 'PR-FEEDBACK-R1',
+        issueCount: 3,
+      },
+    });
+    expect(github.mergeCalls).toEqual([]);
+    const tasks = store.listRunTasks(run.id);
+    const remediationTask = tasks.find((task) => task.taskKind === 'pr_remediation')!;
+    expect(remediationTask).toMatchObject({
+      planTaskId: 'PR-FEEDBACK-R1',
+      title: 'Address PR feedback round 1 (PR #42)',
+      role: 'worker',
+      status: 'queued',
+      remediationRound: 1,
+    });
+    expect(remediationTask.description).toContain('Failing PR checks:');
+    expect(remediationTask.description).toContain('ci failed (failure)');
+    expect(remediationTask.description).toContain('Fix the failing login test.');
+    expect(remediationTask.description).toContain('Update the docs too.');
+    expect(remediationTask.acceptanceCriteria).toEqual([
+      'Resolve failing PR check ci (failure)',
+      'Address changes requested by reviewer: Fix the failing login test.',
+      'Address PR comment from reviewer: Update the docs too.',
+    ]);
+    const events = store.listEvents(run.id);
+    const started = events.find((event) => event.type === 'run.pr_feedback.remediation_started');
+    expect(started?.payload).toMatchObject({
+      round: 1,
+      maxRounds: 4,
+      prNumber: 42,
+      taskId: remediationTask.id,
+      planTaskId: 'PR-FEEDBACK-R1',
+      issueCount: 3,
+      issueKeys: expect.arrayContaining([
+        'failing_check:id:101',
+        'change_requested_review:id:201',
+        'comment:id:301',
+      ]),
+    });
+    expect(events.some((event) => event.type === 'run.integration.remediating')).toBe(true);
+  });
+
+  it('remediates once for processed review/comment feedback and merges after checks pass', async () => {
+    const { run, service } = await createFixture({ withWorker: true });
+    const review = {
+      id: 201,
+      author: 'reviewer',
+      state: 'CHANGES_REQUESTED',
+      body: 'Fix the login flow.',
+    };
+    const comment = { id: 301, author: 'reviewer', body: 'Update the docs.' };
+    github.feedback = { checks: [], reviews: [review], comments: [comment] };
+
+    const first = await service.finalizeRun(run.id);
+    expect(first.status).toBe('remediating');
+    expect(
+      store.listRunTasks(run.id).filter((task) => task.taskKind === 'pr_remediation'),
+    ).toHaveLength(1);
+
+    const newHead = 'd'.repeat(40);
+    vm.head = newHead;
+    github.existing = { ...github.existing!, headSha: newHead, state: 'open', merged: false };
+    github.feedback = {
+      checks: [{ id: 102, name: 'ci', status: 'completed', conclusion: 'success' }],
+      reviews: [review],
+      comments: [comment],
+    };
+
+    const second = await service.finalizeRun(run.id);
+
+    expect(second).toMatchObject({ status: 'merged', headCommit: newHead, prNumber: 42 });
+    expect(
+      store.listRunTasks(run.id).filter((task) => task.taskKind === 'pr_remediation'),
+    ).toHaveLength(1);
+    expect(
+      store
+        .listEvents(run.id)
+        .filter((event) => event.type === 'run.pr_feedback.remediation_started'),
+    ).toHaveLength(1);
+    expect(github.mergeCalls).toHaveLength(1);
+  });
+
+  it('bounds PR feedback remediation to four rounds before blocking for human action', async () => {
+    const { run, service } = await createFixture({ withWorker: true });
+    for (let round = 1; round <= 4; round += 1) {
+      const head = String(round).repeat(40);
+      vm.head = head;
+      github.headSha = head;
+      if (github.existing) {
+        github.existing = { ...github.existing, headSha: head, state: 'open', merged: false };
+      }
+      github.feedback = {
+        checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+        reviews: [],
+        comments: [],
+      };
+      const result = await service.finalizeRun(run.id);
+      expect(result.status).toBe('remediating');
+      expect(result.remediation?.round).toBe(round);
+      expect(result.remediation?.planTaskId).toBe(`PR-FEEDBACK-R${round}`);
+    }
+
+    const finalHead = '9'.repeat(40);
+    vm.head = finalHead;
+    github.headSha = finalHead;
+    github.existing = { ...github.existing!, headSha: finalHead, state: 'open', merged: false };
+    github.feedback = {
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+      reviews: [],
+      comments: [],
+    };
+    const blocked = await service.finalizeRun(run.id);
+
+    expect(blocked).toMatchObject({
+      status: 'blocked',
+      error: expect.stringContaining('4-round limit'),
+    });
+    expect(
+      store.listRunTasks(run.id).filter((task) => task.taskKind === 'pr_remediation'),
+    ).toHaveLength(4);
+    expect(
+      store
+        .listEvents(run.id)
+        .some((event) => event.type === 'run.pr_feedback.remediation_exhausted'),
+    ).toBe(true);
+    expect(github.mergeCalls).toEqual([]);
+  });
+
+  it('blocks PR feedback remediation when no writable agent role is available', async () => {
+    const { run, service } = await createFixture();
+    github.feedback = {
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+      reviews: [],
+      comments: [],
+    };
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      status: 'blocked',
+      error: expect.stringContaining('no writable agent role'),
+    });
+    expect(store.listRunTasks(run.id).some((task) => task.taskKind === 'pr_remediation')).toBe(
+      false,
+    );
   });
 });

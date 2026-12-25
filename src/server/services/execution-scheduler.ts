@@ -558,6 +558,15 @@ export class ExecutionScheduler {
       );
       if (gate.passed) {
         const finalized = await this.finalizeIntegration(runId);
+        if (finalized.result?.status === 'remediating') {
+          if (
+            this.options.store
+              .listRunTasks(runId)
+              .some((task) => task.status === 'queued' || task.status === 'failed')
+          ) {
+            return true;
+          }
+        }
         const completionError =
           finalized.result?.status === 'blocked'
             ? (finalized.result.error ?? 'PR integration is blocked')
@@ -587,6 +596,15 @@ export class ExecutionScheduler {
       }
       if (decision?.kind === 'proceed_without_auto_merge' && gate.failedReviews.length > 0) {
         const finalized = await this.finalizeIntegration(runId);
+        if (finalized.result?.status === 'remediating') {
+          if (
+            this.options.store
+              .listRunTasks(runId)
+              .some((task) => task.status === 'queued' || task.status === 'failed')
+          ) {
+            return true;
+          }
+        }
         const completionError =
           finalized.result?.status === 'blocked'
             ? (finalized.result.error ?? 'PR integration is blocked')

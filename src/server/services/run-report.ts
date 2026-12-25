@@ -2,6 +2,7 @@ import { effectiveIntegrationPolicy, isAutoMergeAllowed } from '../../shared/rem
 import type { IntegrationPolicy, Plan } from '../../shared/plan';
 import type {
   PullRequestFeedback,
+  PullRequestRemediationInfo,
   Run,
   RunEvent,
   RunIntegrationResult,
@@ -146,7 +147,10 @@ export function parseIntegrationResult(event: RunEvent | null): RunIntegrationRe
   const status = payload.status;
   if (
     (policy !== 'auto-merge' && policy !== 'review') ||
-    (status !== 'merged' && status !== 'pr_open' && status !== 'blocked')
+    (status !== 'merged' &&
+      status !== 'pr_open' &&
+      status !== 'blocked' &&
+      status !== 'remediating')
   ) {
     return null;
   }
@@ -158,6 +162,7 @@ export function parseIntegrationResult(event: RunEvent | null): RunIntegrationRe
     typeof payload.feedback === 'object' && payload.feedback !== null
       ? (payload.feedback as PullRequestFeedback)
       : null;
+  const remediation = parseRemediationInfo(payload.remediation);
   return {
     policy: policy as IntegrationPolicy,
     autoMergeAllowed: payload.autoMergeAllowed === true,
@@ -171,12 +176,35 @@ export function parseIntegrationResult(event: RunEvent | null): RunIntegrationRe
     mergeCommit: typeof payload.mergeCommit === 'string' ? payload.mergeCommit : null,
     error: typeof payload.error === 'string' ? payload.error : null,
     feedback,
+    remediation,
+  };
+}
+
+function parseRemediationInfo(value: unknown): PullRequestRemediationInfo | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  if (
+    typeof record.round !== 'number' ||
+    typeof record.maxRounds !== 'number' ||
+    typeof record.taskId !== 'string' ||
+    typeof record.planTaskId !== 'string' ||
+    typeof record.issueCount !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    round: record.round,
+    maxRounds: record.maxRounds,
+    taskId: record.taskId,
+    planTaskId: record.planTaskId,
+    issueCount: record.issueCount,
   };
 }
 
 function latestIntegrationEvent(store: Store, runId: string): RunEvent | null {
   const candidates = [
     store.findLatestRunEvent(runId, 'run.integration.completed'),
+    store.findLatestRunEvent(runId, 'run.integration.remediating'),
     store.findLatestRunEvent(runId, 'run.integration.blocked'),
     store.findLatestRunEvent(runId, 'run.integration.failed'),
   ].filter((event): event is RunEvent => event !== null);
@@ -305,6 +333,12 @@ export function buildRunReport(store: Store, runId: string): RunReport {
   }
   if (integration?.status === 'blocked') {
     outstanding.add(`Integration: ${integration.error ?? 'Integration is blocked'}`);
+  } else if (integration?.status === 'remediating') {
+    outstanding.add(
+      integration.remediation
+        ? `Integration: PR feedback remediation round ${integration.remediation.round} of ${integration.remediation.maxRounds} is in progress`
+        : 'Integration: PR feedback remediation is in progress',
+    );
   }
 
   const usageEntries = store.listUsageLedger(runId);
@@ -360,6 +394,8 @@ export function buildRunReport(store: Store, runId: string): RunReport {
     }
     if (integration?.status === 'blocked') {
       blockers.push(`Integration is blocked: ${integration.error ?? 'unknown integration error'}`);
+    } else if (integration?.status === 'remediating') {
+      blockers.push('Integration is still remediating pull request feedback');
     }
   }
 
