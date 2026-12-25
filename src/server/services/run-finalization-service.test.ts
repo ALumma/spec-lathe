@@ -80,6 +80,7 @@ class FakeGitHubClient implements GitHubClient {
   readonly updateCalls: unknown[] = [];
   readonly mergeCalls: unknown[] = [];
   headSha = HEAD;
+  feedbackError: Error | null = null;
   feedback: PullRequestFeedback = {
     checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
     reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
@@ -169,6 +170,7 @@ class FakeGitHubClient implements GitHubClient {
   }
 
   async getPullRequestFeedback() {
+    if (this.feedbackError) throw this.feedbackError;
     return this.feedback;
   }
 }
@@ -222,6 +224,7 @@ describe('RunFinalizationService', () => {
       cleaner?: TaskWorktreeCleaner;
       integrator?: TaskIntegrator;
       withWorker?: boolean;
+      planTaskId?: string;
     } = {},
   ) {
     const project = store.createProject({
@@ -291,7 +294,9 @@ describe('RunFinalizationService', () => {
           ]
         : [],
     });
-    const plan: Plan = materializePlan(planContent(options.policy), 1);
+    const content = planContent(options.policy);
+    if (options.planTaskId) content.tasks[0]!.id = options.planTaskId;
+    const plan: Plan = materializePlan(content, 1);
     store.savePlan(run.id, plan);
     store.approvePlan(run.id, 1);
     store.upsertRunWorkspace({
@@ -1207,5 +1212,78 @@ describe('RunFinalizationService', () => {
     expect(store.listRunTasks(run.id).some((task) => task.taskKind === 'pr_remediation')).toBe(
       false,
     );
+  });
+
+  it('blocks integration when PR feedback retrieval fails instead of auto-merging', async () => {
+    for (const [status, message] of [
+      [403, 'Resource not accessible by personal access token'],
+      [500, 'Server Error'],
+    ] as const) {
+      github.existing = null;
+      github.headSha = HEAD;
+      github.feedbackError = null;
+      github.mergeCalls.length = 0;
+      const { run, service } = await createFixture({ withWorker: true });
+      github.feedbackError = new GitHubApiError(status, message);
+
+      const result = await service.finalizeRun(run.id);
+
+      expect(result).toMatchObject({
+        status: 'blocked',
+        prNumber: 42,
+        feedback: null,
+        error: expect.stringContaining('Could not fetch pull request feedback'),
+      });
+      expect(result.error).toContain(message);
+      expect(github.mergeCalls).toEqual([]);
+      expect(
+        store.listGitOperations(run.id).some((operation) => operation.kind === 'pr_merge'),
+      ).toBe(false);
+      expect(
+        store.listEvents(run.id).some((event) => event.type === 'run.integration.blocked'),
+      ).toBe(true);
+      store.stopRun(run.id);
+    }
+  });
+
+  it('does not collide PR-feedback remediation task IDs with planner task IDs', async () => {
+    const { run, service } = await createFixture({
+      withWorker: true,
+      planTaskId: 'PR-FEEDBACK-R1',
+    });
+    const planTask = store
+      .listRunTasks(run.id)
+      .find((task) => task.planTaskId === 'PR-FEEDBACK-R1')!;
+    store.setTaskStatus(planTask.id, 'succeeded');
+    github.feedback = {
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+      reviews: [],
+      comments: [],
+    };
+
+    const result = await service.finalizeRun(run.id);
+
+    expect(result).toMatchObject({
+      status: 'remediating',
+      remediation: { round: 1, planTaskId: 'PR-FEEDBACK-R1-2' },
+    });
+    const tasks = store.listRunTasks(run.id);
+    expect(tasks).toHaveLength(2);
+    const remediationTask = tasks.find((task) => task.taskKind === 'pr_remediation')!;
+    expect(remediationTask).toMatchObject({
+      planTaskId: 'PR-FEEDBACK-R1-2',
+      taskKind: 'pr_remediation',
+      remediationRound: 1,
+      status: 'queued',
+    });
+    expect(remediationTask.id).not.toBe(planTask.id);
+    expect(store.getTask(planTask.id)?.status).toBe('succeeded');
+    const started = store
+      .listEvents(run.id)
+      .find((event) => event.type === 'run.pr_feedback.remediation_started');
+    expect(started?.payload).toMatchObject({
+      planTaskId: 'PR-FEEDBACK-R1-2',
+      taskId: remediationTask.id,
+    });
   });
 });

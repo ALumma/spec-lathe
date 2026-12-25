@@ -21,6 +21,7 @@ import {
   findExistingPrFeedbackTask,
   loadPrFeedbackRemediationState,
   MAX_PR_FEEDBACK_REMEDIATION_ROUNDS,
+  nextPrFeedbackRemediationPlanTaskId,
   selectPrFeedbackRemediationRole,
   serializePrFeedbackIssue,
 } from './pr-feedback-remediation';
@@ -575,7 +576,8 @@ export class RunFinalizationService implements RunFinalizer {
         }
       }
 
-      let feedback: PullRequestFeedback | null = null;
+      const prState: RunIntegrationResult['prState'] = pr.merged ? 'merged' : pr.state;
+      let feedback: PullRequestFeedback;
       try {
         feedback = await client.getPullRequestFeedback({
           owner: parsedRepository.owner,
@@ -583,11 +585,18 @@ export class RunFinalizationService implements RunFinalizer {
           number: pr.number,
           headSha: headCommit,
         });
-      } catch {
-        feedback = null;
+      } catch (error) {
+        // Fail closed: missing feedback (revoked PAT, GitHub outage, missing
+        // Checks permission, etc.) must never be treated as clean feedback and
+        // auto-merge the pull request.
+        return block(`Could not fetch pull request feedback: ${errorMessage(error)}`, {
+          headCommit,
+          prNumber: pr.number,
+          prUrl: pr.htmlUrl,
+          prState,
+          feedback: null,
+        });
       }
-
-      const prState: RunIntegrationResult['prState'] = pr.merged ? 'merged' : pr.state;
       const prFields = {
         headCommit,
         prNumber: pr.number,
@@ -827,11 +836,9 @@ export class RunFinalizationService implements RunFinalizer {
       };
     }
 
-    const planTaskId = `PR-FEEDBACK-R${nextRound}`;
-    const existing = findExistingPrFeedbackTask(
-      this.options.store.listRunTasks(input.runId),
-      planTaskId,
-    );
+    const tasks = this.options.store.listRunTasks(input.runId);
+    const planTaskId = nextPrFeedbackRemediationPlanTaskId(tasks, nextRound);
+    const existing = findExistingPrFeedbackTask(tasks, planTaskId);
     const task =
       existing ??
       this.options.store.createSyntheticTasks([

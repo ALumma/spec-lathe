@@ -290,30 +290,20 @@ export class VmGitHubClient implements GitHubClient {
   }
 
   private async optionalArray(load: () => Promise<unknown>): Promise<unknown[]> {
-    try {
-      const data = await load();
-      return Array.isArray(data) ? data : [];
-    } catch (error) {
-      if (error instanceof GitHubApiError) return [];
-      throw error;
-    }
+    const data = await load();
+    return Array.isArray(data) ? data : [];
   }
 
   private async optionalCheckRuns(load: () => Promise<unknown>): Promise<unknown[]> {
-    try {
-      const data = await load();
-      if (
-        typeof data === 'object' &&
-        data !== null &&
-        Array.isArray((data as { check_runs?: unknown }).check_runs)
-      ) {
-        return (data as { check_runs: unknown[] }).check_runs;
-      }
-      return [];
-    } catch (error) {
-      if (error instanceof GitHubApiError) return [];
-      throw error;
+    const data = await load();
+    if (
+      typeof data === 'object' &&
+      data !== null &&
+      Array.isArray((data as { check_runs?: unknown }).check_runs)
+    ) {
+      return (data as { check_runs: unknown[] }).check_runs;
     }
+    return [];
   }
 
   private async request(

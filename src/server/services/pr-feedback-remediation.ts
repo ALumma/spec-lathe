@@ -262,7 +262,31 @@ export function findExistingPrFeedbackTask(
   tasks: readonly RunTask[],
   planTaskId: string,
 ): RunTask | null {
-  return tasks.find((task) => task.planTaskId === planTaskId) ?? null;
+  return (
+    tasks.find((task) => task.taskKind === 'pr_remediation' && task.planTaskId === planTaskId) ??
+    null
+  );
+}
+
+/**
+ * Picks a deterministic PR-feedback remediation task ID for a round without
+ * colliding with planner-authored or previously created task IDs. An existing
+ * pr_remediation task for the same round is reused for crash idempotency.
+ */
+export function nextPrFeedbackRemediationPlanTaskId(
+  tasks: readonly RunTask[],
+  round: number,
+): string {
+  const existing = tasks.find(
+    (task) => task.taskKind === 'pr_remediation' && task.remediationRound === round,
+  );
+  if (existing) return existing.planTaskId;
+  const base = `PR-FEEDBACK-R${round}`;
+  const used = new Set(tasks.map((task) => task.planTaskId));
+  if (!used.has(base)) return base;
+  let suffix = 2;
+  while (used.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
 }
 
 export function serializePrFeedbackIssue(issue: PrFeedbackIssue): Record<string, unknown> {

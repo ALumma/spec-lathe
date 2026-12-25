@@ -123,8 +123,8 @@ Implemented:
   - inspection success and failure recorded in the event log
 - PR feedback remediation:
   - PR checks, reviews, and comments are converted into structured `pr_remediation` tasks: failing checks, `CHANGES_REQUESTED`/`REQUEST_CHANGES` reviews, and actionable comments (with approving reviews/pending/neutral checks excluded)
-  - processed feedback is deduplicated by stable check/review/comment keys (head-aware for checks without API ids), so stale change requests/comments do not loop; four remediation rounds are allowed before blocking for human action
-  - finalization returns a visible `remediating` integration status, emits `run.pr_feedback.remediation_started` / `run.integration.remediating` events (and `remediation_exhausted` on exhaustion), and the scheduler continues execution for queued remediation tasks before re-pushing/updating the PR and re-fetching feedback
+  - feedback retrieval fails closed (GitHub 401/403/404/5xx propagate and block integration instead of looking like clean feedback), and processed feedback is deduplicated by stable check/review/comment keys (head-aware for checks without API ids), so stale change requests/comments do not loop; four remediation rounds are allowed before blocking for human action
+  - finalization returns a visible `remediating` integration status, emits `run.pr_feedback.remediation_started` / `run.integration.remediating` events (and `remediation_exhausted` on exhaustion), and the scheduler continues execution for queued remediation tasks before re-pushing/updating the PR and re-fetching feedback; generated remediation task IDs are collision-safe against planner-authored task IDs
   - retrying a blocked integration that now has actionable PR feedback transitions the run back to executing with a new execution generation and starts dispatch; completion acceptance is blocked while remediation is in progress
 - Final run report and explicit completion acceptance:
   - `GET /api/runs/:id/report` reconstructs task attempts, evidence, diffs, automated tests, reviewer verdicts, outstanding issues, usage, and PR/integration state from SQLite

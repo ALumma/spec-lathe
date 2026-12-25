@@ -158,6 +158,31 @@ describe('VmGitHubClient', () => {
     });
   });
 
+  it('propagates PR feedback endpoint failures instead of returning empty feedback', async () => {
+    for (const [status, message] of [
+      [403, 'Resource not accessible by personal access token'],
+      [500, 'Server Error'],
+    ] as const) {
+      const vm = new RoutingVm();
+      const client = new VmGitHubClient({ vm, helperPath: '/helper.sh' });
+      vm.handler = (command) => {
+        if (command.includes('/reviews')) return api(status, { message });
+        if (command.includes('/comments')) return api(200, []);
+        if (command.includes('/check-runs')) return api(200, { check_runs: [] });
+        return api(200, []);
+      };
+
+      await expect(
+        client.getPullRequestFeedback({
+          owner: 'example',
+          repo: 'spec-lathe',
+          number: 17,
+          headSha: 'a'.repeat(40),
+        }),
+      ).rejects.toMatchObject({ name: 'GitHubApiError', status, message });
+    }
+  });
+
   it('surface GitHub API errors with status and message', async () => {
     const vm = new RoutingVm();
     vm.handler = () => api(405, { message: 'Required status check "test" is expected.' });
