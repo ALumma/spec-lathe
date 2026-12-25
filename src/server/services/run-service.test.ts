@@ -1174,6 +1174,55 @@ describe('RunService repository credential gate', () => {
     );
   });
 
+  it('blocks completion while PR feedback remediation is in progress', async () => {
+    const runId = await createReadyForCompletionRun();
+    store.appendEvent({
+      runId,
+      type: 'run.integration.remediating',
+      payload: {
+        policy: 'auto-merge',
+        autoMergeAllowed: true,
+        status: 'remediating',
+        branch: 'spec-lathe/run-integration',
+        baseBranch: 'main',
+        headCommit: 'a'.repeat(40),
+        prNumber: 12,
+        prUrl: 'https://github.com/example/spec-lathe/pull/12',
+        prState: 'open',
+        mergeCommit: null,
+        error: null,
+        feedback: {
+          checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+          reviews: [],
+          comments: [],
+        },
+        remediation: {
+          round: 1,
+          maxRounds: 4,
+          taskId: 'task-remediation',
+          planTaskId: 'PR-FEEDBACK-R1',
+          issueCount: 1,
+        },
+      },
+    });
+
+    const report = service.getRunReport(runId);
+    expect(report.integration).toMatchObject({
+      status: 'remediating',
+      remediation: { round: 1, maxRounds: 4, planTaskId: 'PR-FEEDBACK-R1' },
+    });
+    expect(report.completion.canComplete).toBe(false);
+    expect(report.completion.blockers).toContain(
+      'Integration is still remediating pull request feedback',
+    );
+    expect(report.outstandingIssues).toContain(
+      'Integration: PR feedback remediation round 1 of 4 is in progress',
+    );
+    expect(() => service.completeRun(runId)).toThrow(
+      expect.objectContaining({ code: 'RUN_NOT_READY_FOR_COMPLETION' }),
+    );
+  });
+
   it('blocks completion when finalization throws after successful tasks', async () => {
     const runId = await createReadyForCompletionRun();
     store.appendEvent({

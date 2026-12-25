@@ -1606,6 +1606,27 @@ export class Store {
     return run;
   }
 
+  /**
+   * Restarts execution for a waiting run after PR-feedback remediation tasks
+   * were created. Bumping the generation supersedes any previous scheduler
+   * generation while keeping the existing tasks intact.
+   */
+  restartExecutionForRemediation(runId: string): Run | null {
+    const timestamp = now();
+    const result = this.db
+      .prepare(
+        `UPDATE runs
+         SET status = 'executing', error = NULL,
+             execution_generation = execution_generation + 1, updated_at = ?
+         WHERE id = ? AND status = 'waiting_for_user'`,
+      )
+      .run(timestamp, runId);
+    if (result.changes === 0) return null;
+    const run = this.getRun(runId);
+    if (!run) throw new Error('Run not found after restarting execution for remediation');
+    return run;
+  }
+
   listRunTasks(runId: string): RunTask[] {
     const rows = this.db
       .prepare('SELECT * FROM tasks WHERE run_id = ? ORDER BY rowid ASC')
@@ -1647,12 +1668,12 @@ export class Store {
           input.taskKind,
           input.remediationRound,
           input.supersedesTaskId,
-          input.title,
-          input.description,
+          redactText(input.title),
+          redactText(input.description),
           input.role,
           JSON.stringify(input.dependsOn),
           JSON.stringify(input.requirementIds),
-          JSON.stringify(input.acceptanceCriteria),
+          JSON.stringify(input.acceptanceCriteria.map((criterion) => redactText(criterion))),
           JSON.stringify(input.fileScopes),
           DEFAULT_TASK_MAX_ATTEMPTS,
           timestamp,
@@ -3430,6 +3451,13 @@ export class Store {
       }
     }
     return mapped;
+  }
+
+  listEventsByType(runId: string, type: string): RunEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM events WHERE run_id = ? AND type = ? ORDER BY seq ASC')
+      .all(runId, type) as EventRow[];
+    return rows.map(mapEvent);
   }
 
   listEvents(runId: string, afterSeq = 0, limit = 1_000): RunEvent[] {

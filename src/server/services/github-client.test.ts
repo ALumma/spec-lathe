@@ -83,12 +83,27 @@ describe('VmGitHubClient', () => {
     vm.handler = (command) => {
       if (command.includes('/merge')) return api(200, { merged: true, sha: 'b'.repeat(40) });
       if (command.includes('/reviews'))
-        return api(200, [{ state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' } }]);
+        return api(200, [
+          {
+            id: 11,
+            state: 'APPROVED',
+            body: 'LGTM',
+            submitted_at: '2026-12-20T00:00:00.000Z',
+            user: { login: 'reviewer' },
+          },
+        ]);
       if (command.includes('/comments'))
-        return api(200, [{ body: 'Note', user: { login: 'reviewer' } }]);
+        return api(200, [
+          {
+            id: 22,
+            body: 'Note',
+            created_at: '2026-12-20T00:00:01.000Z',
+            user: { login: 'reviewer' },
+          },
+        ]);
       if (command.includes('/check-runs')) {
         return api(200, {
-          check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+          check_runs: [{ id: 33, name: 'test', status: 'completed', conclusion: 'success' }],
         });
       }
       if (command.includes('PATCH')) return api(200, { ...rawPr, title: 'Updated' });
@@ -122,10 +137,50 @@ describe('VmGitHubClient', () => {
       headSha: 'a'.repeat(40),
     });
     expect(feedback).toEqual({
-      reviews: [{ author: 'reviewer', state: 'APPROVED', body: 'LGTM' }],
-      comments: [{ author: 'reviewer', body: 'Note' }],
-      checks: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+      reviews: [
+        {
+          id: 11,
+          author: 'reviewer',
+          state: 'APPROVED',
+          body: 'LGTM',
+          submittedAt: '2026-12-20T00:00:00.000Z',
+        },
+      ],
+      comments: [
+        {
+          id: 22,
+          author: 'reviewer',
+          body: 'Note',
+          createdAt: '2026-12-20T00:00:01.000Z',
+        },
+      ],
+      checks: [{ id: 33, name: 'test', status: 'completed', conclusion: 'success' }],
     });
+  });
+
+  it('propagates PR feedback endpoint failures instead of returning empty feedback', async () => {
+    for (const [status, message] of [
+      [403, 'Resource not accessible by personal access token'],
+      [500, 'Server Error'],
+    ] as const) {
+      const vm = new RoutingVm();
+      const client = new VmGitHubClient({ vm, helperPath: '/helper.sh' });
+      vm.handler = (command) => {
+        if (command.includes('/reviews')) return api(status, { message });
+        if (command.includes('/comments')) return api(200, []);
+        if (command.includes('/check-runs')) return api(200, { check_runs: [] });
+        return api(200, []);
+      };
+
+      await expect(
+        client.getPullRequestFeedback({
+          owner: 'example',
+          repo: 'spec-lathe',
+          number: 17,
+          headSha: 'a'.repeat(40),
+        }),
+      ).rejects.toMatchObject({ name: 'GitHubApiError', status, message });
+    }
   });
 
   it('surface GitHub API errors with status and message', async () => {

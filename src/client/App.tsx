@@ -719,6 +719,12 @@ export default function App() {
       await refreshRun(runId);
       if (result.integrationResult.status === 'blocked') {
         setError(result.integrationResult.error ?? 'Integration is still blocked.');
+      } else if (result.integrationResult.status === 'remediating') {
+        setNotice(
+          result.integrationResult.remediation
+            ? `PR feedback remediation started (round ${result.integrationResult.remediation.round}/${result.integrationResult.remediation.maxRounds}).`
+            : 'PR feedback remediation tasks started.',
+        );
       } else {
         setNotice(
           result.integrationResult.status === 'merged'

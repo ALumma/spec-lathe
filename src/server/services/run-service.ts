@@ -1198,8 +1198,84 @@ export class RunService {
         result = resolved;
       }
 
-      const error = result.status === 'blocked' ? (result.error ?? 'Integration is blocked') : null;
       const latestRun = this.requireRun(runId);
+      if (result.status === 'remediating') {
+        if (latestRun.status !== 'waiting_for_user') {
+          this.store.appendEvent({
+            runId,
+            type: 'run.integration.retried',
+            payload: {
+              status: result.status,
+              prNumber: result.prNumber,
+              prUrl: result.prUrl,
+              mergeCommit: result.mergeCommit,
+              remediation: result.remediation ?? null,
+              error: null,
+              runStatus: latestRun.status,
+              stateChanged: true,
+            },
+          });
+          return { run: latestRun, integrationResult: result };
+        }
+        if (!this.execution) {
+          const error =
+            'PR feedback remediation tasks are queued but the execution scheduler is unavailable';
+          const updated = this.store.setRunStatus(runId, 'waiting_for_user', {
+            fromStatus: 'waiting_for_user',
+            error,
+          });
+          const current = updated ?? this.requireRun(runId);
+          this.store.appendEvent({
+            runId,
+            type: 'run.integration.retried',
+            payload: {
+              status: result.status,
+              prNumber: result.prNumber,
+              prUrl: result.prUrl,
+              mergeCommit: result.mergeCommit,
+              remediation: result.remediation ?? null,
+              error,
+              runStatus: current.status,
+            },
+          });
+          return { run: current, integrationResult: result };
+        }
+        const resumed = this.store.restartExecutionForRemediation(runId);
+        if (!resumed) {
+          const current = this.requireRun(runId);
+          this.store.appendEvent({
+            runId,
+            type: 'run.integration.retried',
+            payload: {
+              status: result.status,
+              prNumber: result.prNumber,
+              prUrl: result.prUrl,
+              mergeCommit: result.mergeCommit,
+              remediation: result.remediation ?? null,
+              error: null,
+              runStatus: current.status,
+              stateChanged: true,
+            },
+          });
+          return { run: current, integrationResult: result };
+        }
+        this.store.appendEvent({
+          runId,
+          type: 'run.integration.retried',
+          payload: {
+            status: result.status,
+            prNumber: result.prNumber,
+            prUrl: result.prUrl,
+            mergeCommit: result.mergeCommit,
+            remediation: result.remediation ?? null,
+            error: null,
+            runStatus: resumed.status,
+          },
+        });
+        this.execution.start(runId);
+        return { run: resumed, integrationResult: result };
+      }
+      const error = result.status === 'blocked' ? (result.error ?? 'Integration is blocked') : null;
       if (latestRun.status !== 'waiting_for_user') {
         this.store.appendEvent({
           runId,

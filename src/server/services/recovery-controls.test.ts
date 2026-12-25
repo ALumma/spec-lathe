@@ -7,7 +7,7 @@ import { AppError } from '../errors';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
 import type { RunFinalizer } from './run-finalization-service';
-import { RunService, type RunWorktreeProvisioner } from './run-service';
+import { RunService, type ExecutionStarter, type RunWorktreeProvisioner } from './run-service';
 import { taskBranchName, taskWorktreePath } from './worktree-service';
 
 const WORKSPACE_ROOT = '/vm/spec-lathe';
@@ -130,7 +130,11 @@ class FakeFinalizer implements RunFinalizer {
     this.store.appendEvent({
       runId,
       type:
-        this.result.status === 'blocked' ? 'run.integration.blocked' : 'run.integration.completed',
+        this.result.status === 'blocked'
+          ? 'run.integration.blocked'
+          : this.result.status === 'remediating'
+            ? 'run.integration.remediating'
+            : 'run.integration.completed',
       payload: this.result,
     });
     return this.result;
@@ -218,14 +222,20 @@ describe('recovery controls', () => {
     return { project, run, task, workspace, worktree };
   }
 
-  function createService(options: { worktrees?: FakeWorktrees; finalizer?: FakeFinalizer } = {}) {
+  function createService(
+    options: {
+      worktrees?: FakeWorktrees;
+      finalizer?: FakeFinalizer;
+      execution?: ExecutionStarter;
+    } = {},
+  ) {
     return new RunService(
       store,
       '/unused-agents-dir',
       8,
       undefined,
       options.worktrees,
-      undefined,
+      options.execution,
       options.finalizer,
     );
   }
@@ -370,6 +380,72 @@ describe('recovery controls', () => {
       .findLast((entry) => entry.type === 'run.integration.retried');
     expect(event?.payload).toMatchObject({ status: 'merged', error: null });
     expect(service.getRunDetail(run.id).integrationResult).toMatchObject({ status: 'merged' });
+  });
+
+  it('restarts execution when integration retry queues PR-feedback remediation tasks', async () => {
+    const { run } = createFixture({ taskStatus: 'succeeded' });
+    markIntegrationBlocked(run.id);
+    const finalizer = new FakeFinalizer(store);
+    finalizer.onFinalize = (runId) => {
+      const task = store.createSyntheticTasks([
+        {
+          runId,
+          planVersion: 1,
+          planTaskId: 'PR-FEEDBACK-R1',
+          taskKind: 'pr_remediation',
+          remediationRound: 1,
+          supersedesTaskId: null,
+          title: 'Address PR feedback round 1',
+          description: 'Fix the failing check.',
+          role: 'worker',
+          dependsOn: [],
+          requirementIds: [],
+          acceptanceCriteria: ['Resolve failing PR check ci'],
+          fileScopes: [],
+        },
+      ])[0]!;
+      finalizer.result = {
+        ...BLOCKED_RESULT,
+        status: 'remediating',
+        error: null,
+        remediation: {
+          round: 1,
+          maxRounds: 4,
+          taskId: task.id,
+          planTaskId: task.planTaskId,
+          issueCount: 1,
+        },
+      };
+    };
+    const started: string[] = [];
+    const execution: ExecutionStarter = {
+      start(runId: string) {
+        started.push(runId);
+      },
+    };
+    const service = createService({ finalizer, execution });
+
+    const retried = await service.retryFinalization(run.id);
+
+    expect(retried.run).toMatchObject({ status: 'executing', error: null });
+    expect(retried.integrationResult).toMatchObject({
+      status: 'remediating',
+      remediation: { round: 1, maxRounds: 4, planTaskId: 'PR-FEEDBACK-R1' },
+    });
+    expect(store.getRun(run.id)?.status).toBe('executing');
+    expect(store.getRunExecutionGeneration(run.id)).toBe(2);
+    expect(started).toEqual([run.id]);
+    const retriedEvent = store
+      .listEvents(run.id)
+      .findLast((event) => event.type === 'run.integration.retried');
+    expect(retriedEvent?.payload).toMatchObject({
+      status: 'remediating',
+      runStatus: 'executing',
+      error: null,
+    });
+    expect(service.getRunDetail(run.id).integrationResult).toMatchObject({
+      status: 'remediating',
+    });
   });
 
   it('keeps the run blocked when finalization still fails and allows another explicit retry', async () => {

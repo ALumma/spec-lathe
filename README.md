@@ -121,6 +121,11 @@ Implemented:
   - branch, status, recent commits, diff stat, file list, test files, manifests, and README
   - injected into planner chat and plan synthesis
   - inspection success and failure recorded in the event log
+- PR feedback remediation:
+  - PR checks, reviews, and comments are converted into structured `pr_remediation` tasks: failing checks, `CHANGES_REQUESTED`/`REQUEST_CHANGES` reviews, and actionable comments (with approving reviews/pending/neutral checks excluded)
+  - feedback retrieval fails closed (GitHub 401/403/404/5xx propagate and block integration instead of looking like clean feedback), and processed feedback is deduplicated by stable check/review/comment keys (head-aware for checks without API ids), so stale change requests/comments do not loop; four remediation rounds are allowed before blocking for human action
+  - finalization returns a visible `remediating` integration status, emits `run.pr_feedback.remediation_started` / `run.integration.remediating` events (and `remediation_exhausted` on exhaustion), and the scheduler continues execution for queued remediation tasks before re-pushing/updating the PR and re-fetching feedback; generated remediation task IDs are collision-safe against planner-authored task IDs
+  - retrying a blocked integration that now has actionable PR feedback transitions the run back to executing with a new execution generation and starts dispatch; completion acceptance is blocked while remediation is in progress
 - Final run report and explicit completion acceptance:
   - `GET /api/runs/:id/report` reconstructs task attempts, evidence, diffs, automated tests, reviewer verdicts, outstanding issues, usage, and PR/integration state from SQLite
   - `POST /api/runs/:id/complete` performs a guarded, idempotent `waiting_for_user` → `completed` transition that records the acceptance note and `run.completed` audit event
@@ -171,7 +176,6 @@ The currently served DeepSeek model does not support native `response_format`, s
 Not implemented yet:
 
 - Run workspace cleanup and retention policy for workspaces and integration worktrees
-- Turning PR checks/comments/reviews into structured remediation tasks; the run currently pauses and exposes feedback for user action
 - Context summarization/compaction, persistent working notes, and historical context retrieval
 - Tailscale/`launchd` deployment automation and backup/recovery/architecture/security docs
 - Authentication or multi-user access
