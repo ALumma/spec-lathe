@@ -380,6 +380,8 @@ describe('control-plane API', () => {
       terminalCommands: [],
       checkpoints: [],
       artifacts: [],
+      compactions: [],
+      workingNotes: [],
       usage: [],
     });
 
@@ -390,6 +392,8 @@ describe('control-plane API', () => {
       ['terminal', 'terminalCommands'],
       ['checkpoints', 'checkpoints'],
       ['artifacts', 'artifacts'],
+      ['compactions', 'compactions'],
+      ['working-notes', 'notes'],
       ['usage', 'usage'],
     ] as const) {
       const response = await app.inject({

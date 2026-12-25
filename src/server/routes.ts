@@ -484,6 +484,24 @@ export async function registerApi(
     return { artifacts: service.listArtifacts(id, toHistoryFilter(query)) };
   });
 
+  app.get('/runs/:id/compactions', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { compactions: service.listContextCompactions(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/working-notes', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { notes: service.listWorkingNotes(id, toHistoryFilter(query)) };
+  });
+
+  app.get('/runs/:id/notes', async (request) => {
+    const { id } = parse(runIdParamsSchema, request.params, 'run id');
+    const query = parse(historyQuerySchema, request.query, 'history query');
+    return { notes: service.listWorkingNotes(id, toHistoryFilter(query)) };
+  });
+
   app.get('/runs/:id/usage', async (request) => {
     const { id } = parse(runIdParamsSchema, request.params, 'run id');
     return { usage: service.listUsage(id) };

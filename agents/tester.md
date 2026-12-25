@@ -10,6 +10,8 @@ tools:
   - shell
   - tests_run
   - agent_message
+  - context_note
+  - context_recall
 permissions:
   - workspace.read
   - workspace.write

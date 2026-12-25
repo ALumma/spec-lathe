@@ -9,6 +9,8 @@ tools:
   - shell
   - web_search
   - agent_message
+  - context_note
+  - context_recall
 permissions:
   - workspace.read
 maxTurns: 40

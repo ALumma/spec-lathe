@@ -1324,8 +1324,20 @@ export class RunService {
       terminalCommands: this.store.listTerminalCommands(runId, filter),
       checkpoints: this.store.listCheckpoints(runId, filter),
       artifacts: this.store.listArtifacts(runId, filter),
+      compactions: this.store.listContextCompactions(runId, filter),
+      workingNotes: this.store.listWorkingNotes(runId, filter),
       usage: this.store.listUsageLedger(runId),
     };
+  }
+
+  listContextCompactions(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listContextCompactions(runId, filter);
+  }
+
+  listWorkingNotes(runId: string, filter: RunHistoryFilter = {}) {
+    this.requireRun(runId);
+    return this.store.listWorkingNotes(runId, filter);
   }
 
   listAgentMessages(runId: string, filter: RunHistoryFilter = {}) {

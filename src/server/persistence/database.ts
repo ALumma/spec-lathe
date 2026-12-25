@@ -537,6 +537,51 @@ CREATE INDEX IF NOT EXISTS agent_messages_recipient_idx
   ON agent_messages(run_id, recipient_agent_id, delivered_at);
 `;
 
+const CONTEXT_MANAGEMENT_MIGRATION = `
+CREATE TABLE IF NOT EXISTS context_compactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('task', 'planner')),
+  summary TEXT NOT NULL,
+  compacted_message_count INTEGER NOT NULL DEFAULT 0,
+  source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+  token_count_before INTEGER NOT NULL DEFAULT 0,
+  token_count_after INTEGER NOT NULL DEFAULT 0,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS context_compactions_run_idx
+  ON context_compactions(run_id, id);
+CREATE INDEX IF NOT EXISTS context_compactions_scope_idx
+  ON context_compactions(run_id, scope, id);
+
+CREATE TABLE IF NOT EXISTS working_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES run_agents(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  attempt_id INTEGER REFERENCES task_attempts(id) ON DELETE SET NULL,
+  session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  note_key TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS working_notes_run_idx
+  ON working_notes(run_id, id);
+CREATE INDEX IF NOT EXISTS working_notes_agent_idx
+  ON working_notes(run_id, agent_id, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS working_notes_unique_key_idx
+  ON working_notes(run_id, COALESCE(agent_id, ''), note_key);
+`;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, name: 'baseline_control_plane', sql: INITIAL_SCHEMA },
   { version: 2, name: 'project_repository_metadata', sql: PROJECT_REPOSITORY_MIGRATION },
@@ -550,6 +595,7 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 10, name: 'environment_configuration', sql: ENVIRONMENT_CONFIGURATION_MIGRATION },
   { version: 11, name: 'run_execution_generation', sql: RUN_EXECUTION_GENERATION_MIGRATION },
   { version: 12, name: 'agent_messaging', sql: AGENT_MESSAGING_MIGRATION },
+  { version: 13, name: 'context_management', sql: CONTEXT_MANAGEMENT_MIGRATION },
 ];
 
 export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.at(-1)?.version ?? 0;

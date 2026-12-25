@@ -1219,6 +1219,171 @@ describe('AgentRuntime', () => {
     expect((rejected?.payload as { error?: string }).error).toContain('structured review verdict');
   });
 
+  it('automatically compacts task context with token-based sizing and preserves original history', async () => {
+    const { run, agent, task } = await createRun();
+    const worktrees = new WorktreeService({ store, vm, workspaceRoot });
+    const compactionRuntime = new AgentRuntime({
+      store,
+      inference,
+      vm,
+      worktrees,
+      contextConfig: {
+        maxTokens: 4000,
+        compactionTriggerTokens: 150,
+        recentTokens: 20,
+        summaryTokens: 50,
+        toolOutputTokens: 120,
+        notesTokens: 50,
+      },
+    });
+    inference.responses.push(
+      response([
+        {
+          name: 'shell',
+          args: { command: `node -e "process.stdout.write('x'.repeat(4000))"` },
+        },
+      ]),
+      response([], 'Compacted summary of the initial task context.'),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Completed after automatic context compaction.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified after the context was compacted.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const result = await compactionRuntime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    const compactions = store.listContextCompactions(run.id);
+    expect(compactions).toHaveLength(1);
+    expect(compactions[0]).toMatchObject({
+      scope: 'task',
+      agentId: agent.id,
+      taskId: task.id,
+      attemptId: result.attempt.id,
+      sessionId: result.session.id,
+      summary: 'Compacted summary of the initial task context.',
+    });
+    expect(compactions[0]!.compactedMessageCount).toBeGreaterThan(0);
+    expect(compactions[0]!.tokenCountBefore).toBeGreaterThan(compactions[0]!.tokenCountAfter);
+    expect(result.attempt.inferenceUsage.totalTokens).toBe(45);
+
+    const requests = store.listInferenceRequests(run.id);
+    expect(requests.map((request) => request.purpose)).toEqual([
+      'task',
+      'context_compaction',
+      'task',
+    ]);
+    expect(inference.requests).toHaveLength(3);
+    expect(inference.requests[2]?.messages[0]?.role).toBe('system');
+    expect(
+      inference.requests[2]?.messages.some((message) =>
+        message.content?.includes('Compacted summary of the initial task context.'),
+      ),
+    ).toBe(true);
+    expect(store.listUsageLedger(run.id)).toHaveLength(3);
+    expect(
+      store
+        .listEvents(run.id)
+        .some(
+          (event) =>
+            event.type === 'context.compacted' &&
+            (event.payload as { compactionId?: number }).compactionId === compactions[0]!.id,
+        ),
+    ).toBe(true);
+
+    const conversation = store.listConversationMessages(run.id);
+    expect(conversation.some((message) => message.content?.includes('Task T-1'))).toBe(true);
+    expect(
+      conversation.some((message) =>
+        message.content?.includes('Compacted summary of the initial task context.'),
+      ),
+    ).toBe(true);
+    const shellToolMessage = conversation.find(
+      (message) => message.role === 'tool' && message.name === 'shell',
+    );
+    expect(shellToolMessage?.content).toContain('truncated to fit context token budget');
+    const shellCall = store.listToolCalls(run.id).find((call) => call.toolName === 'shell');
+    expect(shellCall?.output?.length).toBe(4000);
+  });
+
+  it('persists working notes and retrieves them with context_recall tools', async () => {
+    const { run, agent, task, runtime } = await createRun();
+    inference.responses.push(
+      response([
+        {
+          name: 'context_note',
+          args: {
+            key: 'implementation-plan',
+            content: 'Remember the marker and keep the change scoped to README.md.',
+            tags: ['planning'],
+          },
+        },
+      ]),
+      response([
+        {
+          name: 'context_recall',
+          args: { query: 'marker', scope: 'all', limit: 5 },
+        },
+      ]),
+      response([
+        {
+          name: 'task_complete',
+          args: {
+            summary: 'Persisted and recalled working notes.',
+            acceptanceCriteria: [
+              {
+                criterion: 'The project can be fetched',
+                evidence: 'Verified using the recalled working note.',
+              },
+            ],
+            tests: [],
+            unresolvedIssues: [],
+          },
+        },
+      ]),
+    );
+
+    const result = await runtime.runTask(run.id, task.id);
+
+    expect(result.task.status).toBe('succeeded');
+    const notes = store.listWorkingNotes(run.id, { agentId: agent.id });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      key: 'implementation-plan',
+      content: 'Remember the marker and keep the change scoped to README.md.',
+      tags: ['planning'],
+    });
+    expect(inference.requests[0]?.messages[0]?.content).toContain(
+      'Persistent working notes: (none yet)',
+    );
+    expect(inference.requests[1]?.messages[0]?.content).toContain(
+      'Remember the marker and keep the change scoped to README.md.',
+    );
+    const calls = store.listToolCalls(run.id);
+    expect(calls.map((call) => call.toolName)).toEqual([
+      'context_note',
+      'context_recall',
+      'task_complete',
+    ]);
+    const recallCall = calls.find((call) => call.toolName === 'context_recall');
+    expect(recallCall?.output).toContain('implementation-plan');
+    expect(recallCall?.output).toContain('Remember the marker');
+    const eventTypes = store.listEvents(run.id).map((event) => event.type);
+    expect(eventTypes).toEqual(expect.arrayContaining(['context.note.saved', 'context.recalled']));
+  });
+
   it('atomically claims tasks and idle agents', async () => {
     const { run, task, agent } = await createRun();
     const secondTask = store.listRunTasks(run.id)[1]!;

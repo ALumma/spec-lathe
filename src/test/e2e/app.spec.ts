@@ -166,6 +166,8 @@ test('task board and observability history refresh from live SSE events', async 
               },
             ]
           : [],
+        compactions: [],
+        workingNotes: [],
         usage: [],
       },
     });

@@ -11,6 +11,8 @@ tools:
   - task_read
   - task_assign
   - agent_message
+  - context_note
+  - context_recall
 permissions:
   - project.read
   - plan_write

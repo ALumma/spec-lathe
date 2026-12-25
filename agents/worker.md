@@ -11,6 +11,8 @@ tools:
   - tests_run
   - git_commit
   - agent_message
+  - context_note
+  - context_recall
 permissions:
   - workspace.read
   - workspace.write

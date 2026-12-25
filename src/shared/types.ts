@@ -250,6 +250,39 @@ export interface RunHistoryFilter {
   attemptId?: number | null;
 }
 
+export type ContextCompactionScope = 'task' | 'planner';
+
+export interface ContextCompactionRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  sessionId: string | null;
+  scope: ContextCompactionScope;
+  summary: string;
+  compactedMessageCount: number;
+  sourceMessageIds: number[];
+  tokenCountBefore: number;
+  tokenCountAfter: number;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface WorkingNoteRecord {
+  id: number;
+  runId: string;
+  agentId: string | null;
+  taskId: string | null;
+  attemptId: number | null;
+  sessionId: string | null;
+  key: string;
+  content: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AgentMessage {
   id: number;
   runId: string;
@@ -271,6 +304,8 @@ export interface RunExecutionHistory {
   terminalCommands: TerminalCommandRecord[];
   checkpoints: RunCheckpointRecord[];
   artifacts: RunArtifactRecord[];
+  compactions: ContextCompactionRecord[];
+  workingNotes: WorkingNoteRecord[];
   usage: UsageLedgerEntry[];
 }
 

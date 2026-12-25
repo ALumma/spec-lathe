@@ -4,6 +4,7 @@ import type { Plan } from '../../shared/plan';
 import type {
   AgentMessage,
   AgentSession,
+  ConversationMessageRecord,
   RunAgent,
   RunAgentConfig,
   RunTask,
@@ -36,6 +37,14 @@ import {
   sendAgentMessage,
 } from './communication-topology';
 import {
+  ContextManager,
+  contextNoteToolDefinition,
+  contextRecallToolDefinition,
+  estimateMessagesTokens,
+  truncateToTokenBudget,
+  type ContextManagementConfig,
+} from './context-manager';
+import {
   buildRunEnvironmentPrelude,
   hydrateEnvironmentSecrets,
   resolveAppliedEnvironment,
@@ -50,6 +59,8 @@ export interface AgentRuntimeOptions {
   inference: InferenceClient;
   vm: VmCommandExecutor;
   worktrees: TaskWorktreeProvisioner;
+  contextManager?: ContextManager;
+  contextConfig?: Partial<ContextManagementConfig>;
 }
 
 export interface RunTaskOptions {
@@ -65,7 +76,6 @@ export interface TaskRuntimeResult {
 }
 
 const TOOL_TIMEOUT_MS = 10 * 60_000;
-const MAX_TOOL_OUTPUT = 20_000;
 const MAX_NO_TOOL_NUDGES = 2;
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/i;
 
@@ -210,6 +220,8 @@ const TOOL_DEFINITIONS: Record<string, InferenceFunctionTool> = {
     },
   },
   agent_message: agentMessageToolDefinition,
+  context_note: contextNoteToolDefinition,
+  context_recall: contextRecallToolDefinition,
   task_complete: {
     type: 'function',
     function: {
@@ -278,6 +290,8 @@ const TOOL_REQUIREMENTS: Record<string, string[]> = {
   tests_run: ['tests_run', 'shell'],
   shell: ['shell'],
   agent_message: ['agent_message'],
+  context_note: [],
+  context_recall: [],
   task_complete: [],
 };
 
@@ -322,6 +336,7 @@ interface LoopContext {
   tools: InferenceFunctionTool[];
   allowedRecipients: RunAgent[];
   injectedAgentMessageIds: Set<number>;
+  messageIds: (number | null)[];
   state: RuntimeState;
 }
 
@@ -346,11 +361,6 @@ function addUsage(total: TaskUsage, usage: InferenceUsage): TaskUsage {
   };
 }
 
-function truncate(value: string, limit = MAX_TOOL_OUTPUT): string {
-  if (value.length <= limit) return value;
-  return `${value.slice(0, limit)}\n...[truncated ${value.length - limit} characters]`;
-}
-
 function redactToolOutcome(outcome: ToolOutcome): ToolOutcome {
   return {
     ...outcome,
@@ -366,16 +376,22 @@ function redactToolOutcome(outcome: ToolOutcome): ToolOutcome {
   };
 }
 
-function serializeOutcome(outcome: ToolOutcome): string {
+function serializeOutcome(outcome: ToolOutcome, toolOutputTokens: number): string {
   return JSON.stringify({
     ...outcome,
-    output: outcome.output === undefined ? undefined : truncate(outcome.output),
-    error: outcome.error === undefined ? undefined : truncate(outcome.error),
+    output:
+      outcome.output === undefined
+        ? undefined
+        : truncateToTokenBudget(outcome.output, toolOutputTokens),
+    error:
+      outcome.error === undefined
+        ? undefined
+        : truncateToTokenBudget(outcome.error, toolOutputTokens),
     test: outcome.test
       ? {
           ...outcome.test,
-          stdout: truncate(outcome.test.stdout),
-          stderr: truncate(outcome.test.stderr),
+          stdout: truncateToTokenBudget(outcome.test.stdout, toolOutputTokens),
+          stderr: truncateToTokenBudget(outcome.test.stderr, toolOutputTokens),
         }
       : undefined,
   });
@@ -421,6 +437,7 @@ function buildSystemPrompt(
   agent: RunAgentConfig,
   worktree: RunWorktree,
   allowedRecipients: readonly RunAgent[],
+  workingNotes: string,
 ): string {
   const lines = [
     agent.systemPrompt,
@@ -433,6 +450,11 @@ function buildSystemPrompt(
     'Commit your changes with git_commit and call task_complete with evidence for every acceptance criterion.',
     'Copy each acceptance criterion verbatim into task_complete.acceptanceCriteria[].criterion.',
     'In task_complete.tests, include only commands actually executed with tests_run, copy each command verbatim with its real exitCode, and do not append status text or summarize other shell commands.',
+    'Your conversation may be compacted automatically as it grows. Original messages, tool calls, and results remain durably stored.',
+    'Use context_note to save durable persistent working notes keyed by name; notes survive compaction, later turns, and future tasks in this run.',
+    'Use context_recall to retrieve relevant working notes and earlier messages, tool calls, agent messages, or evidence when details may have been compacted or you need to check history.',
+    '',
+    workingNotes,
   ];
   if (agentToolIsEnabled(agent.tools, 'agent_message')) {
     lines.push('', 'Communication topology:');
@@ -470,6 +492,9 @@ function buildUserPrompt(input: {
   plan: Plan;
   task: RunTask;
   dependencies: RunTask[];
+  dependencyResults?: Record<string, { summary: string | null; commit: string | null }>;
+  prdTokens?: number;
+  designTokens?: number;
 }): string {
   const criteria = input.task.acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
   const scopes = input.task.fileScopes.length
@@ -477,7 +502,14 @@ function buildUserPrompt(input: {
     : '- No declared file scopes';
   const dependencies = input.dependencies.length
     ? input.dependencies
-        .map((task) => `- ${task.planTaskId} (${task.status}): ${task.title}`)
+        .map((task) => {
+          const result = input.dependencyResults?.[task.planTaskId];
+          const summary = result?.summary
+            ? ` — ${truncateToTokenBudget(result.summary.replace(/\s+/g, ' '), 500)}`
+            : '';
+          const commit = result?.commit ? ` [commit ${result.commit}]` : '';
+          return `- ${task.planTaskId} (${task.status}): ${task.title}${summary}${commit}`;
+        })
         .join('\n')
     : '- No dependencies';
 
@@ -485,12 +517,16 @@ function buildUserPrompt(input: {
     `Project: ${input.projectName}`,
     '',
     'PRD:',
-    input.prdMarkdown,
+    input.prdTokens === undefined
+      ? input.prdMarkdown
+      : truncateToTokenBudget(input.prdMarkdown, input.prdTokens),
     '',
     `Plan summary: ${input.plan.summary}`,
     '',
     'Design:',
-    input.plan.designMarkdown,
+    input.designTokens === undefined
+      ? input.plan.designMarkdown
+      : truncateToTokenBudget(input.plan.designMarkdown, input.designTokens),
     '',
     `Task ${input.task.planTaskId}: ${input.task.title}`,
     input.task.description,
@@ -511,7 +547,17 @@ function buildUserPrompt(input: {
  * tool loop. Git integration, pushes, and merges stay outside this runtime.
  */
 export class AgentRuntime {
-  constructor(private readonly options: AgentRuntimeOptions) {}
+  private readonly contextManager: ContextManager;
+
+  constructor(private readonly options: AgentRuntimeOptions) {
+    this.contextManager =
+      options.contextManager ??
+      new ContextManager({
+        store: options.store,
+        inference: options.inference,
+        config: options.contextConfig,
+      });
+  }
 
   async runTask(
     runId: string,
@@ -617,6 +663,7 @@ export class AgentRuntime {
       tools,
       allowedRecipients,
       injectedAgentMessageIds: new Set<number>(),
+      messageIds: [],
       state,
     };
 
@@ -710,8 +757,8 @@ export class AgentRuntime {
     context: LoopContext,
     message: InferenceMessage,
     inferenceRequestId: number | null = null,
-  ): void {
-    this.options.store.appendConversationMessage({
+  ): ConversationMessageRecord {
+    return this.options.store.appendConversationMessage({
       runId: context.runId,
       agentId: context.agent.id,
       taskId: context.task.id,
@@ -724,6 +771,20 @@ export class AgentRuntime {
       toolCallId: message.toolCallId ?? null,
       toolCalls: message.toolCalls ?? [],
     });
+  }
+
+  private refreshSystemPrompt(context: LoopContext, messages: InferenceMessage[]): void {
+    const systemMessage = messages[0];
+    if (!systemMessage || systemMessage.role !== 'system') return;
+    messages[0] = {
+      role: 'system',
+      content: buildSystemPrompt(
+        context.agent,
+        context.worktree,
+        context.allowedRecipients,
+        this.contextManager.formatWorkingNotesForPrompt(context.runId, context.agent.id),
+      ),
+    };
   }
 
   private assertRunExecuting(runId: string, executionGeneration: number, message: string): void {
@@ -752,7 +813,8 @@ export class AgentRuntime {
         content: formatInboundAgentMessage(this.options.store, message),
       };
       messages.push(inbound);
-      this.persistMessage(context, inbound);
+      const record = this.persistMessage(context, inbound);
+      context.messageIds.push(record.id);
     }
     return pending;
   }
@@ -765,10 +827,31 @@ export class AgentRuntime {
     const dependencies = this.options.store
       .listRunTasks(context.runId)
       .filter((task) => context.task.dependsOn.includes(task.planTaskId));
+    const dependencyResults: Record<string, { summary: string | null; commit: string | null }> = {};
+    for (const dependency of dependencies) {
+      const succeededAttempt = this.options.store
+        .listTaskAttempts(dependency.id)
+        .filter((attempt) => attempt.status === 'succeeded')
+        .at(-1);
+      const commitEvidence = this.options.store
+        .listTaskEvidence(dependency.id)
+        .filter((entry) => entry.kind === 'commit')
+        .at(-1);
+      const commitPayload = commitEvidence?.payload as { commit?: unknown } | undefined;
+      dependencyResults[dependency.planTaskId] = {
+        summary: succeededAttempt?.resultSummary ?? null,
+        commit: typeof commitPayload?.commit === 'string' ? commitPayload.commit : null,
+      };
+    }
     const messages: InferenceMessage[] = [
       {
         role: 'system',
-        content: buildSystemPrompt(context.agent, context.worktree, context.allowedRecipients),
+        content: buildSystemPrompt(
+          context.agent,
+          context.worktree,
+          context.allowedRecipients,
+          this.contextManager.formatWorkingNotesForPrompt(context.runId, context.agent.id),
+        ),
       },
       {
         role: 'user',
@@ -778,11 +861,15 @@ export class AgentRuntime {
           plan: context.plan,
           task: context.task,
           dependencies,
+          dependencyResults,
+          prdTokens: Math.max(256, Math.floor(this.contextManager.config.maxTokens * 0.35)),
+          designTokens: Math.max(256, Math.floor(this.contextManager.config.maxTokens * 0.2)),
         }),
       },
     ];
     for (const message of messages) {
-      this.persistMessage(context, message);
+      const record = this.persistMessage(context, message);
+      context.messageIds.push(record.id);
     }
 
     const maxTurns = Math.max(1, context.agent.maxTurns);
@@ -793,9 +880,37 @@ export class AgentRuntime {
         context.executionGeneration,
         'Execution was stopped before the next turn',
       );
+      this.refreshSystemPrompt(context, messages);
       const deliveredThisTurn = this.deliverInboundAgentMessages(context, messages);
-      const request = {
+      const compaction = await this.contextManager.maybeCompactTaskContext({
+        runId: context.runId,
+        agentId: context.agent.id,
+        taskId: context.task.id,
+        attemptId: context.attempt.id,
+        sessionId: context.session.id,
         messages,
+        messageIds: context.messageIds,
+        tools: context.tools,
+      });
+      if (compaction.compacted) {
+        messages.splice(0, messages.length, ...compaction.messages);
+        context.messageIds.splice(0, context.messageIds.length, ...compaction.messageIds);
+        context.state.usage = {
+          inputTokens: context.state.usage.inputTokens + compaction.usage.inputTokens,
+          outputTokens: context.state.usage.outputTokens + compaction.usage.outputTokens,
+          reasoningTokens: context.state.usage.reasoningTokens + compaction.usage.reasoningTokens,
+          cachedTokens: context.state.usage.cachedTokens + compaction.usage.cachedTokens,
+          totalTokens: context.state.usage.totalTokens + compaction.usage.totalTokens,
+        };
+        this.refreshSystemPrompt(context, messages);
+      }
+      this.assertRunExecuting(
+        context.runId,
+        context.executionGeneration,
+        'Execution was stopped during context compaction',
+      );
+      const request = {
+        messages: [...messages],
         tools: context.tools,
         toolChoice: 'auto' as const,
       };
@@ -888,7 +1003,8 @@ export class AgentRuntime {
         toolCalls: response.toolCalls,
       };
       messages.push(assistantMessage);
-      this.persistMessage(context, assistantMessage, requestRecord.id);
+      const assistantRecord = this.persistMessage(context, assistantMessage, requestRecord.id);
+      context.messageIds.push(assistantRecord.id);
       if (deliveredThisTurn.length > 0) {
         markAgentMessagesDelivered({
           store: this.options.store,
@@ -915,7 +1031,8 @@ export class AgentRuntime {
             'You must call one of the provided tools. Continue the task with tool calls and finish with task_complete; do not reply with prose only.',
         };
         messages.push(nudge);
-        this.persistMessage(context, nudge, requestRecord.id);
+        const nudgeRecord = this.persistMessage(context, nudge, requestRecord.id);
+        context.messageIds.push(nudgeRecord.id);
         continue;
       }
 
@@ -960,10 +1077,11 @@ export class AgentRuntime {
           role: 'tool',
           name: call.name,
           toolCallId: call.id,
-          content: serializeOutcome(outcome),
+          content: serializeOutcome(outcome, this.contextManager.config.toolOutputTokens),
         };
         messages.push(toolMessage);
-        this.persistMessage(context, toolMessage, requestRecord.id);
+        const toolRecordMessage = this.persistMessage(context, toolMessage, requestRecord.id);
+        context.messageIds.push(toolRecordMessage.id);
 
         const checkpoint = this.options.store.appendCheckpoint({
           runId: context.runId,
@@ -1044,7 +1162,10 @@ export class AgentRuntime {
         arguments: call.arguments,
         ok: outcome.ok,
         error: outcome.error ?? null,
-        output: outcome.output === undefined ? null : truncate(outcome.output),
+        output:
+          outcome.output === undefined
+            ? null
+            : truncateToTokenBudget(outcome.output, this.contextManager.config.toolOutputTokens),
       },
     });
     context.state.evidence.push({
@@ -1066,8 +1187,14 @@ export class AgentRuntime {
         payload: {
           command: outcome.test.command,
           exitCode: outcome.test.exitCode,
-          stdout: truncate(outcome.test.stdout),
-          stderr: truncate(outcome.test.stderr),
+          stdout: truncateToTokenBudget(
+            outcome.test.stdout,
+            this.contextManager.config.toolOutputTokens,
+          ),
+          stderr: truncateToTokenBudget(
+            outcome.test.stderr,
+            this.contextManager.config.toolOutputTokens,
+          ),
         },
       });
     }
@@ -1119,6 +1246,21 @@ export class AgentRuntime {
         return this.runCommand(context.worktree, call.arguments, 'shell', context.runId);
       case 'agent_message':
         return this.sendAgentMessageTool(context, call.arguments);
+      case 'context_note':
+        return this.contextManager.executeContextNoteTool({
+          runId: context.runId,
+          agentId: context.agent.id,
+          taskId: context.task.id,
+          attemptId: context.attempt.id,
+          sessionId: context.session.id,
+          arguments: call.arguments,
+        });
+      case 'context_recall':
+        return this.contextManager.executeContextRecallTool({
+          runId: context.runId,
+          agentId: context.agent.id,
+          arguments: call.arguments,
+        });
       case 'task_complete':
         return this.completeTask(context, call.arguments);
       default:
