@@ -141,7 +141,7 @@ The cycle starts the VM headlessly, waits for `tart ip`, waits for SSH health, r
 
 ## 5.1 VM idle stop, graceful shutdown, and manual snapshots
 
-Spec Lathe automatically stops the configured VM after `SPEC_LATHE_VM_IDLE_STOP_MS` (default `900000`, or 15 minutes; `0` disables idle stop) once no project run is active and no VM command is in flight. While a run is active, idle stop waits and polls for quiescence, then waits a full idle timeout before stopping. Guest commands hold activity leases, so explicit `POST /api/vm/stop` and server shutdown wait for in-flight VM commands to finish before stopping the VM; the VM disk, workspaces, worktrees, and secrets persist across stops.
+Spec Lathe automatically stops the configured VM after `SPEC_LATHE_VM_IDLE_STOP_MS` (default `900000`, or 15 minutes; `0` disables idle stop) once no project run is active and no VM command is in flight, including a running VM whose health probe is failing. While a run is active, idle stop waits and polls for quiescence, then waits a full idle timeout before stopping. Guest commands hold activity leases, so explicit `POST /api/vm/stop` and server shutdown wait for in-flight VM commands to finish before stopping the VM; the VM disk, workspaces, worktrees, and secrets persist across stops.
 
 On `SIGINT` or `SIGTERM` the server closes active SSE streams, runs shutdown hooks (including stopping the VM after in-flight commands complete), closes SQLite, and exits. A second signal forces the normal Node termination path.
 

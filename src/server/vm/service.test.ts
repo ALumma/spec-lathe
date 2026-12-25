@@ -485,4 +485,124 @@ describe('VmService', () => {
     await expect(vm.start()).rejects.toMatchObject({ code: 'VM_SHUTTING_DOWN' });
     await expect(vm.acquireCommand()).rejects.toMatchObject({ code: 'VM_SHUTTING_DOWN' });
   });
+
+  it('does not let a stale idle timer stop the VM after a deferred health check', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+    await vm.start();
+    expect(timers.scheduled.size).toBe(1);
+
+    let releaseHealth!: () => void;
+    let healthStarted!: () => void;
+    const healthGate = new Promise<void>((resolve) => {
+      releaseHealth = resolve;
+    });
+    const healthStartedPromise = new Promise<void>((resolve) => {
+      healthStarted = resolve;
+    });
+    ssh.run = async () => {
+      healthStarted();
+      await healthGate;
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const healthPromise = vm.health();
+    await healthStartedPromise;
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual([]);
+
+    releaseHealth();
+    await healthPromise;
+    await flushAsync();
+
+    expect(provider.stopCalls).toEqual([]);
+    expect(timers.scheduled.size).toBe(1);
+    expect(timers.nextDelay()).toBe(1_000);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+  });
+
+  it('does not let a stale idle timer stop the VM after a deferred explicit start', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+    await vm.start();
+    expect(timers.scheduled.size).toBe(1);
+
+    let releaseStart!: () => void;
+    let startStarted!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    const startStartedPromise = new Promise<void>((resolve) => {
+      startStarted = resolve;
+    });
+    ssh.run = async () => {
+      startStarted();
+      await startGate;
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const startPromise = vm.start();
+    await startStartedPromise;
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual([]);
+
+    releaseStart();
+    await startPromise;
+    await flushAsync();
+
+    expect(provider.stopCalls).toEqual([]);
+    expect(timers.scheduled.size).toBe(1);
+    expect(timers.nextDelay()).toBe(1_000);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+  });
+
+  it('keeps idle-stop scheduling alive when a running VM is unhealthy', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: true, state: 'Running' }];
+    ssh.defaultResult = { stdout: '', stderr: 'connection refused', exitCode: 255 };
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    const instance = await vm.reconcile();
+
+    expect(instance.status).toBe('unhealthy');
+    expect(timers.scheduled.size).toBe(1);
+    expect(timers.nextDelay()).toBe(1_000);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+  });
+
+  it('schedules idle stop when command acquisition fails health after the VM started', async () => {
+    const timers = new FakeTimers();
+    provider.vms = [{ name: 'spec-lathe-base', source: 'local', running: false, state: 'Stopped' }];
+    ssh.defaultResult = { stdout: '', stderr: 'connection refused', exitCode: 255 };
+    const vm = service(
+      { idleStopMs: 1_000 },
+      { setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+    );
+
+    await expect(vm.acquireCommand()).rejects.toMatchObject({ code: 'VM_UNHEALTHY' });
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('unhealthy');
+    expect(timers.scheduled.size).toBe(1);
+
+    await timers.fireNext();
+    expect(provider.stopCalls).toEqual(['spec-lathe-base']);
+    expect(store.getVmInstance('tart', 'spec-lathe-base')?.status).toBe('stopped');
+  });
 });

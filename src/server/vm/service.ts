@@ -53,6 +53,7 @@ export class VmService {
   private readonly isQuiescent: () => boolean;
   private queue: Promise<unknown> = Promise.resolve();
   private idleTimer: unknown | null = null;
+  private idleGeneration = 0;
   private inFlightCommands = 0;
   private commandWaiters: (() => void)[] = [];
   private shuttingDown = false;
@@ -73,9 +74,16 @@ export class VmService {
   start(): Promise<VmInstance> {
     return this.enqueue(async () => {
       this.assertAcceptingOperations();
-      const instance = await this.startUnlocked();
-      this.scheduleIdleCountdown();
-      return instance;
+      try {
+        const instance = await this.startUnlocked();
+        this.scheduleIdleCountdown();
+        return instance;
+      } catch (error) {
+        // A failed health wait can leave a physically running/unhealthy VM;
+        // keep idle-stop scheduling active so it can still be reclaimed.
+        this.scheduleIdleCountdown();
+        throw error;
+      }
     });
   }
 
@@ -88,9 +96,16 @@ export class VmService {
     return this.enqueue(async () => {
       this.assertAcceptingOperations();
       this.cancelIdleTimer();
-      const instance = await this.startUnlocked();
-      this.inFlightCommands += 1;
-      return instance;
+      try {
+        const instance = await this.startUnlocked();
+        this.inFlightCommands += 1;
+        return instance;
+      } catch (error) {
+        // Preserve idle-stop scheduling when the VM could not pass health
+        // after starting or while already running.
+        this.scheduleIdleCountdown();
+        throw error;
+      }
     });
   }
 
@@ -288,35 +303,69 @@ export class VmService {
   }
 
   private cancelIdleTimer(): void {
+    // Every schedule/cancel/activity change advances the epoch so queued idle
+    // stops from an old timer cannot stop the VM after newer activity.
+    this.idleGeneration += 1;
     if (this.idleTimer === null) return;
     this.clearTimer(this.idleTimer);
     this.idleTimer = null;
   }
 
-  private setIdleTimer(delayMs: number, callback: () => void): void {
-    this.cancelIdleTimer();
-    const handle = this.setTimer(callback, Math.max(1, delayMs));
-    this.idleTimer = handle;
+  private canIdleStop(instance: VmInstance | null): boolean {
+    if (!instance) return false;
+    // `unhealthy` and `error` can still correspond to a physically running
+    // guest (for example an SSH health failure after Tart started the VM).
+    return (
+      instance.status !== 'stopped' &&
+      instance.status !== 'stopping' &&
+      instance.status !== 'missing'
+    );
   }
 
   private scheduleIdleCountdown(): void {
-    if (this.shuttingDown || this.options.config.idleStopMs <= 0) return;
-    if (this.inFlightCommands > 0) return;
+    if (this.shuttingDown || this.options.config.idleStopMs <= 0) {
+      this.cancelIdleTimer();
+      return;
+    }
+    if (this.inFlightCommands > 0) {
+      this.cancelIdleTimer();
+      return;
+    }
     const instance = this.getInstance();
-    if (!instance || instance.status !== 'running') return;
-    this.setIdleTimer(this.options.config.idleStopMs, () => this.handleIdleCountdown());
+    if (!this.canIdleStop(instance)) {
+      this.cancelIdleTimer();
+      return;
+    }
+    this.cancelIdleTimer();
+    const generation = this.idleGeneration;
+    this.idleTimer = this.setTimer(
+      () => this.handleIdleCountdown(generation),
+      Math.max(1, this.options.config.idleStopMs),
+    );
   }
 
   private scheduleQuiescencePoll(): void {
-    if (this.shuttingDown || this.options.config.idleStopMs <= 0) return;
-    if (this.inFlightCommands > 0) return;
+    if (this.shuttingDown || this.options.config.idleStopMs <= 0) {
+      this.cancelIdleTimer();
+      return;
+    }
+    if (this.inFlightCommands > 0) {
+      this.cancelIdleTimer();
+      return;
+    }
     const instance = this.getInstance();
-    if (!instance || instance.status !== 'running') return;
+    if (!this.canIdleStop(instance)) {
+      this.cancelIdleTimer();
+      return;
+    }
+    this.cancelIdleTimer();
+    const generation = this.idleGeneration;
     const delay = Math.min(this.options.config.idleStopMs, QUIESCENCE_POLL_INTERVAL_MS);
-    this.setIdleTimer(delay, () => this.handleQuiescencePoll());
+    this.idleTimer = this.setTimer(() => this.handleQuiescencePoll(generation), Math.max(1, delay));
   }
 
-  private handleIdleCountdown(): void {
+  private handleIdleCountdown(generation: number): void {
+    if (generation !== this.idleGeneration) return;
     this.idleTimer = null;
     if (this.shuttingDown || this.options.config.idleStopMs <= 0) return;
     if (this.inFlightCommands > 0) {
@@ -324,20 +373,21 @@ export class VmService {
       return;
     }
     const instance = this.getInstance();
-    if (!instance || instance.status !== 'running') return;
+    if (!this.canIdleStop(instance)) return;
     if (!this.isQuiescent()) {
       this.scheduleQuiescencePoll();
       return;
     }
-    this.requestIdleStop();
+    this.requestIdleStop(generation);
   }
 
-  private handleQuiescencePoll(): void {
+  private handleQuiescencePoll(generation: number): void {
+    if (generation !== this.idleGeneration) return;
     this.idleTimer = null;
     if (this.shuttingDown || this.options.config.idleStopMs <= 0) return;
     if (this.inFlightCommands > 0) return;
     const instance = this.getInstance();
-    if (!instance || instance.status !== 'running') return;
+    if (!this.canIdleStop(instance)) return;
     if (!this.isQuiescent()) {
       this.scheduleQuiescencePoll();
       return;
@@ -346,12 +396,13 @@ export class VmService {
     this.scheduleIdleCountdown();
   }
 
-  private requestIdleStop(): void {
+  private requestIdleStop(generation: number): void {
     void this.enqueue(async () => {
+      if (generation !== this.idleGeneration) return;
       if (this.shuttingDown || this.options.config.idleStopMs <= 0) return;
       if (this.inFlightCommands > 0) return;
       const current = this.getInstance();
-      if (!current || current.status !== 'running') return;
+      if (!this.canIdleStop(current)) return;
       if (!this.isQuiescent()) {
         this.scheduleQuiescencePoll();
         return;
@@ -367,7 +418,7 @@ export class VmService {
 
   private async reconcileWithTimer(): Promise<VmInstance> {
     const instance = await this.reconcileUnlocked();
-    if (instance.status === 'running') this.scheduleIdleCountdown();
+    if (this.canIdleStop(instance)) this.scheduleIdleCountdown();
     else this.cancelIdleTimer();
     return instance;
   }
