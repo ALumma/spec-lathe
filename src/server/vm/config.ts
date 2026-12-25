@@ -24,7 +24,7 @@ export const DEFAULT_VM_IP_WAIT_SECONDS = 180;
 export const DEFAULT_VM_HEALTH_ATTEMPTS = 30;
 export const DEFAULT_VM_HEALTH_INTERVAL_MS = 2_000;
 export const DEFAULT_VM_COMMAND_TIMEOUT_MS = 60_000;
-export const DEFAULT_VM_IDLE_STOP_MS = 0;
+export const DEFAULT_VM_IDLE_STOP_MS = 15 * 60 * 1000;
 
 function optionalValue(value: string | undefined): string | undefined {
   const trimmed = value?.trim();

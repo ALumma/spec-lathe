@@ -159,6 +159,7 @@ Implemented:
   - the task runtime re-checks run status before dispatching tool calls after inference, so stopping a run prevents tools from running against edited post-stop environment values
   - environment configuration (non-secret variable values/hashes and secret metadata paths/update times) is included in versioned run configuration snapshots; stopped resume records a new version when environment configuration changes. Fresh snapshots are canonicalized with the same redaction before comparison/storage so redactable template text does not create spurious versions
   - the environment panel shows VM lifecycle/health, connection and workspace details, variables, and secrets; VM connection settings remain host-local `.env` configuration
+  - the configured VM stops automatically after `SPEC_LATHE_VM_IDLE_STOP_MS` (default 15 minutes; `0` disables) once no active run exists and no VM command is in flight (including running VMs whose health probe is failing); commands hold activity leases, explicit stop and server shutdown wait for in-flight VM commands, `SIGINT`/`SIGTERM` shut down HTTP/SSE connections, stop the VM, and close SQLite, and the manual `tart clone` snapshot/restore procedure is documented in `docs/MAC_STUDIO.md`
 - Broader secret-redaction hardening:
   - expanded redaction for common token formats, private keys, URL credentials, authorization headers, cookies, and JSON/key-value assignments
   - sensitive object keys are redacted recursively, including configured secret values registered in-process; run-configuration redaction preserves user-controlled identifier maps (such as template keys `token`, `secret`, `password`, `api-key`, and `client-secret`) and environment snapshot values so versions round-trip without corruption
@@ -172,7 +173,6 @@ Not implemented yet:
 - Run workspace cleanup and retention policy for workspaces and integration worktrees
 - Turning PR checks/comments/reviews into structured remediation tasks; the run currently pauses and exposes feedback for user action
 - Context summarization/compaction, persistent working notes, and historical context retrieval
-- VM idle-stop enforcement and manual `tart clone` snapshot/restore documentation
 - Tailscale/`launchd` deployment automation and backup/recovery/architecture/security docs
 - Authentication or multi-user access
 - Editing VM connection details from the browser; they remain host-local `.env` settings displayed by the environment panel
@@ -235,22 +235,22 @@ Environment variables:
 
 Tart VM variables (Mac Studio execution host only; VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset):
 
-| Variable                                    | Default                        | Purpose                                    |
-| ------------------------------------------- | ------------------------------ | ------------------------------------------ |
-| `SPEC_LATHE_TART_VM_NAME`                   | none                           | Local Tart VM name                         |
-| `SPEC_LATHE_TART_BIN`                       | `tart`                         | Tart executable                            |
-| `SPEC_LATHE_VM_SSH_USER`                    | `admin`                        | Guest SSH user                             |
-| `SPEC_LATHE_VM_SSH_KEY_PATH`                | required                       | Host private key used to reach the guest   |
-| `SPEC_LATHE_VM_SSH_PORT`                    | `22`                           | Guest SSH port                             |
-| `SPEC_LATHE_VM_SSH_KNOWN_HOSTS_PATH`        | default SSH known-hosts        | Dedicated known-hosts file for the guest   |
-| `SPEC_LATHE_VM_WORKSPACE_ROOT`              | `/Users/<ssh-user>/spec-lathe` | Workspace root inside the guest            |
-| `SPEC_LATHE_VM_IP_WAIT_SECONDS`             | `180`                          | Maximum wait for `tart ip`                 |
-| `SPEC_LATHE_VM_SSH_CONNECT_TIMEOUT_SECONDS` | `10`                           | SSH connection timeout                     |
-| `SPEC_LATHE_VM_COMMAND_TIMEOUT_MS`          | `60000`                        | Default remote command timeout             |
-| `SPEC_LATHE_VM_HEALTH_COMMAND`              | `uname -s`                     | SSH health probe                           |
-| `SPEC_LATHE_VM_HEALTH_ATTEMPTS`             | `30`                           | Health probe attempts after startup        |
-| `SPEC_LATHE_VM_HEALTH_INTERVAL_MS`          | `2000`                         | Delay between health probes                |
-| `SPEC_LATHE_VM_IDLE_STOP_MS`                | `0`                            | Reserved idle-stop policy; `0` disables it |
+| Variable                                    | Default                        | Purpose                                   |
+| ------------------------------------------- | ------------------------------ | ----------------------------------------- |
+| `SPEC_LATHE_TART_VM_NAME`                   | none                           | Local Tart VM name                        |
+| `SPEC_LATHE_TART_BIN`                       | `tart`                         | Tart executable                           |
+| `SPEC_LATHE_VM_SSH_USER`                    | `admin`                        | Guest SSH user                            |
+| `SPEC_LATHE_VM_SSH_KEY_PATH`                | required                       | Host private key used to reach the guest  |
+| `SPEC_LATHE_VM_SSH_PORT`                    | `22`                           | Guest SSH port                            |
+| `SPEC_LATHE_VM_SSH_KNOWN_HOSTS_PATH`        | default SSH known-hosts        | Dedicated known-hosts file for the guest  |
+| `SPEC_LATHE_VM_WORKSPACE_ROOT`              | `/Users/<ssh-user>/spec-lathe` | Workspace root inside the guest           |
+| `SPEC_LATHE_VM_IP_WAIT_SECONDS`             | `180`                          | Maximum wait for `tart ip`                |
+| `SPEC_LATHE_VM_SSH_CONNECT_TIMEOUT_SECONDS` | `10`                           | SSH connection timeout                    |
+| `SPEC_LATHE_VM_COMMAND_TIMEOUT_MS`          | `60000`                        | Default remote command timeout            |
+| `SPEC_LATHE_VM_HEALTH_COMMAND`              | `uname -s`                     | SSH health probe                          |
+| `SPEC_LATHE_VM_HEALTH_ATTEMPTS`             | `30`                           | Health probe attempts after startup       |
+| `SPEC_LATHE_VM_HEALTH_INTERVAL_MS`          | `2000`                         | Delay between health probes               |
+| `SPEC_LATHE_VM_IDLE_STOP_MS`                | `900000`                       | Quiescent idle-stop timeout; `0` disables |
 
 The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
 

@@ -32,3 +32,23 @@ try {
   app.log.error(error);
   process.exit(1);
 }
+
+let shutdownStarted = false;
+function handleShutdownSignal(signal: NodeJS.Signals): void {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  app.log.info({ signal }, 'Shutting down Spec Lathe');
+  void (async () => {
+    let exitCode = 0;
+    try {
+      await app.close();
+    } catch (error) {
+      app.log.error({ err: error }, 'Graceful shutdown failed');
+      exitCode = 1;
+    }
+    process.exit(exitCode);
+  })();
+}
+
+process.once('SIGINT', () => handleShutdownSignal('SIGINT'));
+process.once('SIGTERM', () => handleShutdownSignal('SIGTERM'));

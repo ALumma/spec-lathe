@@ -5,6 +5,10 @@ import type { RemoteExecutor } from './ssh';
 
 export interface RunningVmAccess {
   start(): Promise<VmInstance>;
+  /** Atomically starts/confirms the VM and tracks an in-flight command lease. */
+  acquireCommand?(): Promise<VmInstance>;
+  /** Releases the command lease and resets idle-stop tracking. */
+  releaseCommand?(): void;
 }
 
 export interface VmCommandExecutor {
@@ -25,16 +29,21 @@ export class SshVmCommandExecutor implements VmCommandExecutor {
     command: string,
     options: { timeoutMs?: number; input?: string } = {},
   ): Promise<CommandResult> {
-    const instance = await this.vm.start();
-    if (!instance.ipAddress) {
-      throw new VmError('VM_IP_UNAVAILABLE', 'The VM is running but has no SSH address');
-    }
+    const leased = typeof this.vm.acquireCommand === 'function';
+    const instance = leased ? await this.vm.acquireCommand!() : await this.vm.start();
     try {
-      return await this.ssh.run(instance.ipAddress, command, options);
-    } catch (error) {
-      throw new VmError('VM_COMMAND_FAILED', `VM command failed: ${errorMessage(error)}`, {
-        cause: error,
-      });
+      if (!instance.ipAddress) {
+        throw new VmError('VM_IP_UNAVAILABLE', 'The VM is running but has no SSH address');
+      }
+      try {
+        return await this.ssh.run(instance.ipAddress, command, options);
+      } catch (error) {
+        throw new VmError('VM_COMMAND_FAILED', `VM command failed: ${errorMessage(error)}`, {
+          cause: error,
+        });
+      }
+    } finally {
+      if (leased) this.vm.releaseCommand?.();
     }
   }
 }

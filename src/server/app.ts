@@ -313,7 +313,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
 
   app.addHook('onClose', async () => {
-    database.close();
+    try {
+      if (vmService && typeof vmService.shutdown === 'function') {
+        await vmService.shutdown();
+      }
+    } catch (error) {
+      app.log.error({ err: error }, 'VM shutdown failed');
+    } finally {
+      database.close();
+    }
   });
 
   return app;

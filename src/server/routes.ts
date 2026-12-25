@@ -171,6 +171,11 @@ export async function registerApi(
   credentials: RepoCredentialService | null,
   environment: EnvironmentConfigService,
 ): Promise<void> {
+  const sseClosers = new Set<() => void>();
+  app.addHook('preClose', async () => {
+    for (const close of [...sseClosers]) close();
+  });
+
   app.get('/health', async () => ({
     status: 'ok' as const,
     service: 'spec-lathe',
@@ -361,12 +366,29 @@ export async function registerApi(
     let lastSeq = after;
     let unsubscribe: () => void = () => undefined;
     let heartbeat: NodeJS.Timeout | undefined;
-    const cleanup = () => {
+    let closeStream: () => void = () => undefined;
+    const cleanup = (endResponse = false) => {
       if (closed) return;
       closed = true;
       if (heartbeat) clearInterval(heartbeat);
       unsubscribe();
+      sseClosers.delete(closeStream);
+      if (endResponse && !raw.destroyed) {
+        const socket = raw.socket;
+        try {
+          raw.end();
+        } catch {
+          // The response socket may already be closed.
+        }
+        try {
+          socket?.destroy();
+        } catch {
+          // The response socket may already be closed.
+        }
+      }
     };
+    closeStream = () => cleanup(true);
+    sseClosers.add(closeStream);
     const writeEvent = (event: RunEvent) => {
       if (closed || event.seq <= lastSeq) return;
       lastSeq = event.seq;
@@ -377,8 +399,8 @@ export async function registerApi(
       }
     };
 
-    request.raw.on('close', cleanup);
-    raw.on('error', cleanup);
+    request.raw.on('close', () => cleanup());
+    raw.on('error', () => cleanup());
     unsubscribe = service.subscribeRunEvents(id, writeEvent);
     if (closed) {
       unsubscribe();
