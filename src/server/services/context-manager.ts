@@ -20,7 +20,6 @@ import { errorMessage } from '../vm/errors';
 const CHARS_PER_TOKEN = 4;
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const TOOL_OVERHEAD_TOKENS = 8;
-const SUMMARY_WRAPPER_TOKENS = 64;
 
 export interface ContextManagementConfig {
   /** Input working-context budget for context sizing (not a per-task budget). */
@@ -46,8 +45,10 @@ export const DEFAULT_CONTEXT_MANAGEMENT_CONFIG: ContextManagementConfig = {
   notesTokens: 2_000,
 };
 
-function positiveInteger(value: string | undefined, fallback: number, name: string): number {
-  if (value === undefined || value.trim() === '') return fallback;
+const MIN_SUMMARY_TOKENS = 32;
+
+function positiveInteger(value: string | undefined, name: string): number | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
     throw new Error(`${name} must be a positive integer`);
@@ -55,15 +56,63 @@ function positiveInteger(value: string | undefined, fallback: number, name: stri
   return parsed;
 }
 
+function derivedDefaults(maxTokens: number): Omit<ContextManagementConfig, 'maxTokens'> {
+  return {
+    compactionTriggerTokens: Math.max(1, Math.floor(maxTokens * 0.75)),
+    recentTokens: Math.max(1, Math.floor(maxTokens * 0.25)),
+    summaryTokens: Math.max(MIN_SUMMARY_TOKENS, Math.floor(maxTokens / 24)),
+    toolOutputTokens: Math.max(1, Math.floor(maxTokens / 24)),
+    notesTokens: Math.max(1, Math.floor(maxTokens / 48)),
+  };
+}
+
 function resolveConfig(overrides: Partial<ContextManagementConfig> = {}): ContextManagementConfig {
+  const maxTokens = overrides.maxTokens ?? DEFAULT_CONTEXT_MANAGEMENT_CONFIG.maxTokens;
+  const derived = derivedDefaults(maxTokens);
   const merged: ContextManagementConfig = {
-    ...DEFAULT_CONTEXT_MANAGEMENT_CONFIG,
-    ...overrides,
+    maxTokens,
+    compactionTriggerTokens:
+      overrides.compactionTriggerTokens ?? Math.min(derived.compactionTriggerTokens, maxTokens),
+    recentTokens: overrides.recentTokens ?? derived.recentTokens,
+    summaryTokens:
+      overrides.summaryTokens ??
+      Math.min(derived.summaryTokens, Math.max(MIN_SUMMARY_TOKENS, maxTokens - 1)),
+    toolOutputTokens: overrides.toolOutputTokens ?? derived.toolOutputTokens,
+    notesTokens: overrides.notesTokens ?? derived.notesTokens,
   };
   for (const [name, value] of Object.entries(merged)) {
     if (!Number.isInteger(value) || value <= 0) {
       throw new Error(`Context management setting ${name} must be a positive integer`);
     }
+  }
+  if (merged.maxTokens < 128) {
+    throw new Error('Context management setting maxTokens must be at least 128 tokens');
+  }
+  if (merged.summaryTokens < MIN_SUMMARY_TOKENS) {
+    throw new Error(
+      `Context management setting summaryTokens must be at least ${MIN_SUMMARY_TOKENS} tokens to include the compaction marker`,
+    );
+  }
+  if (merged.compactionTriggerTokens > merged.maxTokens) {
+    throw new Error(
+      'Context management setting compactionTriggerTokens must be less than or equal to maxTokens',
+    );
+  }
+  if (merged.recentTokens >= merged.compactionTriggerTokens) {
+    throw new Error(
+      'Context management setting recentTokens must be less than compactionTriggerTokens',
+    );
+  }
+  if (merged.summaryTokens + merged.recentTokens >= merged.compactionTriggerTokens) {
+    throw new Error(
+      'Context management settings summaryTokens + recentTokens must be less than compactionTriggerTokens',
+    );
+  }
+  if (merged.toolOutputTokens > merged.maxTokens) {
+    throw new Error('Context management setting toolOutputTokens must not exceed maxTokens');
+  }
+  if (merged.notesTokens > merged.maxTokens) {
+    throw new Error('Context management setting notesTokens must not exceed maxTokens');
   }
   return merged;
 }
@@ -72,39 +121,37 @@ export function loadContextManagementConfig(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<ContextManagementConfig> = {},
 ): ContextManagementConfig {
-  return resolveConfig({
-    maxTokens: positiveInteger(
-      env.SPEC_LATHE_CONTEXT_MAX_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.maxTokens,
-      'SPEC_LATHE_CONTEXT_MAX_TOKENS',
-    ),
+  const envValues: Partial<ContextManagementConfig> = {
+    maxTokens: positiveInteger(env.SPEC_LATHE_CONTEXT_MAX_TOKENS, 'SPEC_LATHE_CONTEXT_MAX_TOKENS'),
     compactionTriggerTokens: positiveInteger(
       env.SPEC_LATHE_CONTEXT_TRIGGER_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.compactionTriggerTokens,
       'SPEC_LATHE_CONTEXT_TRIGGER_TOKENS',
     ),
     recentTokens: positiveInteger(
       env.SPEC_LATHE_CONTEXT_RECENT_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.recentTokens,
       'SPEC_LATHE_CONTEXT_RECENT_TOKENS',
     ),
     summaryTokens: positiveInteger(
       env.SPEC_LATHE_CONTEXT_SUMMARY_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.summaryTokens,
       'SPEC_LATHE_CONTEXT_SUMMARY_TOKENS',
     ),
     toolOutputTokens: positiveInteger(
       env.SPEC_LATHE_CONTEXT_TOOL_OUTPUT_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.toolOutputTokens,
       'SPEC_LATHE_CONTEXT_TOOL_OUTPUT_TOKENS',
     ),
     notesTokens: positiveInteger(
       env.SPEC_LATHE_CONTEXT_NOTES_TOKENS,
-      DEFAULT_CONTEXT_MANAGEMENT_CONFIG.notesTokens,
       'SPEC_LATHE_CONTEXT_NOTES_TOKENS',
     ),
-    ...overrides,
-  });
+  };
+  const merged: Partial<ContextManagementConfig> = {};
+  for (const key of Object.keys(envValues) as (keyof ContextManagementConfig)[]) {
+    const value = overrides[key] ?? envValues[key];
+    if (value !== undefined) {
+      (merged as Record<string, number>)[key] = value;
+    }
+  }
+  return resolveConfig(merged);
 }
 
 /**
@@ -197,6 +244,314 @@ function splitTextByTokenBudget(text: string, maxTokens: number): string[] {
   return chunks.filter((chunk) => chunk.length > 0);
 }
 
+function collectStringTargets(
+  value: unknown,
+  path: (string | number)[],
+  out: Array<{ path: (string | number)[]; value: string }>,
+): void {
+  if (typeof value === 'string') {
+    out.push({ path: [...path], value });
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => collectStringTargets(item, [...path, index], out));
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      collectStringTargets(child, [...path, key], out);
+    }
+  }
+}
+
+function setValueAtPath(root: unknown, path: (string | number)[], value: unknown): void {
+  if (path.length === 0) return;
+  let current: unknown = root;
+  for (let index = 0; index < path.length - 1; index += 1) {
+    const segment = path[index]!;
+    if (current === null || typeof current !== 'object') return;
+    current = (current as Record<string | number, unknown>)[segment];
+  }
+  const last = path.at(-1)!;
+  if (current !== null && typeof current === 'object') {
+    (current as Record<string | number, unknown>)[last] = value;
+  }
+}
+
+/**
+ * Serializes a JSON-compatible value and enforces the token budget on the
+ * final serialized JSON (including escaping and wrapper overhead). It keeps
+ * valid JSON by shrinking the largest string leaves first.
+ */
+export function serializeValueWithinTokenBudget(
+  value: unknown,
+  maxTokens: number,
+  marker = '...[truncated to fit context token budget]',
+): string {
+  const initial = JSON.stringify(value);
+  const maxChars = Math.max(1, maxTokens * CHARS_PER_TOKEN);
+  if (initial.length <= maxChars) return initial;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(initial) as unknown;
+  } catch {
+    return truncateToTokenBudget(initial, maxTokens);
+  }
+  for (let iteration = 0; iteration < 500; iteration += 1) {
+    const serialized = JSON.stringify(parsed);
+    if (serialized.length <= maxChars) return serialized;
+    const strings: Array<{ path: (string | number)[]; value: string }> = [];
+    collectStringTargets(parsed, [], strings);
+    strings.sort((left, right) => right.value.length - left.value.length);
+    const target = strings[0];
+    if (!target || target.value.length === 0) break;
+    const overflow = serialized.length - maxChars;
+    const withMarkerLength = Math.max(
+      0,
+      target.value.length - overflow - Math.min(marker.length, target.value.length),
+    );
+    const nextValue =
+      withMarkerLength > 0
+        ? `${target.value.slice(0, withMarkerLength).trimEnd()}${marker}`
+        : target.value.slice(0, Math.max(0, target.value.length - overflow));
+    if (nextValue.length >= target.value.length) {
+      if (target.value.length <= 1) {
+        setValueAtPath(parsed, target.path, '');
+      } else {
+        setValueAtPath(
+          parsed,
+          target.path,
+          target.value.slice(0, Math.max(0, target.value.length - Math.max(1, overflow))),
+        );
+      }
+    } else {
+      setValueAtPath(parsed, target.path, nextValue);
+    }
+  }
+  const finalSerialized = JSON.stringify(parsed);
+  return finalSerialized.length <= maxChars
+    ? finalSerialized
+    : truncateToTokenBudget(finalSerialized, maxTokens);
+}
+
+const TASK_COMPACTION_HEADER = '[Context compaction summary]';
+const PLANNER_COMPACTION_HEADER = '[Compacted planner conversation summary]';
+
+function compactionGuidance(recallEnabled: boolean): string {
+  return recallEnabled
+    ? 'Earlier messages were compacted; originals remain durably stored. Use context_recall for details.'
+    : 'Earlier messages were compacted; originals remain durably stored.';
+}
+
+function compactionWrapperText(scope: 'task' | 'planner', recallEnabled: boolean): string {
+  const header = scope === 'task' ? TASK_COMPACTION_HEADER : PLANNER_COMPACTION_HEADER;
+  return `${header}\n${compactionGuidance(recallEnabled)}`;
+}
+
+function formatCompactionSummaryContent(
+  scope: 'task' | 'planner',
+  summary: string,
+  budgetTokens: number,
+  recallEnabled: boolean,
+): string {
+  const contentBudget = Math.max(0, budgetTokens - MESSAGE_OVERHEAD_TOKENS);
+  return truncateToTokenBudget(
+    `${compactionWrapperText(scope, recallEnabled)}\n\n${summary}`,
+    contentBudget,
+  );
+}
+
+function buildCompactionSummaryMessage(
+  scope: 'task' | 'planner',
+  summary: string,
+  budgetTokens: number,
+  recallEnabled: boolean,
+): InferenceMessage {
+  return {
+    role: 'user',
+    content: formatCompactionSummaryContent(scope, summary, budgetTokens, recallEnabled),
+  };
+}
+
+function summaryTextBudget(
+  scope: 'task' | 'planner',
+  messageBudgetTokens: number,
+  recallEnabled: boolean,
+): number {
+  const wrapperTokens =
+    estimateTextTokens(compactionWrapperText(scope, recallEnabled)) + MESSAGE_OVERHEAD_TOKENS;
+  return Math.max(1, messageBudgetTokens - wrapperTokens);
+}
+
+function isCompactionSummaryMessage(message: InferenceMessage): boolean {
+  const content = message.content ?? '';
+  return (
+    content.startsWith(TASK_COMPACTION_HEADER) || content.startsWith(PLANNER_COMPACTION_HEADER)
+  );
+}
+
+function isMaterialReduction(before: number, after: number): boolean {
+  const minimumReduction = Math.max(8, Math.floor(before * 0.05));
+  return after <= before - minimumReduction;
+}
+
+function cloneInferenceMessage(message: InferenceMessage): InferenceMessage {
+  return {
+    ...message,
+    toolCalls: message.toolCalls ? message.toolCalls.map((call) => ({ ...call })) : undefined,
+  };
+}
+
+function nonContentTokens(message: InferenceMessage): number {
+  return estimateMessageTokens(message) - estimateTextTokens(message.content);
+}
+
+function trimMessageContentToTokens(
+  message: InferenceMessage,
+  targetTotalTokens: number,
+): InferenceMessage {
+  const content = message.content ?? '';
+  if (contentTokens(message) === 0) return message;
+  const contentBudget = Math.max(0, targetTotalTokens - nonContentTokens(message));
+  const nextContent = contentBudget > 0 ? truncateToTokenBudget(content, contentBudget) : '';
+  return { ...message, content: nextContent };
+}
+
+function contentTokens(message: InferenceMessage): number {
+  return estimateTextTokens(message.content);
+}
+
+interface BudgetEntry {
+  message: InferenceMessage;
+  sourceId: number | null;
+}
+
+/**
+ * Hard request-budget fallback: deterministically trims message content and,
+ * if necessary, drops the oldest non-pinned message groups so the final
+ * request fits the configured maximum token budget.
+ */
+function enforceEntriesToBudget(
+  entries: readonly BudgetEntry[],
+  tools: readonly InferenceFunctionTool[],
+  maxTokens: number,
+  pinnedCount: number,
+): { entries: BudgetEntry[]; trimmed: boolean; trimmedSourceIds: number[] } {
+  const working: BudgetEntry[] = entries.map((entry) => ({
+    sourceId: entry.sourceId,
+    message: cloneInferenceMessage(entry.message),
+  }));
+  const toolsTokens = estimateToolsTokens(tools);
+  const targetMessageTokens = Math.max(MESSAGE_OVERHEAD_TOKENS, maxTokens - toolsTokens);
+  const totalTokens = () => estimateMessagesTokens(working.map((entry) => entry.message));
+  const trimmedSourceIds = new Set<number>();
+  let trimmed = false;
+  const attemptedContent = new Set<number>();
+
+  while (totalTokens() > targetMessageTokens && attemptedContent.size < working.length) {
+    const candidates = working
+      .map((entry, index) => ({
+        index,
+        tokens: contentTokens(entry.message),
+      }))
+      .filter((entry) => entry.tokens > 0 && !attemptedContent.has(entry.index));
+    if (candidates.length === 0) break;
+    const nonPinned = candidates.filter((entry) => entry.index >= pinnedCount);
+    const pool = nonPinned.length > 0 ? nonPinned : candidates;
+    pool.sort((left, right) => right.tokens - left.tokens);
+    const choice = pool[0]!;
+    const overflow = totalTokens() - targetMessageTokens;
+    const currentMessageTokens = estimateMessageTokens(working[choice.index]!.message);
+    const target = Math.max(MESSAGE_OVERHEAD_TOKENS, currentMessageTokens - overflow);
+    const nextMessage = trimMessageContentToTokens(working[choice.index]!.message, target);
+    const nextTokens = estimateMessageTokens(nextMessage);
+    if (nextTokens < currentMessageTokens) {
+      working[choice.index] = {
+        sourceId: working[choice.index]!.sourceId,
+        message: nextMessage,
+      };
+      trimmed = true;
+      const sourceId = working[choice.index]!.sourceId;
+      if (sourceId !== null) trimmedSourceIds.add(sourceId);
+    } else {
+      attemptedContent.add(choice.index);
+    }
+  }
+
+  while (totalTokens() > targetMessageTokens) {
+    const compactable = working.slice(pinnedCount);
+    if (compactable.length <= 1) break;
+    const groups = groupMessagesForCompaction(
+      compactable.map((entry) => ({ message: entry.message, sourceId: entry.sourceId })),
+    );
+    if (groups.length <= 1) break;
+    const oldest = groups[0]!;
+    const removeCount = oldest.messages.length;
+    if (removeCount <= 0 || removeCount >= working.length - pinnedCount) break;
+    const removed = working.splice(pinnedCount, removeCount);
+    trimmed = true;
+    for (const entry of removed) {
+      if (entry.sourceId !== null) trimmedSourceIds.add(entry.sourceId);
+    }
+  }
+
+  return { entries: working, trimmed, trimmedSourceIds: [...trimmedSourceIds] };
+}
+
+function trimGroupContentToBudget(
+  group: MessageGroup,
+  maxTokens: number,
+): { group: MessageGroup; trimmedSourceIds: number[] } {
+  if (group.tokens <= maxTokens) return { group, trimmedSourceIds: [] };
+  const entries: BudgetEntry[] = group.messages.map((message, index) => ({
+    message,
+    sourceId: group.sourceIds[index] ?? null,
+  }));
+  const enforced = enforceEntriesToBudget(entries, [], maxTokens, entries.length);
+  const messages = enforced.entries.map((entry) => entry.message);
+  return {
+    group: {
+      messages,
+      sourceIds: enforced.entries.map((entry) => entry.sourceId),
+      tokens: estimateMessagesTokens(messages),
+    },
+    trimmedSourceIds: enforced.trimmedSourceIds,
+  };
+}
+
+function fitPlannerMessagesToBudget(
+  messages: PlannerMessage[],
+  budgetTokens: number,
+): PlannerMessage[] {
+  if (budgetTokens <= 0) return [];
+  if (estimateMessagesTokens(messages.map(toInferenceMessage)) <= budgetTokens) return messages;
+  const kept: PlannerMessage[] = [];
+  let used = 0;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    const tokens = estimateMessageTokens(toInferenceMessage(message));
+    if (kept.length === 0) {
+      if (tokens <= budgetTokens) {
+        kept.unshift(message);
+        used += tokens;
+      } else {
+        const contentBudget = Math.max(0, budgetTokens - MESSAGE_OVERHEAD_TOKENS);
+        const trimmed: PlannerMessage = {
+          ...message,
+          content: truncateToTokenBudget(message.content, contentBudget),
+        };
+        kept.unshift(trimmed);
+        used = estimateMessageTokens(toInferenceMessage(trimmed));
+      }
+      continue;
+    }
+    if (used + tokens > budgetTokens) break;
+    kept.unshift(message);
+    used += tokens;
+  }
+  return kept;
+}
+
 export const contextNoteArgumentsSchema = z
   .object({
     key: z.string().trim().min(1).max(200),
@@ -244,7 +599,7 @@ export const contextRecallToolDefinition: InferenceFunctionTool = {
   function: {
     name: 'context_recall',
     description:
-      'Retrieve relevant persistent working notes and earlier conversation messages, tool calls, agent messages, evidence, and compaction summaries from this run. Original history remains durable after compaction.',
+      'Retrieve relevant persistent working notes and earlier conversation messages, tool calls, agent messages, evidence, and compaction summaries available to your agent scope. Original history remains durable after compaction.',
     parameters: {
       type: 'object',
       properties: {
@@ -302,6 +657,7 @@ export interface PlannerContextInput {
   history: PlannerMessage[];
   fixedTokens: number;
   historyBudgetTokens: number;
+  contextRecallEnabled?: boolean;
 }
 
 export interface PlannerContextResult {
@@ -312,6 +668,24 @@ export interface PlannerContextResult {
   compaction: ContextCompactionRecord | null;
   tokensBefore: number;
   tokensAfter: number;
+}
+
+export interface PlannerRequestCompactionInput {
+  runId: string;
+  agentId: string;
+  purpose: 'planner_chat' | 'planner_plan';
+  messages: InferenceMessage[];
+  pinnedCount: number;
+  tools: InferenceFunctionTool[];
+  contextRecallEnabled?: boolean;
+}
+
+export interface PlannerRequestCompactionResult {
+  messages: InferenceMessage[];
+  compacted: boolean;
+  compaction: ContextCompactionRecord | null;
+  usage: TaskUsage;
+  trimmed: boolean;
 }
 
 interface CompactionMessage {
@@ -360,12 +734,30 @@ function groupMessagesForCompaction(input: CompactionMessage[]): MessageGroup[] 
 function selectTrailingGroups(
   groups: MessageGroup[],
   recentTokens: number,
-): { tail: MessageGroup[]; compacted: MessageGroup[] } {
-  if (groups.length <= 1) return { tail: groups, compacted: [] };
+): {
+  tail: MessageGroup[];
+  compacted: MessageGroup[];
+  tailTrimmed: boolean;
+  tailTrimmedSourceIds: number[];
+} {
+  if (groups.length <= 1) {
+    return { tail: groups, compacted: [], tailTrimmed: false, tailTrimmedSourceIds: [] };
+  }
+  const normalized = [...groups];
+  const lastIndex = normalized.length - 1;
+  const last = normalized[lastIndex]!;
+  let tailTrimmed = false;
+  let tailTrimmedSourceIds: number[] = [];
+  if (last.tokens > recentTokens) {
+    const trimmed = trimGroupContentToBudget(last, recentTokens);
+    tailTrimmed = trimmed.group.tokens < last.tokens;
+    tailTrimmedSourceIds = trimmed.trimmedSourceIds;
+    normalized[lastIndex] = trimmed.group;
+  }
   const tail: MessageGroup[] = [];
   let tokens = 0;
-  for (let index = groups.length - 1; index >= 0; index -= 1) {
-    const group = groups[index]!;
+  for (let index = normalized.length - 1; index >= 0; index -= 1) {
+    const group = normalized[index]!;
     if (tail.length === 0) {
       tail.unshift(group);
       tokens += group.tokens;
@@ -380,7 +772,9 @@ function selectTrailingGroups(
   }
   return {
     tail,
-    compacted: groups.slice(0, groups.length - tail.length),
+    compacted: normalized.slice(0, normalized.length - tail.length),
+    tailTrimmed,
+    tailTrimmedSourceIds,
   };
 }
 
@@ -412,24 +806,6 @@ function formatTranscriptForSummary(messages: InferenceMessage[]): string {
     .map(formatMessageForSummary)
     .filter((line) => line.trim().length > 0)
     .join('\n\n');
-}
-
-function formatTaskCompactionMessage(summary: string): string {
-  return [
-    '[Context compaction summary]',
-    'Earlier messages in this task were compacted to fit the context window. The original messages, tool calls, and results remain durably stored and can be retrieved with context_recall.',
-    '',
-    summary,
-  ].join('\n');
-}
-
-function formatPlannerCompactionMessage(summary: string): string {
-  return [
-    '[Compacted planner conversation summary]',
-    'Earlier planner messages were compacted to fit the context window. The original messages remain durably stored and can be retrieved with context_recall.',
-    '',
-    summary,
-  ].join('\n');
 }
 
 function extractThroughMessageId(compaction: ContextCompactionRecord | null): number {
@@ -530,27 +906,33 @@ export class ContextManager {
     const notes = this.store
       .listWorkingNotes(runId, { agentId })
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.id - left.id);
-    if (notes.length === 0) return 'Persistent working notes: (none yet)';
+    if (notes.length === 0) {
+      return truncateToTokenBudget(
+        'Persistent working notes: (none yet)',
+        this.resolvedConfig.notesTokens,
+      );
+    }
     const lines = [
       'Persistent working notes (durable across turns, tasks, and context compaction):',
     ];
-    let remaining = this.resolvedConfig.notesTokens;
+    const omissionLine = '- ...additional notes omitted to fit the context budget';
+    let remaining = this.resolvedConfig.notesTokens - estimateTextTokens(lines[0]!);
     for (const note of notes) {
       const tagPart = note.tags.length > 0 ? ` [${note.tags.join(', ')}]` : '';
       const line = `- ${note.key}${tagPart}: ${note.content}`;
       const lineTokens = estimateTextTokens(line);
       if (lineTokens > remaining) {
-        if (lines.length === 1) {
+        if (estimateTextTokens(omissionLine) <= remaining) {
+          lines.push(omissionLine);
+        } else if (lines.length === 1 && remaining > 0) {
           lines.push(truncateToTokenBudget(line, remaining));
-        } else {
-          lines.push('- ...additional notes omitted to fit the context budget');
         }
         break;
       }
       lines.push(line);
       remaining -= lineTokens;
     }
-    return lines.join('\n');
+    return truncateToTokenBudget(lines.join('\n'), this.resolvedConfig.notesTokens);
   }
 
   executeContextNoteTool(input: {
@@ -599,6 +981,7 @@ export class ContextManager {
     runId: string;
     agentId: string;
     includePlannerMessages?: boolean;
+    runWide?: boolean;
     arguments: unknown;
   }): ContextToolOutcome {
     const parsed = contextRecallArgumentsSchema.safeParse(input.arguments ?? {});
@@ -615,6 +998,7 @@ export class ContextManager {
       scope: parsed.data.scope,
       limit: parsed.data.limit,
       includePlannerMessages: input.includePlannerMessages ?? false,
+      runWide: input.runWide ?? false,
     });
     this.store.appendEvent({
       runId: input.runId,
@@ -637,6 +1021,7 @@ export class ContextManager {
     scope?: 'notes' | 'history' | 'all';
     limit?: number;
     includePlannerMessages?: boolean;
+    runWide?: boolean;
   }): {
     query: string | null;
     scope: 'notes' | 'history' | 'all';
@@ -660,7 +1045,8 @@ export class ContextManager {
     const limit = Math.min(Math.max(input.limit ?? 10, 1), 25);
     const terms = tokenizeQuery(input.query);
     const query = input.query?.trim() ? input.query.trim() : null;
-    const filter: RunHistoryFilter = { agentId: input.agentId };
+    const runWide = input.runWide ?? false;
+    const filter: RunHistoryFilter = runWide ? {} : { agentId: input.agentId };
 
     const noteMatches =
       scope === 'history'
@@ -692,8 +1078,27 @@ export class ContextManager {
     }> = [];
 
     if (scope !== 'notes') {
+      const plannerMessageKeys = new Set<string>();
+      if (input.includePlannerMessages) {
+        for (const message of this.store.listPlannerMessages(input.runId)) {
+          plannerMessageKeys.add(`${message.role}:${message.content}`);
+        }
+      }
       for (const message of this.store.listConversationMessages(input.runId, filter)) {
         if (message.role === 'system' || message.role === 'developer' || message.role === 'tool') {
+          continue;
+        }
+        // Planner conversation messages duplicate planner_messages (and
+        // compaction summaries duplicate compaction records) when the planner
+        // is searching its own history; skip only the duplicates so
+        // intermediate planner prose remains searchable.
+        if (
+          input.includePlannerMessages &&
+          message.agentId === input.agentId &&
+          (((message.role === 'user' || message.role === 'assistant') &&
+            plannerMessageKeys.has(`${message.role}:${message.content ?? ''}`)) ||
+            isCompactionSummaryMessage({ role: 'user', content: message.content }))
+        ) {
           continue;
         }
         const text = message.content ?? '';
@@ -738,14 +1143,14 @@ export class ContextManager {
       }
       const tasks = this.store
         .listRunTasks(input.runId)
-        .filter((task) => task.assignedAgentId === input.agentId);
+        .filter((task) => runWide || task.assignedAgentId === input.agentId);
       for (const task of tasks) {
         for (const evidence of this.store.listTaskEvidence(task.id)) {
           const text = `${evidence.kind}: ${evidence.summary ?? ''}\n${JSON.stringify(evidence.payload)}`;
           historyCandidates.push({
             kind: 'evidence',
             id: evidence.id,
-            agentId: input.agentId,
+            agentId: runWide ? (task.assignedAgentId ?? null) : input.agentId,
             taskId: task.id,
             createdAt: evidence.createdAt,
             text,
@@ -832,8 +1237,9 @@ export class ContextManager {
   }
 
   async maybeCompactTaskContext(input: TaskCompactionInput): Promise<TaskCompactionResult> {
+    const config = this.resolvedConfig;
     const tokensBefore = estimateRequestTokens(input.messages, input.tools);
-    if (tokensBefore <= this.resolvedConfig.compactionTriggerTokens) {
+    if (tokensBefore <= config.compactionTriggerTokens) {
       return {
         messages: input.messages,
         messageIds: input.messageIds,
@@ -852,127 +1258,249 @@ export class ContextManager {
     ) {
       pinnedCount += 1;
     }
-    const pinned = input.messages.slice(0, pinnedCount);
-    const pinnedIds = input.messageIds.slice(0, pinnedCount);
-    const compactable: CompactionMessage[] = input.messages
+    const pinnedEntries: BudgetEntry[] = input.messages
+      .slice(0, pinnedCount)
+      .map((message, index) => ({
+        message,
+        sourceId: input.messageIds[index] ?? null,
+      }));
+    const compactableEntries: BudgetEntry[] = input.messages
       .slice(pinnedCount)
       .map((message, index) => ({
         message,
         sourceId: input.messageIds[pinnedCount + index] ?? null,
       }));
-    const groups = groupMessagesForCompaction(compactable);
-    const { tail, compacted } = selectTrailingGroups(groups, this.resolvedConfig.recentTokens);
-    if (compacted.length === 0) {
+    const groups = groupMessagesForCompaction(compactableEntries);
+    const selection = selectTrailingGroups(groups, config.recentTokens);
+    const recallEnabled = input.tools.some((tool) => tool.function.name === 'context_recall');
+    const compactedMessages = selection.compacted.flatMap((group) => group.messages);
+    const compactedSourceIds = selection.compacted
+      .flatMap((group) => group.sourceIds)
+      .filter((id): id is number => typeof id === 'number');
+    const tailEntries: BudgetEntry[] = selection.tail.flatMap((group) =>
+      group.messages.map((message, index) => ({
+        message,
+        sourceId: group.sourceIds[index] ?? null,
+      })),
+    );
+    const tailMessages = tailEntries.map((entry) => entry.message);
+    const compactedOnlySummaries =
+      selection.compacted.length > 0 &&
+      selection.compacted.every((group) => group.messages.every(isCompactionSummaryMessage));
+    const minimumUsefulReduction =
+      MESSAGE_OVERHEAD_TOKENS +
+      estimateTextTokens(compactionWrapperText('task', recallEnabled)) +
+      8;
+    let summaryMessage: InferenceMessage | null = null;
+    let modelSummary: string | null = null;
+    let summaryRecordId: number | null = null;
+    let usage = emptyTaskUsage();
+    let acceptedModelCompaction = false;
+    let workingEntries: BudgetEntry[];
+
+    const compactedTokens = estimateMessagesTokens(compactedMessages);
+    const tailTokens = estimateMessagesTokens(tailMessages);
+    const potentialMaterialReduction =
+      compactedTokens >
+      config.summaryTokens + Math.max(8, Math.floor((compactedTokens + tailTokens) * 0.05));
+    if (
+      selection.compacted.length > 0 &&
+      !compactedOnlySummaries &&
+      compactedTokens > minimumUsefulReduction &&
+      potentialMaterialReduction
+    ) {
+      const summarized = await this.summarizeMessages({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        purpose: 'task',
+        messages: compactedMessages,
+        scope: 'task',
+        recallEnabled,
+        messageBudgetTokens: config.summaryTokens,
+      });
+      usage = summarized.usage;
+      const candidateSummaryMessage = buildCompactionSummaryMessage(
+        'task',
+        summarized.summary,
+        config.summaryTokens,
+        recallEnabled,
+      );
+      const nonPinnedBefore = estimateMessagesTokens(input.messages.slice(pinnedCount));
+      const nonPinnedAfter = estimateMessagesTokens([candidateSummaryMessage, ...tailMessages]);
+      if (isMaterialReduction(nonPinnedBefore, nonPinnedAfter)) {
+        acceptedModelCompaction = true;
+        summaryMessage = candidateSummaryMessage;
+        modelSummary = summarized.summary;
+        const summaryRecord = this.store.appendConversationMessage({
+          runId: input.runId,
+          agentId: input.agentId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          sessionId: input.sessionId,
+          role: 'user',
+          content: candidateSummaryMessage.content,
+        });
+        summaryRecordId = summaryRecord.id;
+        workingEntries = [
+          ...pinnedEntries,
+          { message: candidateSummaryMessage, sourceId: summaryRecordId },
+          ...tailEntries,
+        ];
+      } else {
+        workingEntries = [
+          ...pinnedEntries,
+          ...compactableEntries.slice(0, compactableEntries.length - tailEntries.length),
+          ...tailEntries,
+        ];
+      }
+    } else {
+      workingEntries = [
+        ...pinnedEntries,
+        ...compactableEntries.slice(0, compactableEntries.length - tailEntries.length),
+        ...tailEntries,
+      ];
+    }
+
+    const enforced = enforceEntriesToBudget(
+      workingEntries,
+      input.tools,
+      config.maxTokens,
+      pinnedCount,
+    );
+    const budgetTrimmed = enforced.trimmed;
+    const finalEntries = enforced.entries;
+    const finalMessages = finalEntries.map((entry) => entry.message);
+    const finalMessageIds = finalEntries.map((entry) => entry.sourceId);
+    const tokensAfter = estimateRequestTokens(finalMessages, input.tools);
+    const modified = acceptedModelCompaction || selection.tailTrimmed || budgetTrimmed;
+    if (!modified) {
       return {
         messages: input.messages,
         messageIds: input.messageIds,
         compacted: false,
         compaction: null,
         summaryMessage: null,
-        usage: emptyTaskUsage(),
+        usage,
       };
     }
 
-    const compactedMessages = compacted.flatMap((group) => group.messages);
-    const compactedSourceIds = compacted
-      .flatMap((group) => group.sourceIds)
-      .filter((id): id is number => typeof id === 'number');
-    const summarized = await this.summarizeMessages({
-      runId: input.runId,
-      agentId: input.agentId,
-      taskId: input.taskId,
-      attemptId: input.attemptId,
-      purpose: 'task',
-      messages: compactedMessages,
-    });
-    const summary = summarized.summary;
-    const summaryMessage: InferenceMessage = {
-      role: 'user',
-      content: formatTaskCompactionMessage(summary),
-    };
-    const summaryRecord = this.store.appendConversationMessage({
-      runId: input.runId,
-      agentId: input.agentId,
-      taskId: input.taskId,
-      attemptId: input.attemptId,
-      sessionId: input.sessionId,
-      role: 'user',
-      content: summaryMessage.content,
-    });
-    const newMessages = [...pinned, summaryMessage, ...tail.flatMap((group) => group.messages)];
-    const newMessageIds = [
-      ...pinnedIds,
-      summaryRecord.id,
-      ...tail.flatMap((group) => group.sourceIds),
-    ];
-    const tokensAfter = estimateRequestTokens(newMessages, input.tools);
-    const compaction = this.store.appendContextCompaction({
-      runId: input.runId,
-      agentId: input.agentId,
-      taskId: input.taskId,
-      attemptId: input.attemptId,
-      sessionId: input.sessionId,
-      scope: 'task',
-      summary,
-      compactedMessageCount: compactedMessages.length,
-      sourceMessageIds: compactedSourceIds,
-      tokenCountBefore: tokensBefore,
-      tokenCountAfter: tokensAfter,
-      metadata: {
-        purpose: 'task',
-        pinnedMessages: pinned.length,
-        retainedMessages: tail.flatMap((group) => group.messages).length,
-      },
-    });
-    this.store.appendEvent({
-      runId: input.runId,
-      type: 'context.compacted',
-      agentId: input.agentId,
-      taskId: input.taskId,
-      payload: {
-        compactionId: compaction.id,
-        scope: 'task',
+    const acceptedSummaryMessage = summaryRecordId
+      ? (finalEntries.find((entry) => entry.sourceId === summaryRecordId)?.message ?? null)
+      : null;
+    let compaction: ContextCompactionRecord | null = null;
+    if (tokensAfter < tokensBefore) {
+      const trimSourceIds = [
+        ...enforced.trimmedSourceIds,
+        ...(selection.tailTrimmed ? selection.tailTrimmedSourceIds : []),
+      ];
+      const sourceMessageIds = acceptedModelCompaction
+        ? [...new Set([...compactedSourceIds, ...trimSourceIds])]
+        : [...new Set(trimSourceIds)];
+      const summaryForRecord =
+        modelSummary ??
+        'Context was deterministically trimmed to fit the configured maximum context budget.';
+      compaction = this.store.appendContextCompaction({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: input.taskId,
         attemptId: input.attemptId,
-        compactedMessages: compactedMessages.length,
-        retainedMessages: tail.flatMap((group) => group.messages).length,
-        tokensBefore,
-        tokensAfter,
-      },
-    });
+        sessionId: input.sessionId,
+        scope: 'task',
+        summary: summaryForRecord,
+        compactedMessageCount: acceptedModelCompaction
+          ? compactedMessages.length
+          : sourceMessageIds.length,
+        sourceMessageIds,
+        tokenCountBefore: tokensBefore,
+        tokenCountAfter: tokensAfter,
+        metadata: {
+          purpose: 'task',
+          kind: acceptedModelCompaction ? 'summary' : 'budget_trim',
+          pinnedMessages: pinnedCount,
+          retainedMessages: finalEntries.length - pinnedCount,
+          budgetTrimmed,
+        },
+      });
+      this.store.appendEvent({
+        runId: input.runId,
+        type: 'context.compacted',
+        agentId: input.agentId,
+        taskId: input.taskId,
+        payload: {
+          compactionId: compaction.id,
+          scope: 'task',
+          kind: acceptedModelCompaction ? 'summary' : 'budget_trim',
+          attemptId: input.attemptId,
+          compactedMessages: compaction.compactedMessageCount,
+          retainedMessages: finalEntries.length - pinnedCount,
+          tokensBefore,
+          tokensAfter,
+        },
+      });
+    }
     return {
-      messages: newMessages,
-      messageIds: newMessageIds,
+      messages: finalMessages,
+      messageIds: finalMessageIds,
       compacted: true,
       compaction,
-      summaryMessage,
-      usage: summarized.usage,
+      summaryMessage: acceptedModelCompaction ? acceptedSummaryMessage : null,
+      usage,
     };
   }
 
   async preparePlannerContext(input: PlannerContextInput): Promise<PlannerContextResult> {
-    const latest = this.store.getLatestContextCompaction(input.runId, 'planner');
+    const config = this.resolvedConfig;
+    const recallEnabled = input.contextRecallEnabled ?? false;
+    const historyBudget = Math.max(
+      0,
+      Math.min(input.historyBudgetTokens, config.maxTokens - input.fixedTokens),
+    );
+    const plannerCompactions = this.store
+      .listContextCompactions(input.runId, { agentId: input.agentId })
+      .filter(
+        (compaction) =>
+          compaction.scope === 'planner' &&
+          (compaction.metadata.kind === 'planner_history' ||
+            typeof compaction.metadata.throughMessageId === 'number'),
+      );
+    const latest = plannerCompactions.at(-1) ?? null;
     const priorSummary = latest?.summary ?? null;
     const throughId = extractThroughMessageId(latest);
     const uncovered = input.history.filter((message) => message.id > throughId);
-    const priorSummaryMessage: InferenceMessage | null = priorSummary
-      ? { role: 'user', content: formatPlannerCompactionMessage(priorSummary) }
-      : null;
+    const summaryBudget = Math.min(
+      config.summaryTokens,
+      Math.max(0, Math.floor(historyBudget * 0.4)),
+    );
+    const recentBudget = Math.min(config.recentTokens, Math.max(0, historyBudget - summaryBudget));
+    const priorSummaryDisplay =
+      priorSummary && summaryBudget >= 8
+        ? truncateToTokenBudget(
+            priorSummary,
+            summaryTextBudget('planner', summaryBudget, recallEnabled),
+          )
+        : null;
+    const priorSummaryMessage: InferenceMessage | null =
+      priorSummaryDisplay && summaryBudget >= 8
+        ? buildCompactionSummaryMessage(
+            'planner',
+            priorSummaryDisplay,
+            summaryBudget,
+            recallEnabled,
+          )
+        : null;
     const summaryTokens = priorSummaryMessage ? estimateMessageTokens(priorSummaryMessage) : 0;
     const uncoveredMessages = uncovered.map(toInferenceMessage);
     const uncoveredTokens = estimateMessagesTokens(uncoveredMessages);
     const tokensBefore = input.fixedTokens + summaryTokens + uncoveredTokens;
     const historyInputTokens = summaryTokens + uncoveredTokens;
     const needsCompaction =
-      tokensBefore > this.resolvedConfig.compactionTriggerTokens ||
-      historyInputTokens > input.historyBudgetTokens;
-    const recentBudget = Math.max(
-      1,
-      Math.min(this.resolvedConfig.recentTokens, Math.floor(input.historyBudgetTokens / 2)),
-    );
+      tokensBefore > config.compactionTriggerTokens || historyInputTokens > historyBudget;
 
     if (!needsCompaction) {
       return {
-        summary: priorSummary,
+        summary: priorSummaryDisplay,
         summaryMessage: priorSummaryMessage,
         recentPlannerMessages: uncovered,
         compacted: false,
@@ -982,7 +1510,7 @@ export class ContextManager {
       };
     }
 
-    const { tail, compacted } = selectTrailingGroups(
+    const selection = selectTrailingGroups(
       groupMessagesForCompaction(
         uncovered.map((message) => ({
           message: toInferenceMessage(message),
@@ -991,97 +1519,337 @@ export class ContextManager {
       ),
       recentBudget,
     );
-    if (compacted.length === 0) {
-      return {
-        summary: priorSummary,
-        summaryMessage: priorSummaryMessage,
-        recentPlannerMessages: uncovered,
-        compacted: false,
-        compaction: null,
-        tokensBefore,
-        tokensAfter: tokensBefore,
-      };
-    }
+    const tailPlannerMessages = (groups: MessageGroup[]): PlannerMessage[] =>
+      groups.flatMap((group) =>
+        group.messages.map((message, index) => {
+          const sourceId = group.sourceIds[index];
+          const original = input.history.find((candidate) => candidate.id === sourceId);
+          if (!original) {
+            return {
+              id: sourceId ?? 0,
+              runId: input.runId,
+              role: message.role === 'assistant' ? 'assistant' : 'user',
+              content: message.content ?? '',
+              createdAt: new Date(0).toISOString(),
+            };
+          }
+          return {
+            ...original,
+            content: message.content ?? original.content,
+          };
+        }),
+      );
 
-    const compactedPlannerMessages = compacted.map((group) => group.messages[0]!);
-    // Preserve original planner roles when summarizing (no tool messages exist here).
-    const compactedSourceIds = compacted
+    const compactedMessages = selection.compacted.flatMap((group) => group.messages);
+    const compactedSourceIds = selection.compacted
       .flatMap((group) => group.sourceIds)
       .filter((id): id is number => typeof id === 'number');
-    const compactedOrderedMessages = compactedSourceIds
-      .map((id) => input.history.find((message) => message.id === id))
-      .filter((message): message is PlannerMessage => message !== undefined)
-      .map(toInferenceMessage);
-    const summarized = await this.summarizeMessages({
-      runId: input.runId,
-      agentId: input.agentId,
-      taskId: null,
-      attemptId: null,
-      purpose: input.purpose,
-      priorSummary,
-      messages:
-        compactedOrderedMessages.length > 0 ? compactedOrderedMessages : compactedPlannerMessages,
-    });
-    const summary = summarized.summary;
-    const summaryMessage: InferenceMessage = {
-      role: 'user',
-      content: formatPlannerCompactionMessage(summary),
-    };
-    const throughMessageId = compactedSourceIds.at(-1) ?? throughId;
-    const tailPlannerMessages = tail
-      .flatMap((group) => group.sourceIds)
-      .filter((id): id is number => typeof id === 'number')
-      .map((id) => input.history.find((message) => message.id === id))
-      .filter((message): message is PlannerMessage => message !== undefined);
+    const compactedOnlySummaries =
+      selection.compacted.length > 0 &&
+      selection.compacted.every((group) => group.messages.every(isCompactionSummaryMessage));
+    const compactedTokens = estimateMessagesTokens(compactedMessages);
+    const minimumUsefulReduction =
+      MESSAGE_OVERHEAD_TOKENS +
+      estimateTextTokens(compactionWrapperText('planner', recallEnabled)) +
+      8;
+    const tailMessages = tailPlannerMessages(selection.tail);
+
+    const potentialMaterialReduction =
+      summaryTokens + compactedTokens >
+      summaryBudget + Math.max(8, Math.floor(historyInputTokens * 0.05));
+    if (
+      selection.compacted.length > 0 &&
+      !compactedOnlySummaries &&
+      compactedTokens > minimumUsefulReduction &&
+      potentialMaterialReduction &&
+      summaryBudget >= 8
+    ) {
+      const summarized = await this.summarizeMessages({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: null,
+        attemptId: null,
+        purpose: input.purpose,
+        priorSummary,
+        messages: compactedMessages,
+        scope: 'planner',
+        recallEnabled,
+        messageBudgetTokens: summaryBudget,
+      });
+      const candidateSummaryMessage = buildCompactionSummaryMessage(
+        'planner',
+        summarized.summary,
+        summaryBudget,
+        recallEnabled,
+      );
+      const historyAfter =
+        estimateMessageTokens(candidateSummaryMessage) +
+        estimateMessagesTokens(tailMessages.map(toInferenceMessage));
+      if (isMaterialReduction(historyInputTokens, historyAfter)) {
+        const summarizedText = truncateToTokenBudget(
+          summarized.summary,
+          summaryTextBudget('planner', summaryBudget, recallEnabled),
+        );
+        const acceptedSummaryMessage = buildCompactionSummaryMessage(
+          'planner',
+          summarizedText,
+          summaryBudget,
+          recallEnabled,
+        );
+        const availableForRecent = Math.max(
+          0,
+          historyBudget - estimateMessageTokens(acceptedSummaryMessage),
+        );
+        const fittedTail = fitPlannerMessagesToBudget(
+          tailPlannerMessages(selection.tail),
+          availableForRecent,
+        );
+        const tokensAfter =
+          input.fixedTokens +
+          estimateMessageTokens(acceptedSummaryMessage) +
+          estimateMessagesTokens(fittedTail.map(toInferenceMessage));
+        const throughMessageId = compactedSourceIds.at(-1) ?? throughId;
+        const compaction = this.store.appendContextCompaction({
+          runId: input.runId,
+          agentId: input.agentId,
+          scope: 'planner',
+          summary: summarizedText,
+          compactedMessageCount: compactedSourceIds.length,
+          sourceMessageIds: compactedSourceIds,
+          tokenCountBefore: tokensBefore,
+          tokenCountAfter: tokensAfter,
+          metadata: {
+            purpose: input.purpose,
+            kind: 'planner_history',
+            throughMessageId,
+            previousCompactionId: latest?.id ?? null,
+            retainedMessages: fittedTail.length,
+          },
+        });
+        this.store.appendConversationMessage({
+          runId: input.runId,
+          agentId: input.agentId,
+          role: 'user',
+          content: acceptedSummaryMessage.content,
+        });
+        this.store.appendEvent({
+          runId: input.runId,
+          type: 'context.compacted',
+          agentId: input.agentId,
+          payload: {
+            compactionId: compaction.id,
+            scope: 'planner',
+            kind: 'summary',
+            purpose: input.purpose,
+            compactedMessages: compactedSourceIds.length,
+            retainedMessages: fittedTail.length,
+            throughMessageId,
+            tokensBefore,
+            tokensAfter,
+          },
+        });
+        return {
+          summary: summarizedText,
+          summaryMessage: acceptedSummaryMessage,
+          recentPlannerMessages: fittedTail,
+          compacted: true,
+          compaction,
+          tokensBefore,
+          tokensAfter,
+        };
+      }
+    }
+
+    const fittedRecent = fitPlannerMessagesToBudget(
+      uncovered,
+      Math.max(0, historyBudget - summaryTokens),
+    );
     const tokensAfter =
       input.fixedTokens +
-      estimateMessageTokens(summaryMessage) +
-      estimateMessagesTokens(tailPlannerMessages.map(toInferenceMessage));
-    const compaction = this.store.appendContextCompaction({
-      runId: input.runId,
-      agentId: input.agentId,
-      scope: 'planner',
-      summary,
-      compactedMessageCount: compactedSourceIds.length,
-      sourceMessageIds: compactedSourceIds,
-      tokenCountBefore: tokensBefore,
-      tokenCountAfter: tokensAfter,
-      metadata: {
-        purpose: input.purpose,
-        throughMessageId,
-        previousCompactionId: latest?.id ?? null,
-        retainedMessages: tailPlannerMessages.length,
-      },
-    });
-    this.store.appendConversationMessage({
-      runId: input.runId,
-      agentId: input.agentId,
-      role: 'user',
-      content: summaryMessage.content,
-    });
-    this.store.appendEvent({
-      runId: input.runId,
-      type: 'context.compacted',
-      agentId: input.agentId,
-      payload: {
-        compactionId: compaction.id,
-        scope: 'planner',
-        purpose: input.purpose,
-        compactedMessages: compactedSourceIds.length,
-        retainedMessages: tailPlannerMessages.length,
-        throughMessageId,
-        tokensBefore,
-        tokensAfter,
-      },
-    });
+      summaryTokens +
+      estimateMessagesTokens(fittedRecent.map(toInferenceMessage));
     return {
-      summary,
-      summaryMessage,
-      recentPlannerMessages: tailPlannerMessages,
-      compacted: true,
-      compaction,
+      summary: priorSummaryDisplay,
+      summaryMessage: priorSummaryMessage,
+      recentPlannerMessages: fittedRecent,
+      compacted: false,
+      compaction: null,
       tokensBefore,
       tokensAfter,
+    };
+  }
+
+  async maybeCompactPlannerRequestContext(
+    input: PlannerRequestCompactionInput,
+  ): Promise<PlannerRequestCompactionResult> {
+    const config = this.resolvedConfig;
+    const tokensBefore = estimateRequestTokens(input.messages, input.tools);
+    if (tokensBefore <= config.compactionTriggerTokens) {
+      return {
+        messages: input.messages,
+        compacted: false,
+        compaction: null,
+        usage: emptyTaskUsage(),
+        trimmed: false,
+      };
+    }
+    const pinnedCount = Math.min(Math.max(input.pinnedCount, 0), input.messages.length);
+    const pinnedEntries: BudgetEntry[] = input.messages
+      .slice(0, pinnedCount)
+      .map((message) => ({ message, sourceId: null }));
+    const compactableEntries: BudgetEntry[] = input.messages
+      .slice(pinnedCount)
+      .map((message) => ({ message, sourceId: null }));
+    const recallEnabled =
+      input.contextRecallEnabled ??
+      input.tools.some((tool) => tool.function.name === 'context_recall');
+    const groups = groupMessagesForCompaction(compactableEntries);
+    const selection = selectTrailingGroups(groups, config.recentTokens);
+    const compactedMessages = selection.compacted.flatMap((group) => group.messages);
+    const tailEntries: BudgetEntry[] = selection.tail.flatMap((group) =>
+      group.messages.map((message) => ({ message, sourceId: null })),
+    );
+    const tailMessages = tailEntries.map((entry) => entry.message);
+    const compactedOnlySummaries =
+      selection.compacted.length > 0 &&
+      selection.compacted.every((group) => group.messages.every(isCompactionSummaryMessage));
+    const compactedTokens = estimateMessagesTokens(compactedMessages);
+    const minimumUsefulReduction =
+      MESSAGE_OVERHEAD_TOKENS +
+      estimateTextTokens(compactionWrapperText('planner', recallEnabled)) +
+      8;
+    let usage = emptyTaskUsage();
+    let modelSummary: string | null = null;
+    let acceptedModelCompaction = false;
+    let workingEntries: BudgetEntry[];
+
+    const tailTokens = estimateMessagesTokens(tailMessages);
+    const potentialMaterialReduction =
+      compactedTokens >
+      config.summaryTokens + Math.max(8, Math.floor((compactedTokens + tailTokens) * 0.05));
+    if (
+      selection.compacted.length > 0 &&
+      !compactedOnlySummaries &&
+      compactedTokens > minimumUsefulReduction &&
+      potentialMaterialReduction
+    ) {
+      const summarized = await this.summarizeMessages({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: null,
+        attemptId: null,
+        purpose: input.purpose,
+        messages: compactedMessages,
+        scope: 'planner',
+        recallEnabled,
+        messageBudgetTokens: config.summaryTokens,
+      });
+      usage = summarized.usage;
+      const candidateSummaryMessage = buildCompactionSummaryMessage(
+        'planner',
+        summarized.summary,
+        config.summaryTokens,
+        recallEnabled,
+      );
+      const nonPinnedBefore = estimateMessagesTokens(
+        compactableEntries.map((entry) => entry.message),
+      );
+      const nonPinnedAfter = estimateMessagesTokens([candidateSummaryMessage, ...tailMessages]);
+      if (isMaterialReduction(nonPinnedBefore, nonPinnedAfter)) {
+        acceptedModelCompaction = true;
+        modelSummary = summarized.summary;
+        this.store.appendConversationMessage({
+          runId: input.runId,
+          agentId: input.agentId,
+          role: 'user',
+          content: candidateSummaryMessage.content,
+        });
+        workingEntries = [
+          ...pinnedEntries,
+          { message: candidateSummaryMessage, sourceId: null },
+          ...tailEntries,
+        ];
+      } else {
+        workingEntries = [
+          ...pinnedEntries,
+          ...compactableEntries.slice(0, compactableEntries.length - tailEntries.length),
+          ...tailEntries,
+        ];
+      }
+    } else {
+      workingEntries = [
+        ...pinnedEntries,
+        ...compactableEntries.slice(0, compactableEntries.length - tailEntries.length),
+        ...tailEntries,
+      ];
+    }
+
+    const enforced = enforceEntriesToBudget(
+      workingEntries,
+      input.tools,
+      config.maxTokens,
+      pinnedCount,
+    );
+    const budgetTrimmed = enforced.trimmed;
+    const finalMessages = enforced.entries.map((entry) => entry.message);
+    const tokensAfter = estimateRequestTokens(finalMessages, input.tools);
+    const trimmed = selection.tailTrimmed || budgetTrimmed;
+    const modified = acceptedModelCompaction || trimmed;
+    if (!modified) {
+      return {
+        messages: input.messages,
+        compacted: false,
+        compaction: null,
+        usage,
+        trimmed: false,
+      };
+    }
+    let compaction: ContextCompactionRecord | null = null;
+    if (tokensAfter < tokensBefore) {
+      const summaryForRecord =
+        modelSummary ??
+        'Context was deterministically trimmed to fit the configured maximum context budget.';
+      compaction = this.store.appendContextCompaction({
+        runId: input.runId,
+        agentId: input.agentId,
+        scope: 'planner',
+        summary: summaryForRecord,
+        compactedMessageCount: acceptedModelCompaction
+          ? compactedMessages.length
+          : enforced.trimmedSourceIds.length,
+        sourceMessageIds: enforced.trimmedSourceIds,
+        tokenCountBefore: tokensBefore,
+        tokenCountAfter: tokensAfter,
+        metadata: {
+          purpose: input.purpose,
+          kind: acceptedModelCompaction ? 'planner_request_summary' : 'budget_trim',
+          pinnedMessages: pinnedCount,
+          retainedMessages: finalMessages.length - pinnedCount,
+          budgetTrimmed,
+        },
+      });
+      this.store.appendEvent({
+        runId: input.runId,
+        type: 'context.compacted',
+        agentId: input.agentId,
+        payload: {
+          compactionId: compaction.id,
+          scope: 'planner',
+          kind: acceptedModelCompaction ? 'summary' : 'budget_trim',
+          purpose: input.purpose,
+          compactedMessages: compaction.compactedMessageCount,
+          retainedMessages: finalMessages.length - pinnedCount,
+          tokensBefore,
+          tokensAfter,
+        },
+      });
+    }
+    return {
+      messages: finalMessages,
+      compacted: true,
+      compaction,
+      usage,
+      trimmed,
     };
   }
 
@@ -1093,16 +1861,23 @@ export class ContextManager {
     purpose: string;
     priorSummary?: string | null;
     messages: InferenceMessage[];
+    scope: 'task' | 'planner';
+    recallEnabled: boolean;
+    messageBudgetTokens: number;
   }): Promise<{ summary: string; usage: TaskUsage }> {
     const transcript = formatTranscriptForSummary(input.messages);
-    const chunkTokens = Math.max(1024, Math.floor(this.resolvedConfig.maxTokens * 0.55));
+    const chunkTokens = Math.max(32, Math.floor(this.resolvedConfig.maxTokens * 0.55));
     const chunks = splitTextByTokenBudget(transcript || '(no compactable content)', chunkTokens);
     let runningSummary = input.priorSummary?.trim() ?? '';
     let totalUsage = emptyTaskUsage();
-    const summaryLimit = Math.max(64, this.resolvedConfig.summaryTokens - SUMMARY_WRAPPER_TOKENS);
+    const summaryTextLimit = summaryTextBudget(
+      input.scope,
+      Math.max(MESSAGE_OVERHEAD_TOKENS, input.messageBudgetTokens),
+      input.recallEnabled,
+    );
     for (const chunk of chunks) {
       const requestMessages: InferenceMessage[] = [
-        { role: 'system', content: summarySystemPrompt(summaryLimit) },
+        { role: 'system', content: summarySystemPrompt(summaryTextLimit) },
         {
           role: 'user',
           content: [
@@ -1153,17 +1928,52 @@ export class ContextManager {
       const durationMs = Date.now() - startedAt;
       const usage = usageFromResponse(response);
       totalUsage = addTaskUsage(totalUsage, usage);
+      const responsePayload = {
+        id: response.id,
+        model: response.model,
+        content: response.content,
+        reasoning: response.reasoning,
+        toolCalls: response.toolCalls,
+        finishReason: response.finishReason,
+        usage: response.usage,
+      };
+      const summaryText = response.content.trim();
+      if (!summaryText) {
+        const message = 'The context compaction summary was empty';
+        this.store.finishInferenceRequest(requestRecord.id, {
+          status: 'failed',
+          response: responsePayload,
+          model: response.model,
+          finishReason: response.finishReason,
+          usage,
+          durationMs,
+          error: message,
+        });
+        this.store.appendUsage({
+          runId: input.runId,
+          agentId: input.agentId ?? null,
+          taskId: input.taskId ?? null,
+          model: response.model,
+          usage,
+          requestDurationMs: durationMs,
+        });
+        this.store.appendEvent({
+          runId: input.runId,
+          type: 'context.compaction_failed',
+          agentId: input.agentId ?? null,
+          taskId: input.taskId ?? null,
+          payload: {
+            inferenceRequestId: requestRecord.id,
+            purpose: input.purpose,
+            code: 'CONTEXT_COMPACTION_EMPTY',
+            error: message,
+          },
+        });
+        throw new AppError(502, 'CONTEXT_COMPACTION_EMPTY', message);
+      }
       this.store.finishInferenceRequest(requestRecord.id, {
         status: 'succeeded',
-        response: {
-          id: response.id,
-          model: response.model,
-          content: response.content,
-          reasoning: response.reasoning,
-          toolCalls: response.toolCalls,
-          finishReason: response.finishReason,
-          usage: response.usage,
-        },
+        response: responsePayload,
         model: response.model,
         finishReason: response.finishReason,
         usage,
@@ -1177,17 +1987,10 @@ export class ContextManager {
         usage,
         requestDurationMs: durationMs,
       });
-      runningSummary = response.content.trim();
-      if (!runningSummary) {
-        throw new AppError(
-          502,
-          'CONTEXT_COMPACTION_EMPTY',
-          'The context compaction summary was empty',
-        );
-      }
+      runningSummary = summaryText;
     }
     return {
-      summary: truncateToTokenBudget(runningSummary, summaryLimit),
+      summary: truncateToTokenBudget(runningSummary, summaryTextLimit),
       usage: totalUsage,
     };
   }

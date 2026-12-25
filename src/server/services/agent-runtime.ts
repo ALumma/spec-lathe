@@ -40,7 +40,7 @@ import {
   ContextManager,
   contextNoteToolDefinition,
   contextRecallToolDefinition,
-  estimateMessagesTokens,
+  serializeValueWithinTokenBudget,
   truncateToTokenBudget,
   type ContextManagementConfig,
 } from './context-manager';
@@ -290,8 +290,8 @@ const TOOL_REQUIREMENTS: Record<string, string[]> = {
   tests_run: ['tests_run', 'shell'],
   shell: ['shell'],
   agent_message: ['agent_message'],
-  context_note: [],
-  context_recall: [],
+  context_note: ['context_note'],
+  context_recall: ['context_recall'],
   task_complete: [],
 };
 
@@ -377,24 +377,7 @@ function redactToolOutcome(outcome: ToolOutcome): ToolOutcome {
 }
 
 function serializeOutcome(outcome: ToolOutcome, toolOutputTokens: number): string {
-  return JSON.stringify({
-    ...outcome,
-    output:
-      outcome.output === undefined
-        ? undefined
-        : truncateToTokenBudget(outcome.output, toolOutputTokens),
-    error:
-      outcome.error === undefined
-        ? undefined
-        : truncateToTokenBudget(outcome.error, toolOutputTokens),
-    test: outcome.test
-      ? {
-          ...outcome.test,
-          stdout: truncateToTokenBudget(outcome.test.stdout, toolOutputTokens),
-          stderr: truncateToTokenBudget(outcome.test.stderr, toolOutputTokens),
-        }
-      : undefined,
-  });
+  return serializeValueWithinTokenBudget(outcome, toolOutputTokens);
 }
 
 function normalizeRelativePath(raw: string): string {
@@ -451,11 +434,18 @@ function buildSystemPrompt(
     'Copy each acceptance criterion verbatim into task_complete.acceptanceCriteria[].criterion.',
     'In task_complete.tests, include only commands actually executed with tests_run, copy each command verbatim with its real exitCode, and do not append status text or summarize other shell commands.',
     'Your conversation may be compacted automatically as it grows. Original messages, tool calls, and results remain durably stored.',
-    'Use context_note to save durable persistent working notes keyed by name; notes survive compaction, later turns, and future tasks in this run.',
-    'Use context_recall to retrieve relevant working notes and earlier messages, tool calls, agent messages, or evidence when details may have been compacted or you need to check history.',
-    '',
-    workingNotes,
   ];
+  if (agentToolIsEnabled(agent.tools, 'context_note')) {
+    lines.push(
+      'Use context_note to save durable persistent working notes keyed by name; notes survive compaction, later turns, and future tasks in this run.',
+    );
+  }
+  if (agentToolIsEnabled(agent.tools, 'context_recall')) {
+    lines.push(
+      'Use context_recall to retrieve relevant working notes and earlier messages, tool calls, agent messages, or evidence when details may have been compacted or you need to check history.',
+    );
+  }
+  lines.push('', workingNotes);
   if (agentToolIsEnabled(agent.tools, 'agent_message')) {
     lines.push('', 'Communication topology:');
     if (allowedRecipients.length > 0) {
@@ -892,9 +882,7 @@ export class AgentRuntime {
         messageIds: context.messageIds,
         tools: context.tools,
       });
-      if (compaction.compacted) {
-        messages.splice(0, messages.length, ...compaction.messages);
-        context.messageIds.splice(0, context.messageIds.length, ...compaction.messageIds);
+      if (compaction.usage.totalTokens > 0) {
         context.state.usage = {
           inputTokens: context.state.usage.inputTokens + compaction.usage.inputTokens,
           outputTokens: context.state.usage.outputTokens + compaction.usage.outputTokens,
@@ -902,7 +890,10 @@ export class AgentRuntime {
           cachedTokens: context.state.usage.cachedTokens + compaction.usage.cachedTokens,
           totalTokens: context.state.usage.totalTokens + compaction.usage.totalTokens,
         };
-        this.refreshSystemPrompt(context, messages);
+      }
+      if (compaction.compacted) {
+        messages.splice(0, messages.length, ...compaction.messages);
+        context.messageIds.splice(0, context.messageIds.length, ...compaction.messageIds);
       }
       this.assertRunExecuting(
         context.runId,

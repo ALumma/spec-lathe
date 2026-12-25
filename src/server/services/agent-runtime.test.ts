@@ -316,9 +316,17 @@ describe('AgentRuntime', () => {
     expect(names).not.toContain('repo_write');
     expect(names).not.toContain('git_commit');
     expect(names).not.toContain('agent_message');
+    expect(names).not.toContain('context_note');
+    expect(names).not.toContain('context_recall');
     expect(availableTools(['agent.message']).map((tool) => tool.function.name)).toContain(
       'agent_message',
     );
+    expect(availableTools(['context.note']).map((tool) => tool.function.name)).toContain(
+      'context_note',
+    );
+    expect(
+      availableTools(['context_note', 'context_recall']).map((tool) => tool.function.name),
+    ).toEqual(expect.arrayContaining(['context_note', 'context_recall']));
   });
 
   it('completes one task through a fake tool loop and persists evidence', async () => {
@@ -1305,11 +1313,13 @@ describe('AgentRuntime', () => {
 
     const conversation = store.listConversationMessages(run.id);
     expect(conversation.some((message) => message.content?.includes('Task T-1'))).toBe(true);
-    expect(
-      conversation.some((message) =>
-        message.content?.includes('Compacted summary of the initial task context.'),
-      ),
-    ).toBe(true);
+    const compactionSummaryMessage = conversation.find((message) =>
+      message.content?.includes('Compacted summary of the initial task context.'),
+    );
+    expect(compactionSummaryMessage).toBeDefined();
+    expect(compactionSummaryMessage?.content).not.toContain('context_recall');
+    expect(inference.requests[0]?.messages[0]?.content).not.toContain('Use context_note');
+    expect(inference.requests[0]?.messages[0]?.content).not.toContain('Use context_recall');
     const shellToolMessage = conversation.find(
       (message) => message.role === 'tool' && message.name === 'shell',
     );
@@ -1319,7 +1329,11 @@ describe('AgentRuntime', () => {
   });
 
   it('persists working notes and retrieves them with context_recall tools', async () => {
-    const { run, agent, task, runtime } = await createRun();
+    const worker: RunAgentSnapshot = {
+      ...roleAgent('worker'),
+      tools: [...roleAgent('worker').tools, 'context_note', 'context_recall'],
+    };
+    const { run, agent, task, runtime } = await createRun('worker', {}, { roster: [worker] });
     inference.responses.push(
       response([
         {
@@ -1368,6 +1382,8 @@ describe('AgentRuntime', () => {
     expect(inference.requests[0]?.messages[0]?.content).toContain(
       'Persistent working notes: (none yet)',
     );
+    expect(inference.requests[0]?.messages[0]?.content).toContain('Use context_note');
+    expect(inference.requests[0]?.messages[0]?.content).toContain('Use context_recall');
     expect(inference.requests[1]?.messages[0]?.content).toContain(
       'Remember the marker and keep the change scoped to README.md.',
     );

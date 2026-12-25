@@ -3537,18 +3537,19 @@ export class Store {
   }
 
   getWorkingNote(runId: string, agentId: string | null, key: string): WorkingNoteRecord | null {
+    const redactedKey = redactText(key);
     const row =
       agentId === null
         ? (this.db
             .prepare(
               'SELECT * FROM working_notes WHERE run_id = ? AND agent_id IS NULL AND note_key = ?',
             )
-            .get(runId, key) as WorkingNoteRow | undefined)
+            .get(runId, redactedKey) as WorkingNoteRow | undefined)
         : (this.db
             .prepare(
               'SELECT * FROM working_notes WHERE run_id = ? AND agent_id = ? AND note_key = ?',
             )
-            .get(runId, agentId, key) as WorkingNoteRow | undefined);
+            .get(runId, agentId, redactedKey) as WorkingNoteRow | undefined);
     return row ? mapWorkingNote(row) : null;
   }
 
@@ -3563,7 +3564,8 @@ export class Store {
     tags?: string[];
   }): WorkingNoteRecord {
     const timestamp = now();
-    const existing = this.getWorkingNote(input.runId, input.agentId ?? null, input.key);
+    const key = redactText(input.key);
+    const existing = this.getWorkingNote(input.runId, input.agentId ?? null, key);
     const content = redactText(input.content);
     const tags = JSON.stringify(redactValue(input.tags ?? []));
     if (existing) {
@@ -3582,7 +3584,7 @@ export class Store {
           timestamp,
           existing.id,
         );
-      const updated = this.getWorkingNote(input.runId, input.agentId ?? null, input.key);
+      const updated = this.getWorkingNote(input.runId, input.agentId ?? null, key);
       if (!updated) throw new Error('Working note update failed');
       return updated;
     }
@@ -3599,7 +3601,7 @@ export class Store {
         input.taskId ?? null,
         input.attemptId ?? null,
         input.sessionId ?? null,
-        input.key,
+        key,
         content,
         tags,
         timestamp,
@@ -3613,16 +3615,17 @@ export class Store {
   }
 
   deleteWorkingNote(runId: string, agentId: string | null, key: string): boolean {
+    const redactedKey = redactText(key);
     const result =
       agentId === null
         ? this.db
             .prepare(
               'DELETE FROM working_notes WHERE run_id = ? AND agent_id IS NULL AND note_key = ?',
             )
-            .run(runId, key)
+            .run(runId, redactedKey)
         : this.db
             .prepare('DELETE FROM working_notes WHERE run_id = ? AND agent_id = ? AND note_key = ?')
-            .run(runId, agentId, key);
+            .run(runId, agentId, redactedKey);
     return result.changes > 0;
   }
 

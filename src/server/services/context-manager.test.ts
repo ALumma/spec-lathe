@@ -8,6 +8,7 @@ import type {
   InferenceHealth,
   InferenceModel,
 } from '../inference/types';
+import { InferenceError } from '../inference/errors';
 import { openDatabase, type DatabaseConnection } from '../persistence/database';
 import { Store } from '../persistence/store';
 import {
@@ -16,6 +17,7 @@ import {
   estimateRequestTokens,
   estimateTextTokens,
   loadContextManagementConfig,
+  serializeValueWithinTokenBudget,
   truncateToTokenBudget,
 } from './context-manager';
 
@@ -113,6 +115,30 @@ describe('context management', () => {
       roster: [worker, planner],
     });
     return { project, run, worker, planner };
+  }
+
+  function createAttemptContext(runId: string, agentId: string) {
+    const tasks = store.createSyntheticTasks([
+      {
+        runId,
+        planVersion: 1,
+        planTaskId: `T-REM-${randomUUID().slice(0, 8)}`,
+        taskKind: 'remediation',
+        remediationRound: 1,
+        supersedesTaskId: null,
+        title: 'Remediate',
+        description: 'Apply fixes',
+        role: 'worker',
+        dependsOn: [],
+        requirementIds: [],
+        acceptanceCriteria: ['Done'],
+        fileScopes: [],
+      },
+    ]);
+    const task = tasks[0]!;
+    const attempt = store.createTaskAttempt({ taskId: task.id, agentId });
+    const session = store.startAgentSession({ agentId, taskId: task.id });
+    return { task, attempt, session };
   }
 
   it('estimates and truncates context by tokens rather than fixed character caps', () => {
@@ -505,7 +531,7 @@ describe('context management', () => {
       inference,
       config: {
         maxTokens: 2000,
-        compactionTriggerTokens: 50,
+        compactionTriggerTokens: 200,
         recentTokens: 30,
         summaryTokens: 60,
         toolOutputTokens: 200,
@@ -561,5 +587,595 @@ describe('context management', () => {
     expect(second.compaction).toBeNull();
     expect(inference.requests).toHaveLength(1);
     expect(second.tokensAfter).toBeLessThanOrEqual(second.tokensBefore);
+  });
+
+  it('validates context config relationships and derives defaults from maxTokens', () => {
+    const derived = loadContextManagementConfig({ SPEC_LATHE_CONTEXT_MAX_TOKENS: '32000' });
+    expect(derived.maxTokens).toBe(32000);
+    expect(derived.compactionTriggerTokens).toBe(24000);
+    expect(derived.recentTokens).toBe(8000);
+    expect(derived.summaryTokens + derived.recentTokens).toBeLessThan(
+      derived.compactionTriggerTokens,
+    );
+    expect(derived.toolOutputTokens).toBeLessThanOrEqual(derived.maxTokens);
+
+    expect(() =>
+      loadContextManagementConfig({}, { maxTokens: 32000, compactionTriggerTokens: 40000 }),
+    ).toThrow(/compactionTriggerTokens must be less than or equal to maxTokens/);
+    expect(() =>
+      loadContextManagementConfig(
+        {},
+        { maxTokens: 2000, compactionTriggerTokens: 100, recentTokens: 100 },
+      ),
+    ).toThrow(/recentTokens must be less than compactionTriggerTokens/);
+    expect(() =>
+      loadContextManagementConfig(
+        {},
+        {
+          maxTokens: 2000,
+          compactionTriggerTokens: 100,
+          recentTokens: 30,
+          summaryTokens: 70,
+        },
+      ),
+    ).toThrow(/summaryTokens \+ recentTokens must be less than compactionTriggerTokens/);
+    expect(() => loadContextManagementConfig({}, { maxTokens: 2000, summaryTokens: 16 })).toThrow(
+      /summaryTokens must be at least 32 tokens/,
+    );
+  });
+
+  it('redacts secrets in working-note keys for writes, lookups, and deletion', () => {
+    const { run, worker } = createRun();
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 500,
+        recentTokens: 100,
+        summaryTokens: 50,
+        toolOutputTokens: 100,
+        notesTokens: 60,
+      },
+    });
+    const key = `credential-${SECRET}`;
+    const saved = manager.executeContextNoteTool({
+      runId: run.id,
+      agentId: worker.id,
+      arguments: { key, content: 'Store the credential note safely.' },
+    });
+    expect(saved.ok).toBe(true);
+    expect(saved.output).not.toContain(SECRET);
+    const notes = store.listWorkingNotes(run.id, { agentId: worker.id });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.key).not.toContain(SECRET);
+    expect(notes[0]!.key).toContain('[redacted]');
+    expect(JSON.stringify(notes)).not.toContain(SECRET);
+    expect(manager.formatWorkingNotesForPrompt(run.id, worker.id)).not.toContain(SECRET);
+    expect(store.getWorkingNote(run.id, worker.id, key)?.id).toBe(notes[0]!.id);
+
+    const updated = manager.executeContextNoteTool({
+      runId: run.id,
+      agentId: worker.id,
+      arguments: { key, content: 'Updated note.' },
+    });
+    expect(updated.ok).toBe(true);
+    expect(store.listWorkingNotes(run.id, { agentId: worker.id })).toHaveLength(1);
+    expect(store.getWorkingNote(run.id, worker.id, key)?.content).toBe('Updated note.');
+    expect(store.deleteWorkingNote(run.id, worker.id, key)).toBe(true);
+    expect(store.listWorkingNotes(run.id, { agentId: worker.id })).toEqual([]);
+  });
+
+  it('enforces notes, summary wrapper, and final serialized tool-output budgets', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 500,
+        recentTokens: 100,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 20,
+      },
+    });
+    store.upsertWorkingNote({
+      runId: run.id,
+      agentId: worker.id,
+      key: 'large-note',
+      content: 'note content '.repeat(200),
+    });
+    const notesPrompt = manager.formatWorkingNotesForPrompt(run.id, worker.id);
+    expect(estimateTextTokens(notesPrompt)).toBeLessThanOrEqual(20);
+
+    const longSummary = 'Summary with "quotes", backslashes \\, and \n newlines. '.repeat(80);
+    inference.responses.push(chatResponse(longSummary));
+    const managerWithMessages = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 120,
+        recentTokens: 20,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 20,
+      },
+    });
+    const result = await managerWithMessages.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages: [
+        { role: 'system', content: 'You are a worker.' },
+        { role: 'user', content: 'Old instructions '.repeat(120) },
+        { role: 'assistant', content: 'Recent reply.' },
+      ],
+      messageIds: [null, null, null],
+      tools: [],
+    });
+    expect(result.compacted).toBe(true);
+    expect(result.summaryMessage).not.toBeNull();
+    expect(estimateMessageTokens(result.summaryMessage!)).toBeLessThanOrEqual(40);
+    expect(estimateTextTokens(result.compaction!.summary)).toBeLessThanOrEqual(40);
+
+    const value = {
+      ok: true,
+      output: 'quoted "output" \\ path\n'.repeat(300),
+      test: {
+        command: 'npm test',
+        exitCode: 0,
+        stdout: 'x'.repeat(2000),
+        stderr: 'y'.repeat(2000),
+      },
+    };
+    const serialized = serializeValueWithinTokenBudget(value, 80);
+    expect(estimateTextTokens(serialized)).toBeLessThanOrEqual(80);
+    expect(() => JSON.parse(serialized)).not.toThrow();
+  });
+
+  it('enforces maxTokens for a single oversized prompt and records a budget trim', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 400,
+        compactionTriggerTokens: 300,
+        recentTokens: 40,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 40,
+      },
+    });
+    const result = await manager.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages: [
+        { role: 'system', content: 'You are a worker.' },
+        { role: 'user', content: 'x'.repeat(8000) },
+      ],
+      messageIds: [null, null],
+      tools: [],
+    });
+    expect(result.compacted).toBe(true);
+    expect(inference.requests).toHaveLength(0);
+    expect(result.compaction).toMatchObject({
+      scope: 'task',
+      metadata: expect.objectContaining({ kind: 'budget_trim' }),
+    });
+    expect(estimateRequestTokens(result.messages, [])).toBeLessThanOrEqual(400);
+    expect(result.messages[1]?.content).toContain('truncated to fit context token budget');
+  });
+
+  it('avoids re-summarizing a prior summary in a loop for oversized tool-call groups', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 500,
+        recentTokens: 100,
+        summaryTokens: 80,
+        toolOutputTokens: 300,
+        notesTokens: 40,
+      },
+    });
+    const toolCalls = Array.from({ length: 12 }, (_, index) => ({
+      id: `call-${index}`,
+      name: 'shell',
+      argumentsText: JSON.stringify({ command: `echo ${index}` }),
+      arguments: { command: `echo ${index}` },
+      argumentsError: null,
+    }));
+    const messages = [
+      { role: 'system' as const, content: 'You are a worker.' },
+      {
+        role: 'user' as const,
+        content:
+          '[Context compaction summary]\nEarlier messages were compacted.\n\nPrior summary text.',
+      },
+      { role: 'assistant' as const, content: '', toolCalls },
+      ...toolCalls.map((call) => ({
+        role: 'tool' as const,
+        name: 'shell',
+        toolCallId: call.id,
+        content: 'x'.repeat(2000),
+      })),
+    ];
+    const ids = messages.map(() => null);
+    const first = await manager.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages,
+      messageIds: ids,
+      tools: [],
+    });
+    expect(inference.requests).toHaveLength(0);
+    expect(estimateRequestTokens(first.messages, [])).toBeLessThanOrEqual(2000);
+    const compactionsAfterFirst = store.listContextCompactions(run.id).length;
+
+    const second = await manager.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages: first.messages,
+      messageIds: first.messageIds,
+      tools: [],
+    });
+    expect(inference.requests).toHaveLength(0);
+    expect(store.listContextCompactions(run.id).length).toBe(compactionsAfterFirst);
+    expect(estimateRequestTokens(second.messages, [])).toBeLessThanOrEqual(2000);
+    if (first.compacted) {
+      expect(second.compacted).toBe(false);
+    }
+  });
+
+  it('emits a failure event and failed request state for an empty compaction summary', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 120,
+        recentTokens: 20,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 40,
+      },
+    });
+    inference.responses.push(chatResponse('   '));
+    await expect(
+      manager.maybeCompactTaskContext({
+        runId: run.id,
+        agentId: worker.id,
+        taskId: task.id,
+        attemptId: attempt.id,
+        sessionId: session.id,
+        messages: [
+          { role: 'system', content: 'You are a worker.' },
+          { role: 'user', content: 'Old instructions '.repeat(120) },
+          { role: 'assistant', content: 'Recent reply.' },
+        ],
+        messageIds: [null, null, null],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: 'CONTEXT_COMPACTION_EMPTY' });
+    const requests = store.listInferenceRequests(run.id);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      purpose: 'context_compaction',
+      status: 'failed',
+      error: 'The context compaction summary was empty',
+    });
+    const event = store
+      .listEvents(run.id)
+      .find((entry) => entry.type === 'context.compaction_failed');
+    expect(event?.payload).toMatchObject({
+      code: 'CONTEXT_COMPACTION_EMPTY',
+      inferenceRequestId: requests[0]!.id,
+    });
+  });
+
+  it('maps compaction inference failures through context preparation', async () => {
+    const { run, worker } = createRun();
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 120,
+        recentTokens: 20,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 40,
+      },
+    });
+    const m1 = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'old '.repeat(120),
+    });
+    store.appendPlannerMessage({ runId: run.id, role: 'assistant', content: 'ok' });
+    inference.responses.push(
+      new InferenceError('TensorFold unavailable', { code: 'TENSORFOLD_UNAVAILABLE' }),
+    );
+    await expect(
+      manager.preparePlannerContext({
+        runId: run.id,
+        agentId: worker.id,
+        purpose: 'planner_plan',
+        history: store.listPlannerMessages(run.id),
+        fixedTokens: 100,
+        historyBudgetTokens: 500,
+      }),
+    ).rejects.toMatchObject({ code: 'TENSORFOLD_UNAVAILABLE' });
+    const requests = store.listInferenceRequests(run.id);
+    expect(requests[0]).toMatchObject({ purpose: 'context_compaction', status: 'failed' });
+    expect(
+      store.listEvents(run.id).some((event) => event.type === 'context.compaction_failed'),
+    ).toBe(true);
+    expect(m1.id).toBeTypeOf('number');
+  });
+
+  it('supports planner run-wide recall without duplicates while task agents stay scoped', () => {
+    const project = store.createProject({
+      id: randomUUID(),
+      name: 'Recall project',
+      prdMarkdown: '# PRD',
+      prdHash: 'hash',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+      credentialRef: null,
+    });
+    const workerOne = agentSnapshot('worker');
+    const workerTwo = { ...agentSnapshot('worker'), ordinal: 2, displayName: 'worker 2' };
+    const planner = agentSnapshot('planner');
+    const run = store.createRunWithAgents({
+      id: randomUUID(),
+      projectId: project.id,
+      config: { repository: null },
+      roster: [workerOne, workerTwo, planner],
+    });
+    const { task } = createAttemptContext(run.id, workerOne.id);
+    store.appendTaskEvidence({
+      taskId: task.id,
+      taskAttemptId: null,
+      kind: 'summary',
+      summary: 'Worker one found the blue widget evidence.',
+      payload: {},
+    });
+    store.beginToolCall({
+      runId: run.id,
+      agentId: workerOne.id,
+      taskId: task.id,
+      toolCallId: 'call-widget',
+      toolName: 'shell',
+      arguments: { command: 'echo widget' },
+    });
+    const toolCall = store.listToolCalls(run.id)[0]!;
+    store.finishToolCall(toolCall.id, {
+      outcome: { ok: true, output: 'widget tool output' },
+    });
+    store.upsertWorkingNote({
+      runId: run.id,
+      agentId: workerOne.id,
+      key: 'widget-note',
+      content: 'Worker one widget note.',
+    });
+    store.upsertWorkingNote({
+      runId: run.id,
+      agentId: workerTwo.id,
+      key: 'other-note',
+      content: 'Worker two widget note.',
+    });
+    store.appendConversationMessage({
+      runId: run.id,
+      agentId: workerOne.id,
+      role: 'assistant',
+      content: 'Worker one widget message.',
+    });
+    store.appendConversationMessage({
+      runId: run.id,
+      agentId: workerTwo.id,
+      role: 'assistant',
+      content: 'Worker two widget message.',
+    });
+    store.createAgentMessage({
+      runId: run.id,
+      senderAgentId: workerOne.id,
+      recipientAgentId: workerTwo.id,
+      content: 'Worker message about the widget.',
+    });
+    store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'Planner widget question.',
+    });
+    store.appendConversationMessage({
+      runId: run.id,
+      agentId: planner.id,
+      role: 'user',
+      content: 'Planner widget question.',
+    });
+
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 4000,
+        compactionTriggerTokens: 2000,
+        recentTokens: 100,
+        summaryTokens: 80,
+        toolOutputTokens: 600,
+        notesTokens: 100,
+      },
+    });
+    const taskScoped = manager.executeContextRecallTool({
+      runId: run.id,
+      agentId: workerOne.id,
+      arguments: { query: 'widget', scope: 'all', limit: 25 },
+    });
+    expect(taskScoped.ok).toBe(true);
+    const taskResult = JSON.parse(taskScoped.output ?? '{}') as {
+      notes: Array<{ key: string }>;
+      history: Array<{ kind: string; excerpt: string; agentId: string | null }>;
+    };
+    expect(taskResult.notes.map((note) => note.key)).toEqual(['widget-note']);
+    expect(taskResult.history.some((entry) => entry.excerpt.includes('Worker two'))).toBe(false);
+    expect(taskResult.history.some((entry) => entry.excerpt.includes('Worker one widget'))).toBe(
+      true,
+    );
+    expect(taskResult.history.some((entry) => entry.kind === 'evidence')).toBe(true);
+    expect(taskResult.history.some((entry) => entry.kind === 'tool_call')).toBe(true);
+
+    const plannerRecall = manager.executeContextRecallTool({
+      runId: run.id,
+      agentId: planner.id,
+      includePlannerMessages: true,
+      runWide: true,
+      arguments: { query: 'widget', scope: 'all', limit: 25 },
+    });
+    expect(plannerRecall.ok).toBe(true);
+    const plannerResult = JSON.parse(plannerRecall.output ?? '{}') as {
+      notes: Array<{ key: string }>;
+      history: Array<{ kind: string; excerpt: string; agentId: string | null }>;
+    };
+    expect(plannerResult.notes.map((note) => note.key).sort()).toEqual([
+      'other-note',
+      'widget-note',
+    ]);
+    expect(plannerResult.history.some((entry) => entry.kind === 'evidence')).toBe(true);
+    expect(plannerResult.history.some((entry) => entry.kind === 'tool_call')).toBe(true);
+    expect(
+      plannerResult.history.some((entry) => entry.excerpt.includes('Worker two widget message')),
+    ).toBe(true);
+    expect(
+      plannerResult.history.some((entry) =>
+        entry.excerpt.includes('Worker message about the widget'),
+      ),
+    ).toBe(true);
+    const plannerMessageHits = plannerResult.history.filter(
+      (entry) =>
+        entry.kind === 'planner_message' && entry.excerpt.includes('Planner widget question'),
+    );
+    expect(plannerMessageHits).toHaveLength(1);
+    expect(
+      plannerResult.history.some(
+        (entry) => entry.kind === 'message' && entry.agentId === planner.id,
+      ),
+    ).toBe(false);
+  });
+
+  it('retains the newest planner messages when history exceeds the budget', async () => {
+    const { run, planner } = createRun();
+    const oldUser = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'old question '.repeat(200),
+    });
+    const oldAssistant = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'assistant',
+      content: 'old answer '.repeat(200),
+    });
+    const newestUser = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'newest question',
+    });
+    const newestAssistant = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'assistant',
+      content: 'newest answer',
+    });
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 200,
+        recentTokens: 30,
+        summaryTokens: 32,
+        toolOutputTokens: 100,
+        notesTokens: 40,
+      },
+    });
+    inference.responses.push(chatResponse('S'), chatResponse('S'));
+    const result = await manager.preparePlannerContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_plan',
+      history: store.listPlannerMessages(run.id),
+      fixedTokens: 1000,
+      historyBudgetTokens: 50,
+    });
+    expect(result.compacted).toBe(true);
+    expect(result.summary).toBe('S');
+    expect(result.recentPlannerMessages.map((message) => message.id)).toEqual([
+      newestUser.id,
+      newestAssistant.id,
+    ]);
+    expect(result.recentPlannerMessages.map((message) => message.id)).not.toContain(oldUser.id);
+    expect(result.recentPlannerMessages.map((message) => message.id)).not.toContain(
+      oldAssistant.id,
+    );
+    expect(result.tokensAfter).toBeLessThanOrEqual(1050);
+  });
+
+  it('bounds planner request context including pending agent messages', async () => {
+    const { run, planner } = createRun();
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 400,
+        compactionTriggerTokens: 300,
+        recentTokens: 30,
+        summaryTokens: 40,
+        toolOutputTokens: 80,
+        notesTokens: 20,
+      },
+    });
+    const result = await manager.maybeCompactPlannerRequestContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_chat',
+      messages: [
+        { role: 'system', content: 'You are the planner.' },
+        { role: 'user', content: 'Current chat header.' },
+        { role: 'user', content: 'Inbound agent message: '.repeat(300) },
+      ],
+      pinnedCount: 2,
+      tools: [],
+      contextRecallEnabled: false,
+    });
+    expect(result.compacted).toBe(true);
+    expect(result.compaction).toMatchObject({
+      scope: 'planner',
+      metadata: expect.objectContaining({ kind: 'budget_trim' }),
+    });
+    expect(estimateRequestTokens(result.messages, [])).toBeLessThanOrEqual(400);
+    expect(result.messages[0]).toEqual({ role: 'system', content: 'You are the planner.' });
+    expect(result.messages[1]).toEqual({ role: 'user', content: 'Current chat header.' });
+    expect(inference.requests).toHaveLength(0);
   });
 });

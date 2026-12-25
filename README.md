@@ -253,6 +253,8 @@ Context management variables (estimated input context sizing, not per-task token
 | `SPEC_LATHE_CONTEXT_TOOL_OUTPUT_TOKENS` | `4000`  | Maximum tokens of a tool outcome sent back to the model          |
 | `SPEC_LATHE_CONTEXT_NOTES_TOKENS`       | `2000`  | Maximum tokens of persistent working notes injected into prompts |
 
+Defaults shown are for the default `maxTokens` (`96000`); other context settings derive proportionally when only `SPEC_LATHE_CONTEXT_MAX_TOKENS` is set. Invalid relationships are rejected (trigger must not exceed max, recent must be less than trigger, and summary + recent must be less than trigger), and `maxTokens` is enforced as a hard request bound even when compaction or deterministic content trimming is required.
+
 Tart VM variables (Mac Studio execution host only; VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset):
 
 | Variable                                    | Default                        | Purpose                                   |
