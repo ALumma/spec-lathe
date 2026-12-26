@@ -170,6 +170,68 @@ const history: RunExecutionHistory = {
       createdAt: '2026-12-21T00:00:02.000Z',
     },
   ],
+  compactions: [
+    {
+      id: 1,
+      runId: 'run-1',
+      agentId: 'agent-1',
+      taskId: 'task-1',
+      attemptId: 1,
+      sessionId: 'session-1',
+      scope: 'task',
+      summary: 'Compacted summary for the selected agent.',
+      compactedMessageCount: 3,
+      sourceMessageIds: [1, 2, 3],
+      tokenCountBefore: 500,
+      tokenCountAfter: 120,
+      metadata: {},
+      createdAt: '2026-12-21T00:00:02.000Z',
+    },
+    {
+      id: 2,
+      runId: 'run-1',
+      agentId: 'agent-2',
+      taskId: 'task-2',
+      attemptId: 2,
+      sessionId: 'session-2',
+      scope: 'task',
+      summary: 'Compacted summary for the other agent.',
+      compactedMessageCount: 2,
+      sourceMessageIds: [4, 5],
+      tokenCountBefore: 400,
+      tokenCountAfter: 100,
+      metadata: {},
+      createdAt: '2026-12-21T00:00:03.000Z',
+    },
+  ],
+  workingNotes: [
+    {
+      id: 1,
+      runId: 'run-1',
+      agentId: 'agent-1',
+      taskId: 'task-1',
+      attemptId: 1,
+      sessionId: 'session-1',
+      key: 'implementation-notes',
+      content: 'Selected agent persistent note.',
+      tags: ['notes'],
+      createdAt: '2026-12-21T00:00:02.000Z',
+      updatedAt: '2026-12-21T00:00:02.000Z',
+    },
+    {
+      id: 2,
+      runId: 'run-1',
+      agentId: 'agent-2',
+      taskId: 'task-2',
+      attemptId: 2,
+      sessionId: 'session-2',
+      key: 'other-notes',
+      content: 'Other agent persistent note.',
+      tags: [],
+      createdAt: '2026-12-21T00:00:03.000Z',
+      updatedAt: '2026-12-21T00:00:03.000Z',
+    },
+  ],
   usage: [
     {
       id: 1,
@@ -251,6 +313,12 @@ describe('ExecutionObservabilityPanel', () => {
     expect(screen.getByText('Terminal (1)')).toBeInTheDocument();
     expect(screen.getByText('Checkpoints (1)')).toBeInTheDocument();
     expect(screen.getByText('Artifacts (1)')).toBeInTheDocument();
+    expect(screen.getByText('Context compactions (1)')).toBeInTheDocument();
+    expect(screen.getByText('Working notes (1)')).toBeInTheDocument();
+    expect(screen.getByText('implementation-notes')).toBeInTheDocument();
+    expect(screen.getByText('Selected agent persistent note.')).toBeInTheDocument();
+    expect(screen.queryByText('Compacted summary for the other agent.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Other agent persistent note.')).not.toBeInTheDocument();
     expect(screen.getByText('task-T-1-completion.json')).toBeInTheDocument();
     expect(screen.getByText('15 tokens')).toBeInTheDocument();
 

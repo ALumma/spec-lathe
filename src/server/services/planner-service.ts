@@ -36,33 +36,30 @@ import {
   markAgentMessagesDelivered,
   sendAgentMessage,
 } from './communication-topology';
+import {
+  ContextManager,
+  contextNoteToolDefinition,
+  contextRecallToolDefinition,
+  estimateTextTokens,
+  estimateToolsTokens,
+  serializeValueWithinTokenBudget,
+  truncateToTokenBudget,
+  type PlannerContextResult,
+} from './context-manager';
 import type { RunService } from './run-service';
 
 const CHAT_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review', 'stopped']);
 const PLAN_GENERATION_STATUSES = new Set(['planning', 'awaiting_answers', 'plan_review']);
 const MAX_PLAN_ATTEMPTS = 3;
-const MAX_CHAT_MESSAGES = 40;
-const MAX_CHAT_HISTORY_CHARS = 60_000;
-const MAX_CURRENT_PLAN_CHARS = 80_000;
-const MAX_PRD_CHARS = 400_000;
-const MAX_QUESTION_CONTEXT_CHARS = 40_000;
-const MAX_PLANNER_TOOL_OUTPUT = 20_000;
 const DEFAULT_PLANNER_MAX_TURNS = 30;
 const PLAN_JSON_SCHEMA = z.toJSONSchema(planContentSchema);
 
-function truncate(value: string, maxChars: number): string {
-  if (value.length <= maxChars) return value;
-  return `${value.slice(0, maxChars)}\n[truncated]`;
-}
-
-function serializePlannerToolOutcome(outcome: RepositoryToolOutcome): string {
-  return JSON.stringify({
-    ok: outcome.ok,
-    output:
-      outcome.output === undefined ? undefined : truncate(outcome.output, MAX_PLANNER_TOOL_OUTPUT),
-    error:
-      outcome.error === undefined ? undefined : truncate(outcome.error, MAX_PLANNER_TOOL_OUTPUT),
-  });
+interface PlannerContextBudgets {
+  prdTokens: number;
+  repositoryTokens: number;
+  planTokens: number;
+  questionTokens: number;
+  historyTokens: number;
 }
 
 function formatRoster(roster: RunAgent[]): string {
@@ -80,13 +77,13 @@ function formatProjectRepository(project: Project): string {
   ].join('\n');
 }
 
-function formatCurrentPlan(plan: Plan | null): string {
+function formatCurrentPlan(plan: Plan | null, maxTokens: number): string {
   if (!plan) return 'Current plan: none.';
   return [
     `Current plan: v${plan.version}`,
     `Summary: ${plan.summary}`,
     'Current plan JSON:',
-    truncate(JSON.stringify(plan, null, 2), MAX_CURRENT_PLAN_CHARS),
+    truncateToTokenBudget(JSON.stringify(plan, null, 2), maxTokens),
   ].join('\n');
 }
 
@@ -94,6 +91,7 @@ function formatQuestionContext(
   plan: Plan | null,
   answers: QuestionAnswer[],
   override: QuestionOverride | null,
+  maxTokens: number,
 ): string {
   if (!plan || plan.blockingQuestions.length === 0) {
     return 'Blocking questions: none.';
@@ -114,33 +112,90 @@ function formatQuestionContext(
       `User explicitly overrode unresolved blocking questions${override.reason ? `: ${override.reason}` : '.'}`,
     );
   }
-  return truncate(lines.join('\n'), MAX_QUESTION_CONTEXT_CHARS);
+  return truncateToTokenBudget(lines.join('\n'), maxTokens);
 }
 
-function selectRecentMessages(messages: PlannerMessage[]): PlannerMessage[] {
-  const selected: PlannerMessage[] = [];
-  let characters = 0;
-
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (!message || selected.length >= MAX_CHAT_MESSAGES) break;
-
-    if (selected.length > 0 && characters + message.content.length > MAX_CHAT_HISTORY_CHARS) {
-      break;
+/**
+ * Formats planner history within a token budget while preserving the newest
+ * messages. Older messages are dropped first and the newest message is
+ * truncated only when it alone exceeds the budget.
+ */
+function formatBoundedPlannerTranscript(input: {
+  summary: string | null;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  maxTokens: number;
+}): string {
+  if (input.maxTokens <= 0) return '';
+  const kept: string[] = [];
+  let usedTokens = 0;
+  for (let index = input.messages.length - 1; index >= 0; index -= 1) {
+    const message = input.messages[index]!;
+    const line = `${message.role === 'user' ? 'User' : 'Planner'}: ${message.content}`;
+    const separatorTokens = kept.length > 0 ? estimateTextTokens('\n\n') : 0;
+    const lineTokens = estimateTextTokens(line);
+    if (kept.length === 0) {
+      const fitted =
+        lineTokens <= input.maxTokens ? line : truncateToTokenBudget(line, input.maxTokens);
+      kept.unshift(fitted);
+      usedTokens += estimateTextTokens(fitted);
+      continue;
     }
-
-    selected.unshift(message);
-    characters += message.content.length;
+    if (usedTokens + separatorTokens + lineTokens > input.maxTokens) break;
+    kept.unshift(line);
+    usedTokens += separatorTokens + lineTokens;
   }
-
-  return selected;
+  let transcript = kept.join('\n\n');
+  if (input.summary) {
+    const summaryHeader = 'Compacted conversation summary:\n';
+    const separator = transcript ? '\n\n' : '';
+    const remaining =
+      input.maxTokens - estimateTextTokens(transcript) - estimateTextTokens(separator);
+    if (remaining > 0) {
+      const summaryBlock = truncateToTokenBudget(`${summaryHeader}${input.summary}`, remaining);
+      transcript = `${summaryBlock}${separator}${transcript}`;
+    }
+  }
+  if (!transcript) return truncateToTokenBudget('(no messages yet)', input.maxTokens);
+  return truncateToTokenBudget(transcript, input.maxTokens);
 }
 
-function formatTranscript(messages: PlannerMessage[]): string {
-  if (messages.length === 0) return '(no messages yet)';
-  return messages
-    .map((message) => `${message.role === 'user' ? 'User' : 'Planner'}: ${message.content}`)
-    .join('\n\n');
+function composePlanUserContent(prelude: string, transcript: string, footer: string): string {
+  return [prelude, '', 'Planner conversation:', transcript, '', footer].join('\n');
+}
+
+/**
+ * Ensures the non-history planner payload plus tools leaves room for at least
+ * the requested history reserve, trimming the largest fixed text section if
+ * needed.
+ */
+function fitFixedPlannerPayload(input: {
+  sections: string[];
+  toolsTokens: number;
+  maxTokens: number;
+  minHistoryReserve: number;
+}): string[] {
+  const sections = [...input.sections];
+  const maxFixed = Math.max(1, input.maxTokens - input.minHistoryReserve);
+  const fixedTotal = () =>
+    input.toolsTokens + sections.reduce((total, section) => total + estimateTextTokens(section), 0);
+  while (fixedTotal() > maxFixed) {
+    const overflow = fixedTotal() - maxFixed;
+    let largestIndex = -1;
+    let largestTokens = 0;
+    sections.forEach((section, index) => {
+      const tokens = estimateTextTokens(section);
+      if (tokens > largestTokens) {
+        largestTokens = tokens;
+        largestIndex = index;
+      }
+    });
+    if (largestIndex < 0 || largestTokens <= 16) break;
+    const target = Math.max(16, largestTokens - overflow);
+    const next = truncateToTokenBudget(sections[largestIndex]!, target);
+    if (estimateTextTokens(next) >= largestTokens) break;
+    sections[largestIndex] = next;
+  }
+  return sections;
 }
 
 function issueLines(issues: PlanIssue[]): string {
@@ -254,6 +309,7 @@ export class PlannerService {
     private readonly runService: RunService,
     private readonly inference: InferenceClient,
     private readonly repositoryInspector?: RepositoryInspector,
+    private readonly contextManager: ContextManager = new ContextManager({ store, inference }),
   ) {}
 
   async chat(runId: string, message: string): Promise<RunDetail> {
@@ -270,31 +326,106 @@ export class PlannerService {
     this.store.appendPlannerMessage({ runId, role: 'user', content });
 
     try {
-      const repositoryContext = await this.repositoryContext(runId);
-      const messages = this.buildChatMessages(run, project, planner, repositoryContext);
+      const budgets = this.plannerContextBudgets();
+      const repositoryContext = truncateToTokenBudget(
+        await this.repositoryContext(runId),
+        budgets.repositoryTokens,
+      );
+      const tools = this.plannerTools(runId, planner.agent.id);
+      const recallEnabled = tools.some((tool) => tool.function.name === 'context_recall');
+      const noteEnabled = tools.some((tool) => tool.function.name === 'context_note');
+      const contextFlags = { noteEnabled, recallEnabled };
+      const rawSystemContent = this.buildChatSystemContent(
+        run,
+        project,
+        planner,
+        repositoryContext,
+        budgets,
+        contextFlags,
+      );
+      const toolsTokens = estimateToolsTokens(tools);
+      const maxTokens = this.contextManager.config.maxTokens;
+      const minHistoryReserve = Math.max(
+        16,
+        Math.min(budgets.historyTokens, Math.floor(maxTokens * 0.2)),
+      );
+      const [systemContent] = fitFixedPlannerPayload({
+        sections: [rawSystemContent],
+        toolsTokens,
+        maxTokens,
+        minHistoryReserve,
+      });
+      const fixedTokens = estimateTextTokens(systemContent!) + toolsTokens;
+      const historyBudgetTokens = Math.max(
+        0,
+        Math.min(budgets.historyTokens, maxTokens - fixedTokens - 8),
+      );
+      const prepared = await this.contextManager.preparePlannerContext({
+        runId,
+        agentId: planner.agent.id,
+        purpose: 'planner_chat',
+        history: this.store.listPlannerMessages(runId),
+        fixedTokens,
+        historyBudgetTokens,
+        contextRecallEnabled: recallEnabled,
+      });
+      const messages: InferenceMessage[] = [
+        { role: 'system', content: systemContent! },
+        ...(prepared.summaryMessage ? [prepared.summaryMessage] : []),
+        ...prepared.recentPlannerMessages.map((message) => ({
+          role: message.role,
+          content: message.content,
+        })),
+      ];
+      const messageIds: (number | null)[] = messages.map(() => null);
       const conversation = { pending: [] as InferenceMessage[] };
-      if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
-        conversation.pending.push(messages[0]);
+      if (!this.plannerHasSystemMessage(runId, planner.agent.id)) {
+        conversation.pending.push(messages[0]!);
       }
       const currentUserMessage = messages.at(-1);
       if (currentUserMessage) conversation.pending.push(currentUserMessage);
+      const pinnedHeaderCount = messages.length;
       const pendingAgentMessages = this.appendPendingPlannerAgentMessages(
         runId,
         planner.agent.id,
         messages,
         conversation,
       );
+      messageIds.push(...messages.slice(messageIds.length).map(() => null));
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
         purpose: 'planner_chat',
         messages,
+        messageIds,
         conversation,
         pendingAgentMessages,
-        tools: this.plannerTools(runId, planner.agent.id),
+        tools,
         turns: { count: 0 },
         maxTurns: this.plannerMaxTurns(runId, planner.agent.id),
         temperature: 0.2,
+        pinnedHeaderCount,
+        contextRecallEnabled: recallEnabled,
+        refreshPrompt: (current) => {
+          if (current[0]?.role === 'system') {
+            const [refreshedSystem] = fitFixedPlannerPayload({
+              sections: [
+                this.buildChatSystemContent(
+                  run,
+                  project,
+                  planner,
+                  repositoryContext,
+                  budgets,
+                  contextFlags,
+                ),
+              ],
+              toolsTokens,
+              maxTokens,
+              minHistoryReserve,
+            });
+            current[0] = { role: 'system', content: refreshedSystem! };
+          }
+        },
         toolRoundEventType: 'planner.chat.tool_round',
         maxTurnsMessage: 'The planner exceeded the configured turn limit during chat',
       });
@@ -350,19 +481,99 @@ export class PlannerService {
     const project = this.requireProject(run);
     this.assertPrdFits(project);
 
-    const repositoryContext = await this.repositoryContext(runId);
-    const messages = this.buildPlanMessages(run, project, planner, repositoryContext);
-    const conversation = { pending: [] as InferenceMessage[] };
-    if (messages[0] && !this.plannerHasSystemMessage(runId, planner.agent.id)) {
-      conversation.pending.push(messages[0]);
+    const budgets = this.plannerContextBudgets();
+    const repositoryContext = truncateToTokenBudget(
+      await this.repositoryContext(runId),
+      budgets.repositoryTokens,
+    );
+    const tools = this.plannerTools(runId, planner.agent.id);
+    const recallEnabled = tools.some((tool) => tool.function.name === 'context_recall');
+    const noteEnabled = tools.some((tool) => tool.function.name === 'context_note');
+    const contextFlags = { noteEnabled, recallEnabled };
+    const toolsTokens = estimateToolsTokens(tools);
+    const maxTokens = this.contextManager.config.maxTokens;
+    const minHistoryReserve = Math.max(
+      16,
+      Math.min(budgets.historyTokens, Math.floor(maxTokens * 0.2)),
+    );
+    const rawPlanSystem = this.buildPlanSystemContent(planner, contextFlags);
+    const rawPlanPrelude = this.buildPlanPrelude({
+      runId,
+      plannerAgentId: planner.agent.id,
+      project,
+      repositoryContext,
+      budgets,
+    });
+    const planFooter = 'Produce the complete plan JSON now.';
+    const [planSystemContent, planPrelude] = fitFixedPlannerPayload({
+      sections: [rawPlanSystem, rawPlanPrelude],
+      toolsTokens,
+      maxTokens,
+      minHistoryReserve,
+    });
+    const fixedTokens =
+      estimateTextTokens(planSystemContent!) +
+      estimateTextTokens(composePlanUserContent(planPrelude!, '', planFooter)) +
+      toolsTokens;
+    const historyBudgetTokens = Math.max(
+      0,
+      Math.min(budgets.historyTokens, maxTokens - fixedTokens - 8),
+    );
+    let prepared: PlannerContextResult;
+    try {
+      prepared = await this.contextManager.preparePlannerContext({
+        runId,
+        agentId: planner.agent.id,
+        purpose: 'planner_plan',
+        history: this.store.listPlannerMessages(runId),
+        fixedTokens,
+        historyBudgetTokens,
+        contextRecallEnabled: recallEnabled,
+      });
+    } catch (error) {
+      this.store.appendEvent({
+        runId,
+        type: 'planner.plan.failed',
+        agentId: planner.agent.id,
+        payload: {
+          attempts: 0,
+          stage: 'context_preparation',
+          code:
+            error instanceof InferenceError
+              ? error.code
+              : error instanceof AppError
+                ? error.code
+                : 'PLANNER_PLAN_CONTEXT_FAILED',
+        },
+      });
+      throw inferenceErrorToAppError(error);
     }
+    const userContent = composePlanUserContent(
+      planPrelude!,
+      formatBoundedPlannerTranscript({
+        summary: prepared.summary,
+        messages: prepared.recentPlannerMessages,
+        maxTokens: historyBudgetTokens,
+      }),
+      planFooter,
+    );
+    const messages: InferenceMessage[] = [
+      { role: 'system', content: planSystemContent! },
+      { role: 'user', content: userContent },
+    ];
+    const messageIds: (number | null)[] = messages.map(() => null);
+    const conversation = { pending: [] as InferenceMessage[] };
+    if (!this.plannerHasSystemMessage(runId, planner.agent.id)) {
+      conversation.pending.push(messages[0]!);
+    }
+    const pinnedHeaderCount = messages.length;
     const pendingAgentMessages = this.appendPendingPlannerAgentMessages(
       runId,
       planner.agent.id,
       messages,
       conversation,
     );
-    const tools = this.plannerTools(runId, planner.agent.id);
+    messageIds.push(...messages.slice(messageIds.length).map(() => null));
     const turns = { count: 0 };
     const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
     let nativeStructuredOutput = await this.detectNativeStructuredOutput();
@@ -388,6 +599,7 @@ export class PlannerService {
           agentId: planner.agent.id,
           purpose: 'planner_plan',
           messages,
+          messageIds,
           conversation,
           pendingAgentMessages,
           // Some OpenAI-compatible servers reject tools alongside a strict
@@ -398,6 +610,8 @@ export class PlannerService {
           turns,
           maxTurns,
           temperature: 0,
+          pinnedHeaderCount,
+          contextRecallEnabled: recallEnabled,
           ...(nativeStructuredOutput
             ? {
                 responseFormat: {
@@ -408,6 +622,38 @@ export class PlannerService {
                 },
               }
             : {}),
+          refreshPrompt: (current) => {
+            const refreshedPrelude = this.buildPlanPrelude({
+              runId,
+              plannerAgentId: planner.agent.id,
+              project,
+              repositoryContext,
+              budgets,
+            });
+            const [refreshedSystem, fittedPrelude] = fitFixedPlannerPayload({
+              sections: [this.buildPlanSystemContent(planner, contextFlags), refreshedPrelude],
+              toolsTokens,
+              maxTokens,
+              minHistoryReserve,
+            });
+            if (current[0]?.role === 'system') {
+              current[0] = { role: 'system', content: refreshedSystem! };
+            }
+            if (current[1]?.role === 'user') {
+              current[1] = {
+                role: 'user',
+                content: composePlanUserContent(
+                  fittedPrelude!,
+                  formatBoundedPlannerTranscript({
+                    summary: prepared.summary,
+                    messages: prepared.recentPlannerMessages,
+                    maxTokens: historyBudgetTokens,
+                  }),
+                  planFooter,
+                ),
+              };
+            }
+          },
           toolRoundEventType: 'planner.plan.tool_round',
           maxTurnsMessage: 'The planner exceeded the configured turn limit while drafting a plan',
         });
@@ -527,16 +773,27 @@ export class PlannerService {
     });
   }
 
-  private buildChatMessages(
+  private plannerContextBudgets(): PlannerContextBudgets {
+    const maxTokens = this.contextManager.config.maxTokens;
+    return {
+      prdTokens: Math.max(1, Math.floor(maxTokens * 0.28)),
+      repositoryTokens: Math.max(1, Math.floor(maxTokens * 0.1)),
+      planTokens: Math.max(1, Math.floor(maxTokens * 0.12)),
+      questionTokens: Math.max(1, Math.floor(maxTokens * 0.04)),
+      historyTokens: Math.max(1, Math.floor(maxTokens * 0.2)),
+    };
+  }
+
+  private buildChatSystemContent(
     run: Run,
     project: Project,
     planner: { agent: RunAgent; prompt: string },
     repositoryContext: string,
-  ): InferenceMessage[] {
-    const history = this.store.listPlannerMessages(run.id);
-    const selected = selectRecentMessages(history);
+    budgets: PlannerContextBudgets,
+    contextFlags: { noteEnabled: boolean; recallEnabled: boolean },
+  ): string {
     const plan = this.store.getPlan(run.id);
-    const system = [
+    const lines = [
       planner.prompt,
       '',
       '## Chat mode',
@@ -549,6 +806,19 @@ export class PlannerService {
       'Structured blocking questions and assumptions live in the plan artifact; use Draft plan to capture them and to redraft after answers.',
       'You can call the read-only repository tools repo_list, repo_read, and repo_search when they are provided to inspect files beyond the bounded snapshot.',
       'The repository inspection below is read-only and bounded. Use it and the tools to ground answers in the current repository; do not claim to have inspected files you did not read.',
+      'Earliest planner messages may be replaced by a compaction summary when the context grows large. Original messages and tool results remain durably stored.',
+    ];
+    if (contextFlags.noteEnabled) {
+      lines.push(
+        'Use context_note to save persistent working notes that survive compaction and future chats.',
+      );
+    }
+    if (contextFlags.recallEnabled) {
+      lines.push(
+        'Use context_recall to retrieve relevant notes, earlier messages, tool calls, or evidence when needed.',
+      );
+    }
+    lines.push(
       '',
       `Project: ${project.name}`,
       formatProjectRepository(project),
@@ -557,7 +827,7 @@ export class PlannerService {
       '',
       'PRD:',
       '<prd>',
-      truncate(project.prdMarkdown, MAX_PRD_CHARS),
+      truncateToTokenBudget(project.prdMarkdown, budgets.prdTokens),
       '</prd>',
       '',
       'Configured roster:',
@@ -566,31 +836,25 @@ export class PlannerService {
       'Communication topology:',
       formatCommunicationTopology(this.store, run.id),
       '',
-      formatCurrentPlan(plan),
+      formatCurrentPlan(plan, budgets.planTokens),
       '',
       formatQuestionContext(
         plan,
         plan ? this.store.listQuestionAnswers(run.id, plan.version) : [],
         plan ? this.store.getQuestionOverride(run.id, plan.version) : null,
+        budgets.questionTokens,
       ),
-    ].join('\n');
-
-    const messages: InferenceMessage[] = [{ role: 'system', content: system }];
-    for (const message of selected) {
-      messages.push({ role: message.role, content: message.content });
-    }
-    return messages;
+      '',
+      this.contextManager.formatWorkingNotesForPrompt(run.id, planner.agent.id),
+    );
+    return lines.join('\n');
   }
 
-  private buildPlanMessages(
-    run: Run,
-    project: Project,
+  private buildPlanSystemContent(
     planner: { agent: RunAgent; prompt: string },
-    repositoryContext: string,
-  ): InferenceMessage[] {
-    const history = selectRecentMessages(this.store.listPlannerMessages(run.id));
-    const plan = this.store.getPlan(run.id);
-    const system = [
+    contextFlags: { noteEnabled: boolean; recallEnabled: boolean },
+  ): string {
+    const lines = [
       planner.prompt,
       '',
       '## Plan artifact mode',
@@ -605,46 +869,58 @@ export class PlannerService {
       'The repository inspection is read-only and bounded. Do not claim to have inspected files you did not read.',
       'For existing repositories, use the inspection and tools to avoid re-planning functionality that already exists and to map new work to the actual structure.',
       'Keep the design concise (aim for under 1,500 words) and use the minimum number of tasks that satisfies the PRD. Do not repeat the PRD verbatim inside designMarkdown.',
-      '',
-      'Plan JSON Schema:',
-      JSON.stringify(PLAN_JSON_SCHEMA, null, 2),
-    ].join('\n');
+      'A compaction summary may replace earlier planner messages.',
+    ];
+    if (contextFlags.noteEnabled) {
+      lines.push('Use context_note to save durable notes across chats and compaction.');
+    }
+    if (contextFlags.recallEnabled) {
+      lines.push(
+        'Use context_recall when you need durable notes or historical details compacted away.',
+      );
+    }
+    lines.push('', 'Plan JSON Schema:', JSON.stringify(PLAN_JSON_SCHEMA, null, 2));
+    return lines.join('\n');
+  }
 
-    const user = [
-      `Project: ${project.name}`,
-      formatProjectRepository(project),
+  private buildPlanPrelude(input: {
+    runId: string;
+    plannerAgentId: string;
+    project: Project;
+    repositoryContext: string;
+    budgets: PlannerContextBudgets;
+  }): string {
+    const plan = this.store.getPlan(input.runId);
+    return [
+      `Project: ${input.project.name}`,
+      formatProjectRepository(input.project),
       '',
-      repositoryContext,
+      input.repositoryContext,
       '',
       'PRD:',
       '<prd>',
-      truncate(project.prdMarkdown, MAX_PRD_CHARS),
+      truncateToTokenBudget(input.project.prdMarkdown, input.budgets.prdTokens),
       '</prd>',
       '',
       'Configured roster:',
-      formatRoster(this.store.listRunAgents(run.id).filter((agent) => agent.status !== 'retired')),
+      formatRoster(
+        this.store.listRunAgents(input.runId).filter((agent) => agent.status !== 'retired'),
+      ),
       '',
       'Communication topology:',
-      formatCommunicationTopology(this.store, run.id),
+      formatCommunicationTopology(this.store, input.runId),
       '',
-      formatCurrentPlan(plan),
+      formatCurrentPlan(plan, input.budgets.planTokens),
       '',
       formatQuestionContext(
         plan,
-        plan ? this.store.listQuestionAnswers(run.id, plan.version) : [],
-        plan ? this.store.getQuestionOverride(run.id, plan.version) : null,
+        plan ? this.store.listQuestionAnswers(input.runId, plan.version) : [],
+        plan ? this.store.getQuestionOverride(input.runId, plan.version) : null,
+        input.budgets.questionTokens,
       ),
       '',
-      'Planner conversation:',
-      formatTranscript(history),
-      '',
-      'Produce the complete plan JSON now.',
+      this.contextManager.formatWorkingNotesForPrompt(input.runId, input.plannerAgentId),
     ].join('\n');
-
-    return [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ];
   }
 
   private plannerRepositoryTools(): InferenceFunctionTool[] {
@@ -659,7 +935,24 @@ export class PlannerService {
     if (config && agentToolIsEnabled(config.tools, 'agent_message')) {
       tools.push(agentMessageToolDefinition);
     }
+    if (config && agentToolIsEnabled(config.tools, 'context_note')) {
+      tools.push(contextNoteToolDefinition);
+    }
+    if (config && agentToolIsEnabled(config.tools, 'context_recall')) {
+      tools.push(contextRecallToolDefinition);
+    }
     return tools;
+  }
+
+  private serializePlannerToolOutcome(outcome: RepositoryToolOutcome): string {
+    return serializeValueWithinTokenBudget(
+      {
+        ok: outcome.ok,
+        output: outcome.output,
+        error: outcome.error,
+      },
+      this.contextManager.config.toolOutputTokens,
+    );
   }
 
   private appendPendingPlannerAgentMessages(
@@ -720,6 +1013,20 @@ export class PlannerService {
             }
           : { ok: false, error: result.error };
       }
+    } else if (call.name === 'context_note') {
+      outcome = this.contextManager.executeContextNoteTool({
+        runId,
+        agentId,
+        arguments: call.arguments,
+      });
+    } else if (call.name === 'context_recall') {
+      outcome = this.contextManager.executeContextRecallTool({
+        runId,
+        agentId,
+        includePlannerMessages: true,
+        runWide: true,
+        arguments: call.arguments,
+      });
     } else {
       try {
         outcome = await this.repositoryInspector!.runTool!(runId, call.name, call.arguments);
@@ -755,13 +1062,16 @@ export class PlannerService {
     input: {
       runId: string;
       agentId: string;
+      messages: InferenceMessage[];
+      messageIds: (number | null)[];
       conversation: { pending: InferenceMessage[] };
     },
-    inferenceRequestId: number,
-  ): void {
+    inferenceRequestId: number | null,
+  ): number[] {
     const pending = input.conversation.pending.splice(0);
+    const ids: number[] = [];
     for (const message of pending) {
-      this.store.appendConversationMessage({
+      const record = this.store.appendConversationMessage({
         runId: input.runId,
         agentId: input.agentId,
         inferenceRequestId,
@@ -771,7 +1081,11 @@ export class PlannerService {
         toolCallId: message.toolCallId ?? null,
         toolCalls: message.toolCalls ?? [],
       });
+      ids.push(record.id);
+      const index = input.messages.indexOf(message);
+      if (index >= 0) input.messageIds[index] = record.id;
     }
+    return ids;
   }
 
   private async requestWithPlannerTools(input: {
@@ -779,6 +1093,7 @@ export class PlannerService {
     agentId: string;
     purpose: string;
     messages: InferenceMessage[];
+    messageIds: (number | null)[];
     conversation: { pending: InferenceMessage[] };
     pendingAgentMessages: AgentMessage[];
     tools: InferenceFunctionTool[];
@@ -786,6 +1101,9 @@ export class PlannerService {
     maxTurns: number;
     temperature: number;
     responseFormat?: InferenceChatRequest['responseFormat'];
+    refreshPrompt?: (messages: InferenceMessage[]) => void;
+    pinnedHeaderCount: number;
+    contextRecallEnabled: boolean;
     toolRoundEventType: string;
     maxTurnsMessage: string;
   }): Promise<InferenceChatResponse> {
@@ -798,6 +1116,24 @@ export class PlannerService {
         );
       }
 
+      // Persist pending messages before compaction so conversation history
+      // keeps original message rows before any compaction summary row.
+      const pendingIds = this.persistPendingPlannerMessages(input, null);
+      input.refreshPrompt?.(input.messages);
+      const compaction = await this.contextManager.maybeCompactPlannerRequestContext({
+        runId: input.runId,
+        agentId: input.agentId,
+        purpose: input.purpose === 'planner_plan' ? 'planner_plan' : 'planner_chat',
+        messages: input.messages,
+        messageIds: input.messageIds,
+        pinnedCount: input.pinnedHeaderCount,
+        tools: input.tools,
+        contextRecallEnabled: input.contextRecallEnabled,
+      });
+      if (compaction.compacted) {
+        input.messages.splice(0, input.messages.length, ...compaction.messages);
+        input.messageIds.splice(0, input.messageIds.length, ...compaction.messageIds);
+      }
       const request: InferenceChatRequest = {
         messages: [...input.messages],
         temperature: input.temperature,
@@ -810,7 +1146,9 @@ export class PlannerService {
         purpose: input.purpose,
         request,
       });
-      this.persistPendingPlannerMessages(input, requestRecord.id);
+      if (pendingIds.length > 0) {
+        this.store.updateConversationMessagesInferenceRequest(pendingIds, requestRecord.id);
+      }
       const startedAt = Date.now();
       let response: InferenceChatResponse;
       try {
@@ -884,6 +1222,7 @@ export class PlannerService {
         toolCalls: response.toolCalls,
       };
       input.messages.push(assistantMessage);
+      input.messageIds.push(null);
       input.conversation.pending.push(assistantMessage);
       this.persistPendingPlannerMessages(input, requestRecord.id);
       if (input.pendingAgentMessages.length > 0) {
@@ -931,9 +1270,10 @@ export class PlannerService {
           role: 'tool',
           name: call.name,
           toolCallId: call.id,
-          content: serializePlannerToolOutcome(outcome),
+          content: this.serializePlannerToolOutcome(outcome),
         };
         input.messages.push(toolMessage);
+        input.messageIds.push(null);
         input.conversation.pending.push(toolMessage);
         this.persistPendingPlannerMessages(input, requestRecord.id);
         const checkpoint = this.store.appendCheckpoint({
@@ -1043,10 +1383,12 @@ export class PlannerService {
   }
 
   private assertPrdFits(project: Project): void {
-    if (project.prdMarkdown.length > MAX_PRD_CHARS) {
+    const maxTokens = this.plannerContextBudgets().prdTokens;
+    const prdTokens = estimateTextTokens(project.prdMarkdown);
+    if (prdTokens > maxTokens) {
       throw unprocessable(
         'PRD_TOO_LARGE_FOR_PLANNER',
-        `The PRD is too large for the planner context (${project.prdMarkdown.length} characters; maximum ${MAX_PRD_CHARS})`,
+        `The PRD is too large for the planner context (about ${prdTokens} tokens; maximum ${maxTokens} tokens)`,
       );
     }
   }

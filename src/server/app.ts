@@ -12,6 +12,11 @@ import { redactText, redactValue } from './redaction';
 import { registerApi } from './routes';
 import { AgentRuntime } from './services/agent-runtime';
 import { ConfigurationLock } from './services/configuration-lock';
+import {
+  ContextManager,
+  loadContextManagementConfig,
+  type ContextManagementConfig,
+} from './services/context-manager';
 import { EnvironmentConfigService } from './services/environment-config-service';
 import { ExecutionScheduler } from './services/execution-scheduler';
 import { IntegrationService } from './services/integration-service';
@@ -47,6 +52,8 @@ export interface BuildAppOptions {
   executionScheduler?: ExecutionScheduler;
   integrationService?: IntegrationService;
   repositoryInspector?: RepositoryInspector;
+  contextManager?: ContextManager;
+  contextConfig?: Partial<ContextManagementConfig>;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
@@ -129,6 +136,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       : null;
   const worktreeService = options.worktreeService ?? realWorktrees;
   const worktreeCleaner = options.worktreeCleaner ?? realWorktrees;
+  const contextManager =
+    options.contextManager ??
+    new ContextManager({
+      store,
+      inference: inferenceClient,
+      config: loadContextManagementConfig(process.env, options.contextConfig),
+    });
   const agentRuntime =
     options.agentRuntime ??
     (realWorktrees && vmCommandExecutor
@@ -137,6 +151,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           inference: inferenceClient,
           vm: vmCommandExecutor,
           worktrees: realWorktrees,
+          contextManager,
         })
       : null);
   const integrationService =
@@ -169,16 +184,6 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           finalizer: finalizer ?? undefined,
         })
       : null);
-  const service = new RunService(
-    store,
-    options.agentsDir,
-    8,
-    runWorkspaceService ?? undefined,
-    worktreeService ?? undefined,
-    executionScheduler ?? undefined,
-    finalizer ?? undefined,
-    configurationLock,
-  );
   const repositoryInspector =
     options.repositoryInspector ??
     (vmCommandExecutor && options.vmConfig
@@ -188,11 +193,24 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
+  const service = new RunService(
+    store,
+    options.agentsDir,
+    8,
+    runWorkspaceService ?? undefined,
+    worktreeService ?? undefined,
+    executionScheduler ?? undefined,
+    finalizer ?? undefined,
+    configurationLock,
+    contextManager.config.maxTokens,
+    typeof repositoryInspector?.runTool === 'function',
+  );
   const plannerService = new PlannerService(
     store,
     service,
     inferenceClient,
     repositoryInspector ?? undefined,
+    contextManager,
   );
 
   if (vmService) {

@@ -169,14 +169,19 @@ Implemented:
   - expanded redaction for common token formats, private keys, URL credentials, authorization headers, cookies, and JSON/key-value assignments
   - sensitive object keys are redacted recursively, including configured secret values registered in-process; run-configuration redaction preserves user-controlled identifier maps (such as template keys `token`, `secret`, `password`, `api-key`, and `client-secret`) and environment snapshot values so versions round-trip without corruption
   - redaction covers run snapshots/events, plans, task attempts/evidence, Git operation metadata/errors, VM errors, API error responses, and agent tool outcomes before they return to the model; Fastify logger headers are redacted
-- React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, communication topology editing, live agent graph and edge message transcript, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, final report, acceptance, recovery controls, and event inspection
+- Context management:
+  - token-based context sizing across task-agent prompts, planner chat/plan prompts, tool outcomes, and summaries (not a per-task token budget)
+  - automatic summarization/compaction when estimated working context exceeds the configurable trigger, retaining the pinned system prompt and a recent message tail while replacing older turns with a persisted summary; covers task-agent loops and planner chat/plan synthesis
+  - durable `context_compactions` records (scope, summary, source message ids, token counts before/after, metadata) and `context.compacted` events; original conversation messages, planner messages, tool calls, and tool results remain durably stored and searchable
+  - persistent working notes in `working_notes` with `context_note` and `context_recall` tools (planner tools are enabled by template), automatic note injection into agent/planner prompts, and redacted retrieval across notes, messages, tool calls, agent messages, task evidence, and compaction summaries
+  - `GET /api/runs/:id/compactions`, `GET /api/runs/:id/working-notes` (with `/notes` alias), execution-history exposure, and observability-panel rendering for compactions and working notes
+- React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, communication topology editing, live agent graph and edge message transcript, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, context compactions and working notes, final report, acceptance, recovery controls, and event inspection
 
 The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
 
 Not implemented yet:
 
 - Run workspace cleanup and retention policy for workspaces and integration worktrees
-- Context summarization/compaction, persistent working notes, and historical context retrieval
 - Tailscale/`launchd` deployment automation and backup/recovery/architecture/security docs
 - Authentication or multi-user access
 - Editing VM connection details from the browser; they remain host-local `.env` settings displayed by the environment panel
@@ -236,6 +241,19 @@ Environment variables:
 | `TENSORFOLD_API_KEY`    | none                    | Bearer token for TensorFold; required when the server enforces it |
 | `TENSORFOLD_TIMEOUT_MS` | `300000`                | Per-request inference timeout                                     |
 | `TENSORFOLD_MAX_TOKENS` | `16384`                 | Output-token headroom; reasoning models need a meaningful budget  |
+
+Context management variables (estimated input context sizing, not per-task token budgets):
+
+| Variable                                | Default | Purpose                                                          |
+| --------------------------------------- | ------- | ---------------------------------------------------------------- |
+| `SPEC_LATHE_CONTEXT_MAX_TOKENS`         | `96000` | Estimated input working-context budget for planner/task sizing   |
+| `SPEC_LATHE_CONTEXT_TRIGGER_TOKENS`     | `72000` | Estimated request size that triggers automatic compaction        |
+| `SPEC_LATHE_CONTEXT_RECENT_TOKENS`      | `24000` | Recent message tokens retained verbatim after compaction         |
+| `SPEC_LATHE_CONTEXT_SUMMARY_TOKENS`     | `4000`  | Maximum tokens retained for a compaction summary                 |
+| `SPEC_LATHE_CONTEXT_TOOL_OUTPUT_TOKENS` | `4000`  | Maximum tokens of a tool outcome sent back to the model          |
+| `SPEC_LATHE_CONTEXT_NOTES_TOKENS`       | `2000`  | Maximum tokens of persistent working notes injected into prompts |
+
+Defaults shown are for the default `maxTokens` (`96000`); other context settings derive proportionally when only `SPEC_LATHE_CONTEXT_MAX_TOKENS` is set. Invalid relationships are rejected (trigger must not exceed max, recent must be less than trigger, and summary + recent must be less than trigger), and `maxTokens` is enforced as a hard request bound even when compaction or deterministic content trimming is required.
 
 Tart VM variables (Mac Studio execution host only; VM features are disabled when `SPEC_LATHE_TART_VM_NAME` is unset):
 

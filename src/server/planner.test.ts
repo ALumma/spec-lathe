@@ -9,6 +9,7 @@ import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
 import { PlannerService } from './services/planner-service';
 import { RunService } from './services/run-service';
+import { ContextManager, estimateRequestTokens } from './services/context-manager';
 import { sendAgentMessage } from './services/communication-topology';
 import { InferenceError } from './inference/errors';
 import type { RepositoryInspector } from './services/repository-inspector';
@@ -291,6 +292,8 @@ describe('planner chat and plan synthesis', () => {
     expect(request?.messages[0]?.content).toContain('Build a thing with approval.');
     expect(request?.messages[0]?.content).toContain('git@github.com:example/planner-test.git');
     expect(request?.messages[0]?.content).toContain('role: reviewer');
+    expect(request?.messages[0]?.content).not.toContain('Use context_note');
+    expect(request?.messages[0]?.content).not.toContain('Use context_recall');
     expect(request?.messages.at(-1)).toMatchObject({
       role: 'user',
       content: 'What do you need from me?',
@@ -348,6 +351,329 @@ describe('planner chat and plan synthesis', () => {
     });
     expect(agentHistory.statusCode).toBe(200);
     expect(agentHistory.json().messages).toHaveLength(3);
+  });
+
+  it('compacts planner history by token budget and reuses the summary in plan synthesis', async () => {
+    const contextApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      inferenceClient: inference,
+      contextConfig: {
+        maxTokens: 2000,
+        compactionTriggerTokens: 100,
+        recentTokens: 30,
+        summaryTokens: 60,
+        toolOutputTokens: 200,
+        notesTokens: 60,
+      },
+    });
+    await contextApp.ready();
+    try {
+      const runId = await startRun(contextApp);
+      inference.responses.push(chatResponse('a'.repeat(400)));
+      const first = await contextApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'First question' },
+      });
+      expect(first.statusCode).toBe(200);
+
+      inference.responses.push(
+        chatResponse('Planner summary of earlier chat.'),
+        chatResponse('Short answer.'),
+      );
+      const second = await contextApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'Second question' },
+      });
+      expect(second.statusCode).toBe(200);
+      expect(inference.requests).toHaveLength(3);
+      expect(inference.requests[1]?.messages[0]?.content).toContain('You compact working context');
+      const secondChatRequest = inference.requests[2]!;
+      expect(
+        secondChatRequest.messages.some((message) =>
+          message.content?.includes('Planner summary of earlier chat.'),
+        ),
+      ).toBe(true);
+      expect(
+        secondChatRequest.messages.some((message) => message.content?.includes('First question')),
+      ).toBe(false);
+
+      const compactionsResponse = await contextApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}/compactions`,
+      });
+      expect(compactionsResponse.statusCode).toBe(200);
+      expect(compactionsResponse.json().compactions).toEqual([
+        expect.objectContaining({
+          scope: 'planner',
+          summary: 'Planner summary of earlier chat.',
+          compactedMessageCount: 2,
+        }),
+      ]);
+
+      const historyResponse = await contextApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}/history`,
+      });
+      expect(historyResponse.json().compactions).toHaveLength(1);
+      expect(historyResponse.json().workingNotes).toEqual([]);
+
+      const detail = await contextApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}`,
+      });
+      expect(detail.json().messages.map((message: { role: string }) => message.role)).toEqual([
+        'user',
+        'assistant',
+        'user',
+        'assistant',
+      ]);
+
+      inference.responses.push(chatResponse(JSON.stringify(plan())));
+      const planResponse = await contextApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/plan`,
+      });
+      expect(planResponse.statusCode).toBe(200);
+      expect(inference.requests).toHaveLength(4);
+      const planRequest = inference.requests[3]!;
+      const planUser = planRequest.messages.find((message) => message.role === 'user');
+      expect(planUser?.content).toContain('Compacted conversation summary:');
+      expect(planUser?.content).toContain('Planner summary of earlier chat.');
+      expect(planUser?.content).toContain('Second question');
+      expect(planUser?.content).toContain('Short answer.');
+      expect(planUser?.content).not.toContain('First question');
+    } finally {
+      await contextApp.close();
+    }
+  });
+
+  it('exposes planner context_note and context_recall tools when the template enables them', async () => {
+    const toolAgentsDir = await mkdtemp(join(tmpdir(), 'spec-lathe-planner-context-tools-'));
+    try {
+      await Promise.all([
+        writeFile(
+          join(toolAgentsDir, 'planner.md'),
+          templateMarkdown({
+            key: 'planner',
+            name: 'Planner',
+            role: 'planner',
+            locked: true,
+            tools: ['context_note', 'context_recall'],
+          }),
+        ),
+        writeFile(
+          join(toolAgentsDir, 'worker.md'),
+          templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+        ),
+        writeFile(
+          join(toolAgentsDir, 'reviewer.md'),
+          templateMarkdown({ key: 'reviewer', name: 'Reviewer', role: 'reviewer' }),
+        ),
+      ]);
+      const toolApp = await buildApp({
+        dbPath: ':memory:',
+        agentsDir: toolAgentsDir,
+        logger: false,
+        inferenceClient: inference,
+      });
+      await toolApp.ready();
+      try {
+        const runId = await startRun(toolApp);
+        inference.responses.push(
+          toolCallResponse([
+            {
+              id: 'note-1',
+              name: 'context_note',
+              args: { key: 'planner-note', content: 'Remember the planner marker.' },
+            },
+          ]),
+          toolCallResponse([
+            {
+              id: 'recall-1',
+              name: 'context_recall',
+              args: { query: 'planner marker', scope: 'all', limit: 5 },
+            },
+          ]),
+          chatResponse('Recalled the planner note.'),
+        );
+        const response = await toolApp.inject({
+          method: 'POST',
+          url: `/api/runs/${runId}/planner/messages`,
+          payload: { message: 'What did we decide?' },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(inference.requests).toHaveLength(3);
+        expect(inference.requests[0]?.tools?.map((tool) => tool.function.name)).toEqual([
+          'context_note',
+          'context_recall',
+        ]);
+        const historyResponse = await toolApp.inject({
+          method: 'GET',
+          url: `/api/runs/${runId}/history`,
+        });
+        expect(historyResponse.json().workingNotes).toEqual([
+          expect.objectContaining({
+            key: 'planner-note',
+            content: 'Remember the planner marker.',
+          }),
+        ]);
+        const recallCall = historyResponse
+          .json()
+          .toolCalls.find((call: { toolName: string }) => call.toolName === 'context_recall');
+        expect(recallCall?.output).toContain('planner-note');
+        expect(inference.requests[1]?.messages[0]?.content).toContain(
+          'Remember the planner marker.',
+        );
+      } finally {
+        await toolApp.close();
+      }
+    } finally {
+      await rm(toolAgentsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compacts planner tool rounds inside the per-request loop', async () => {
+    const runTool = vi.fn().mockResolvedValue({ ok: true, output: 'x'.repeat(4000) });
+    const toolApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      inferenceClient: inference,
+      repositoryInspector: {
+        inspect: vi.fn().mockResolvedValue({ snapshot: null, error: 'inspection unavailable' }),
+        runTool,
+      },
+      contextConfig: {
+        maxTokens: 4000,
+        compactionTriggerTokens: 500,
+        recentTokens: 40,
+        summaryTokens: 80,
+        toolOutputTokens: 120,
+        notesTokens: 60,
+      },
+    });
+    await toolApp.ready();
+    try {
+      const runId = await startRun(toolApp);
+      inference.responses.push(
+        toolCallResponse([
+          { id: 'call-1', name: 'repo_read', args: { path: 'src/a.ts' } },
+          { id: 'call-2', name: 'repo_read', args: { path: 'src/b.ts' } },
+        ]),
+        toolCallResponse([
+          { id: 'call-3', name: 'repo_read', args: { path: 'src/c.ts' } },
+          { id: 'call-4', name: 'repo_read', args: { path: 'src/d.ts' } },
+        ]),
+        chatResponse('Compacted planner tool round summary.'),
+        chatResponse('Completed after tool-round compaction.'),
+      );
+
+      const response = await toolApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'Inspect the files.' },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(inference.requests).toHaveLength(4);
+      expect(
+        inference.requests.filter((request) =>
+          request.messages[0]?.content?.includes('You compact working context'),
+        ),
+      ).toHaveLength(1);
+      const finalRequest = inference.requests[3]!;
+      expect(finalRequest.messages[0]?.role).toBe('system');
+      expect(finalRequest.messages[1]?.content).toContain('Inspect the files.');
+      expect(
+        finalRequest.messages.some((message) =>
+          message.content?.includes('Compacted planner tool round summary.'),
+        ),
+      ).toBe(true);
+      for (const request of inference.requests) {
+        expect(estimateRequestTokens(request.messages, request.tools ?? [])).toBeLessThanOrEqual(
+          4000,
+        );
+      }
+
+      const historyResponse = await toolApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}/history`,
+      });
+      const history = historyResponse.json();
+      expect(history.compactions).toEqual([
+        expect.objectContaining({
+          scope: 'planner',
+          summary: 'Compacted planner tool round summary.',
+          metadata: expect.objectContaining({ kind: 'planner_request_summary' }),
+        }),
+      ]);
+      expect(history.toolCalls).toHaveLength(4);
+      expect(
+        history.messages.some((message: { content: string | null }) =>
+          message.content?.includes('Compacted planner tool round summary.'),
+        ),
+      ).toBe(true);
+    } finally {
+      await toolApp.close();
+    }
+  });
+
+  it('maps compaction inference failures during plan context preparation', async () => {
+    const contextApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      inferenceClient: inference,
+      contextConfig: {
+        maxTokens: 6000,
+        compactionTriggerTokens: 100,
+        recentTokens: 30,
+        summaryTokens: 60,
+        toolOutputTokens: 200,
+        notesTokens: 60,
+      },
+    });
+    await contextApp.ready();
+    try {
+      const runId = await startRun(contextApp);
+      inference.responses.push(chatResponse('ok'));
+      const chat = await contextApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'q'.repeat(400) },
+      });
+      expect(chat.statusCode).toBe(200);
+
+      inference.responses.push(
+        new InferenceError('TensorFold unavailable', { code: 'TENSORFOLD_UNAVAILABLE' }),
+      );
+      const planResponse = await contextApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/plan`,
+      });
+      expect(planResponse.statusCode).toBe(503);
+      expect(planResponse.json().error.code).toBe('TENSORFOLD_UNAVAILABLE');
+      const detail = await contextApp.inject({
+        method: 'GET',
+        url: `/api/runs/${runId}`,
+      });
+      expect(detail.json().plan).toBeNull();
+      expect(
+        detail
+          .json()
+          .events.some(
+            (event: { type: string; payload: { code?: string; stage?: string } }) =>
+              event.type === 'planner.plan.failed' &&
+              event.payload.code === 'TENSORFOLD_UNAVAILABLE' &&
+              event.payload.stage === 'context_preparation',
+          ),
+      ).toBe(true);
+    } finally {
+      await contextApp.close();
+    }
   });
 
   it('does not duplicate reconstructed planner messages across consecutive chat turns', async () => {
@@ -1103,6 +1429,114 @@ describe('planner chat and plan synthesis', () => {
     } finally {
       db.close();
       await rm(messagingDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists pending planner messages before compaction summaries and tracks request source IDs', async () => {
+    const orderingDir = await mkdtemp(join(tmpdir(), 'spec-lathe-planner-ordering-'));
+    await Promise.all([
+      writeFile(
+        join(orderingDir, 'planner.md'),
+        templateMarkdown({
+          key: 'planner',
+          name: 'Planner',
+          role: 'planner',
+          locked: true,
+          tools: ['shell', 'agent_message'],
+        }),
+      ),
+      writeFile(
+        join(orderingDir, 'worker.md'),
+        templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+      ),
+    ]);
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    try {
+      const localInference = new FakeInferenceClient();
+      const runService = new RunService(store, orderingDir);
+      const contextManager = new ContextManager({
+        store,
+        inference: localInference,
+        config: {
+          maxTokens: 5000,
+          compactionTriggerTokens: 500,
+          recentTokens: 40,
+          summaryTokens: 80,
+          toolOutputTokens: 150,
+          notesTokens: 60,
+        },
+      });
+      const plannerService = new PlannerService(
+        store,
+        runService,
+        localInference,
+        undefined,
+        contextManager,
+      );
+      const project = runService.createProject({
+        name: 'Planner ordering project',
+        prdMarkdown: '# PRD\n\nCoordinate pending agent updates.',
+        repoUrl: 'git@github.com:example/planner-ordering.git',
+      });
+      const created = await runService.createRun(project.id, { worker: 1 }, [
+        { source: 'worker:1', target: 'planner:1' },
+      ]);
+      const runId = created.run.id;
+      await runService.startRun(runId);
+      const roster = store.listRunAgents(runId);
+      const planner = roster.find((agent) => agent.role === 'planner')!;
+      const worker = roster.find((agent) => agent.role === 'worker')!;
+      for (const index of [1, 2]) {
+        const sent = sendAgentMessage({
+          store,
+          runId,
+          sender: worker,
+          recipientRef: 'planner:1',
+          content: `Pending update ${index}: ${'u'.repeat(2000)}`,
+        });
+        expect(sent.ok).toBe(true);
+      }
+      localInference.responses.push(
+        chatResponse('Pending summary.'),
+        chatResponse('Handled pending updates.'),
+      );
+
+      await plannerService.chat(runId, 'Coordinate the pending updates.');
+
+      const rows = store.listConversationMessages(runId, { agentId: planner.id });
+      const summaryIndex = rows.findIndex((message) =>
+        message.content?.includes('Pending summary.'),
+      );
+      const agentRows = rows
+        .map((message, index) => ({ message, index }))
+        .filter(({ message }) => message.content?.includes('Agent message from Worker 1'));
+      expect(agentRows).toHaveLength(2);
+      expect(summaryIndex).toBeGreaterThan(agentRows[1]!.index);
+      expect(rows[0]?.role).toBe('system');
+      expect(rows[0]!.id).toBeLessThan(rows[1]!.id);
+      expect(rows[1]!.id).toBeLessThan(agentRows[0]!.message.id);
+      expect(agentRows[0]!.message.id).toBeLessThan(agentRows[1]!.message.id);
+      expect(agentRows[1]!.message.id).toBeLessThan(rows[summaryIndex]!.id);
+
+      const compactions = store.listContextCompactions(runId);
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        scope: 'planner',
+        metadata: expect.objectContaining({ kind: 'planner_request_summary' }),
+      });
+      expect(compactions[0]!.compactedMessageCount).toBeGreaterThan(0);
+      expect(compactions[0]!.sourceMessageIds).toEqual(
+        expect.arrayContaining([agentRows[0]!.message.id, agentRows[1]!.message.id]),
+      );
+      for (const request of localInference.requests) {
+        expect(estimateRequestTokens(request.messages, request.tools ?? [])).toBeLessThanOrEqual(
+          5000,
+        );
+      }
+    } finally {
+      db.close();
+      await rm(orderingDir, { recursive: true, force: true });
     }
   });
 });

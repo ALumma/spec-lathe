@@ -2009,3 +2009,129 @@ describe('RunService repository credential gate', () => {
     }
   });
 });
+
+describe('RunService context tool schema validation', () => {
+  let agentsDir: string;
+  let db: DatabaseConnection;
+  let store: Store;
+
+  beforeAll(async () => {
+    agentsDir = await mkdtemp(join(tmpdir(), 'spec-lathe-run-context-budget-'));
+    await Promise.all([
+      writeFile(
+        join(agentsDir, 'planner.md'),
+        templateMarkdown({ key: 'planner', name: 'Planner', role: 'planner', locked: true }),
+      ),
+      writeFile(
+        join(agentsDir, 'worker.md'),
+        templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+      ),
+      writeFile(
+        join(agentsDir, 'reviewer.md'),
+        templateMarkdown({ key: 'reviewer', name: 'Reviewer', role: 'reviewer' }),
+      ),
+    ]);
+  });
+
+  afterAll(async () => {
+    await rm(agentsDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    db = openDatabase(':memory:');
+    store = new Store(db);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function createProject(service: RunService) {
+    return service.createProject({
+      name: 'Context budget project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+  }
+
+  it('rejects run creation when active tool schemas exceed the context maxTokens budget', async () => {
+    const limited = new RunService(
+      store,
+      agentsDir,
+      8,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      128,
+    );
+    const project = createProject(limited);
+    await expect(limited.createRun(project.id, { worker: 1, reviewer: 1 })).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'CONTEXT_TOOL_SCHEMA_TOO_LARGE',
+      details: expect.objectContaining({
+        toolsTokens: expect.any(Number),
+        maxTokens: 128,
+      }),
+    });
+    expect(store.listRunsForProject(project.id)).toEqual([]);
+  });
+
+  it('rejects starting execution as a configuration error without creating worktrees or task attempts', async () => {
+    const generous = new RunService(store, agentsDir);
+    const project = createProject(generous);
+    const created = await generous.createRun(project.id, { worker: 1, reviewer: 1 });
+
+    const provisioner = new FakeProvisioner();
+    const limited = new RunService(
+      store,
+      agentsDir,
+      8,
+      provisioner,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      128,
+    );
+    await expect(limited.startRun(created.run.id)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'CONTEXT_TOOL_SCHEMA_TOO_LARGE',
+    });
+    expect(store.getRun(created.run.id)?.status).toBe('draft');
+    expect(provisioner.provisioned).toEqual([]);
+
+    await generous.startRun(created.run.id);
+    generous.submitPlan(created.run.id, plan());
+    generous.approvePlan(created.run.id);
+    const worktrees = new FakeWorktrees();
+    const scheduler = new FakeScheduler();
+    const limitedExecution = new RunService(
+      store,
+      agentsDir,
+      8,
+      undefined,
+      worktrees,
+      scheduler,
+      undefined,
+      undefined,
+      128,
+    );
+    await expect(limitedExecution.startExecution(created.run.id)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'CONTEXT_TOOL_SCHEMA_TOO_LARGE',
+    });
+    expect(store.getRun(created.run.id)?.status).toBe('approved');
+    expect(worktrees.provisioned).toEqual([]);
+    expect(scheduler.started).toEqual([]);
+    expect(store.listRunTasks(created.run.id)).toEqual([]);
+    expect(
+      store
+        .listEvents(created.run.id)
+        .some((event) => event.type === 'run.context_tool_budget_invalid'),
+    ).toBe(true);
+  });
+});

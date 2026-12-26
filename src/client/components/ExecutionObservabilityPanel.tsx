@@ -140,6 +140,8 @@ export function ExecutionObservabilityPanel({
   const terminalCommands = history ? agentFiltered(history.terminalCommands, selectedAgentId) : [];
   const checkpoints = history ? agentFiltered(history.checkpoints, selectedAgentId) : [];
   const artifacts = history ? agentFiltered(history.artifacts, selectedAgentId) : [];
+  const compactions = history ? agentFiltered(history.compactions ?? [], selectedAgentId) : [];
+  const workingNotes = history ? agentFiltered(history.workingNotes ?? [], selectedAgentId) : [];
   const usageEntries = history
     ? selectedAgentId
       ? history.usage.filter((entry) => entry.agentId === selectedAgentId)
@@ -380,6 +382,60 @@ export function ExecutionObservabilityPanel({
                   </ol>
                 ) : (
                   <p className="empty-state">No checkpoints recorded.</p>
+                )}
+              </section>
+
+              <section>
+                <h3>Context compactions ({compactions.length})</h3>
+                {compactions.length > 0 ? (
+                  <ol className="observability-list">
+                    {compactions.map((compaction) => (
+                      <li key={compaction.id}>
+                        <div className="task-board__title">
+                          <strong>
+                            #{compaction.id} {compaction.scope}
+                          </strong>
+                          <span className="count">
+                            {compaction.tokenCountBefore} → {compaction.tokenCountAfter} tokens
+                          </span>
+                        </div>
+                        <p className="fine-print">
+                          {compaction.compactedMessageCount} messages compacted ·{' '}
+                          {formatTime(compaction.createdAt)}
+                        </p>
+                        <details className="observability-details">
+                          <summary>Compaction summary</summary>
+                          <pre>{compaction.summary}</pre>
+                        </details>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="empty-state">No context compactions recorded.</p>
+                )}
+              </section>
+
+              <section>
+                <h3>Working notes ({workingNotes.length})</h3>
+                {workingNotes.length > 0 ? (
+                  <ol className="observability-list">
+                    {workingNotes.map((note) => (
+                      <li key={note.id}>
+                        <div className="task-board__title">
+                          <strong>{note.key}</strong>
+                          <time dateTime={note.updatedAt}>
+                            {new Date(note.updatedAt).toLocaleTimeString()}
+                          </time>
+                        </div>
+                        {note.tags.length > 0 ? (
+                          <p className="fine-print">Tags: {note.tags.join(', ')}</p>
+                        ) : null}
+                        <pre>{note.content}</pre>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="empty-state">No persistent working notes recorded.</p>
                 )}
               </section>
 

@@ -9,6 +9,8 @@ import type {
   AgentMessage,
   AgentSession,
   AgentSessionStatus,
+  ContextCompactionRecord,
+  ContextCompactionScope,
   ConversationMessageRecord,
   ConversationMessageRole,
   GitOperation,
@@ -46,6 +48,7 @@ import type {
   ToolCallRecord,
   ToolCallStatus,
   UsageLedgerEntry,
+  WorkingNoteRecord,
 } from '../../shared/types';
 import { redactRunConfigurationValue, redactText, redactValue } from '../redaction';
 import type {
@@ -325,6 +328,37 @@ interface RunArtifactRow {
   content_text: string | null;
   metadata_json: string;
   created_at: string;
+}
+
+interface ContextCompactionRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  session_id: string | null;
+  scope: ContextCompactionScope;
+  summary: string;
+  compacted_message_count: number;
+  source_message_ids_json: string;
+  token_count_before: number;
+  token_count_after: number;
+  metadata_json: string;
+  created_at: string;
+}
+
+interface WorkingNoteRow {
+  id: number;
+  run_id: string;
+  agent_id: string | null;
+  task_id: string | null;
+  attempt_id: number | null;
+  session_id: string | null;
+  note_key: string;
+  content: string;
+  tags_json: string;
+  created_at: string;
+  updated_at: string;
 }
 
 interface RunWorkspaceRow {
@@ -924,6 +958,63 @@ function mapRunArtifact(row: RunArtifactRow): RunArtifactRecord {
     content: row.content_text,
     metadata,
     createdAt: row.created_at,
+  };
+}
+
+function parseJsonArray(value: string): unknown[] {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapContextCompaction(row: ContextCompactionRow): ContextCompactionRecord {
+  let metadata: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.metadata_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      metadata = parsed as Record<string, unknown>;
+    }
+  } catch {
+    metadata = {};
+  }
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    sessionId: row.session_id,
+    scope: row.scope,
+    summary: row.summary,
+    compactedMessageCount: row.compacted_message_count,
+    sourceMessageIds: parseJsonArray(row.source_message_ids_json).filter(
+      (value): value is number => typeof value === 'number',
+    ),
+    tokenCountBefore: row.token_count_before,
+    tokenCountAfter: row.token_count_after,
+    metadata,
+    createdAt: row.created_at,
+  };
+}
+
+function mapWorkingNote(row: WorkingNoteRow): WorkingNoteRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    agentId: row.agent_id,
+    taskId: row.task_id,
+    attemptId: row.attempt_id,
+    sessionId: row.session_id,
+    key: row.note_key,
+    content: row.content,
+    tags: parseJsonArray(row.tags_json).filter(
+      (value): value is string => typeof value === 'string',
+    ),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -3051,6 +3142,21 @@ export class Store {
     return mapConversationMessage(row);
   }
 
+  updateConversationMessagesInferenceRequest(
+    ids: readonly number[],
+    inferenceRequestId: number,
+  ): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(
+        `UPDATE conversation_messages SET inference_request_id = ?
+         WHERE inference_request_id IS NULL AND id IN (${placeholders})`,
+      )
+      .run(inferenceRequestId, ...ids);
+    return result.changes;
+  }
+
   listConversationMessages(
     runId: string,
     filter: RunHistoryFilter = {},
@@ -3361,6 +3467,181 @@ export class Store {
       .prepare(`SELECT * FROM run_artifacts WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
       .all(...params) as RunArtifactRow[];
     return rows.map(mapRunArtifact);
+  }
+
+  appendContextCompaction(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    sessionId?: string | null;
+    scope: ContextCompactionScope;
+    summary: string;
+    compactedMessageCount: number;
+    sourceMessageIds?: number[];
+    tokenCountBefore: number;
+    tokenCountAfter: number;
+    metadata?: unknown;
+  }): ContextCompactionRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO context_compactions (
+          run_id, agent_id, task_id, attempt_id, session_id, scope, summary,
+          compacted_message_count, source_message_ids_json, token_count_before,
+          token_count_after, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.sessionId ?? null,
+        input.scope,
+        redactText(input.summary),
+        Math.max(0, input.compactedMessageCount),
+        JSON.stringify(redactValue(input.sourceMessageIds ?? [])),
+        Math.max(0, input.tokenCountBefore),
+        Math.max(0, input.tokenCountAfter),
+        JSON.stringify(redactValue(input.metadata ?? {})),
+        now(),
+      );
+    const row = this.db
+      .prepare('SELECT * FROM context_compactions WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as ContextCompactionRow | undefined;
+    if (!row) throw new Error('Context compaction insert failed');
+    return mapContextCompaction(row);
+  }
+
+  listContextCompactions(runId: string, filter: RunHistoryFilter = {}): ContextCompactionRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM context_compactions WHERE ${conditions.join(' AND ')} ORDER BY id ASC`,
+      )
+      .all(...params) as ContextCompactionRow[];
+    return rows.map(mapContextCompaction);
+  }
+
+  getLatestContextCompaction(
+    runId: string,
+    scope: ContextCompactionScope,
+    filter: RunHistoryFilter = {},
+  ): ContextCompactionRecord | null {
+    const conditions = ['run_id = ?', 'scope = ?'];
+    const params: unknown[] = [runId, scope];
+    this.appendHistoryFilter(conditions, params, filter);
+    const row = this.db
+      .prepare(
+        `SELECT * FROM context_compactions WHERE ${conditions.join(' AND ')} ORDER BY id DESC LIMIT 1`,
+      )
+      .get(...params) as ContextCompactionRow | undefined;
+    return row ? mapContextCompaction(row) : null;
+  }
+
+  listWorkingNotes(runId: string, filter: RunHistoryFilter = {}): WorkingNoteRecord[] {
+    const conditions = ['run_id = ?'];
+    const params: unknown[] = [runId];
+    this.appendHistoryFilter(conditions, params, filter);
+    const rows = this.db
+      .prepare(`SELECT * FROM working_notes WHERE ${conditions.join(' AND ')} ORDER BY id ASC`)
+      .all(...params) as WorkingNoteRow[];
+    return rows.map(mapWorkingNote);
+  }
+
+  getWorkingNote(runId: string, agentId: string | null, key: string): WorkingNoteRecord | null {
+    const redactedKey = redactText(key);
+    const row =
+      agentId === null
+        ? (this.db
+            .prepare(
+              'SELECT * FROM working_notes WHERE run_id = ? AND agent_id IS NULL AND note_key = ?',
+            )
+            .get(runId, redactedKey) as WorkingNoteRow | undefined)
+        : (this.db
+            .prepare(
+              'SELECT * FROM working_notes WHERE run_id = ? AND agent_id = ? AND note_key = ?',
+            )
+            .get(runId, agentId, redactedKey) as WorkingNoteRow | undefined);
+    return row ? mapWorkingNote(row) : null;
+  }
+
+  upsertWorkingNote(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    attemptId?: number | null;
+    sessionId?: string | null;
+    key: string;
+    content: string;
+    tags?: string[];
+  }): WorkingNoteRecord {
+    const timestamp = now();
+    const key = redactText(input.key);
+    const existing = this.getWorkingNote(input.runId, input.agentId ?? null, key);
+    const content = redactText(input.content);
+    const tags = JSON.stringify(redactValue(input.tags ?? []));
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE working_notes
+           SET content = ?, tags_json = ?, task_id = ?, attempt_id = ?, session_id = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          content,
+          tags,
+          input.taskId ?? existing.taskId,
+          input.attemptId ?? existing.attemptId,
+          input.sessionId ?? existing.sessionId,
+          timestamp,
+          existing.id,
+        );
+      const updated = this.getWorkingNote(input.runId, input.agentId ?? null, key);
+      if (!updated) throw new Error('Working note update failed');
+      return updated;
+    }
+    const result = this.db
+      .prepare(
+        `INSERT INTO working_notes (
+          run_id, agent_id, task_id, attempt_id, session_id, note_key, content,
+          tags_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.agentId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null,
+        input.sessionId ?? null,
+        key,
+        content,
+        tags,
+        timestamp,
+        timestamp,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM working_notes WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as WorkingNoteRow | undefined;
+    if (!row) throw new Error('Working note insert failed');
+    return mapWorkingNote(row);
+  }
+
+  deleteWorkingNote(runId: string, agentId: string | null, key: string): boolean {
+    const redactedKey = redactText(key);
+    const result =
+      agentId === null
+        ? this.db
+            .prepare(
+              'DELETE FROM working_notes WHERE run_id = ? AND agent_id IS NULL AND note_key = ?',
+            )
+            .run(runId, redactedKey)
+        : this.db
+            .prepare('DELETE FROM working_notes WHERE run_id = ? AND agent_id = ? AND note_key = ?')
+            .run(runId, agentId, redactedKey);
+    return result.changes > 0;
   }
 
   private appendHistoryFilter(

@@ -154,6 +154,8 @@ describe('RunWorkspace topology graph', () => {
       terminalCommands: [],
       checkpoints: [],
       artifacts: [],
+      compactions: [],
+      workingNotes: [],
       usage: [],
     });
     const user = userEvent.setup();
