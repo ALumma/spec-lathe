@@ -1418,6 +1418,244 @@ describe('RunService repository credential gate', () => {
     expect(detail.events.some((event) => event.type === 'run.configuration.versioned')).toBe(false);
   });
 
+  it('snapshots role inference configuration and versions it when it changes on resume', async () => {
+    let currentInference = {
+      planner: {
+        model: 'DeepSeek-V4.1-Flash-1214',
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+      worker: {
+        model: 'Qwen4-35B-A3B',
+        baseUrl: 'http://127.0.0.1:8300/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+    };
+    const createRoleService = () =>
+      new RunService(
+        store,
+        agentsDir,
+        8,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => currentInference,
+      );
+    const roleService = createRoleService();
+    const project = roleService.createProject({
+      name: 'Role inference project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await roleService.createRun(project.id, { worker: 1, reviewer: 1 });
+    expect(store.getRunConfig(created.run.id)?.inference).toEqual(currentInference);
+
+    await roleService.startRun(created.run.id);
+    roleService.stopRun(created.run.id);
+    currentInference = {
+      ...currentInference,
+      worker: { ...currentInference.worker, model: 'Qwen4-35B-A3B-next', maxTokens: 8192 },
+    };
+    const resumed = await createRoleService().resumeRun(created.run.id);
+
+    expect(resumed.status).toBe('planning');
+    const versions = store.listRunConfigVersions(created.run.id);
+    expect(versions.map((version) => version.reason)).toEqual(['run_created', 'resume_migration']);
+    expect(versions[0]?.config.inference).toMatchObject({
+      planner: { model: 'DeepSeek-V4.1-Flash-1214' },
+      worker: { model: 'Qwen4-35B-A3B' },
+    });
+    expect(versions[1]?.config.inference).toEqual(currentInference);
+    const detail = createRoleService().getRunDetail(created.run.id);
+    expect(detail.configuration.versions[0]?.inference).toMatchObject({
+      planner: { model: 'DeepSeek-V4.1-Flash-1214' },
+      worker: { model: 'Qwen4-35B-A3B' },
+    });
+    expect(detail.configuration.versions[1]?.inference).toEqual(currentInference);
+    expect(
+      detail.events.findLast((event) => event.type === 'run.configuration.versioned')?.payload,
+    ).toMatchObject({ version: 2, inference: currentInference });
+  });
+
+  it('versions discovered model changes and preserves resolved models during an outage on resume', async () => {
+    const roleSnapshot = (plannerModel: string | null, workerModel: string | null) => ({
+      planner: {
+        model: plannerModel,
+        modelSource: plannerModel ? ('discovered' as const) : ('unresolved' as const),
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+      worker: {
+        model: workerModel,
+        modelSource: workerModel ? ('discovered' as const) : ('unresolved' as const),
+        baseUrl: 'http://127.0.0.1:8300/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+    });
+    let currentInference = roleSnapshot('planner-a', 'worker-a');
+    const createRoleService = () =>
+      new RunService(
+        store,
+        agentsDir,
+        8,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        async () => currentInference,
+      );
+    const roleService = createRoleService();
+    const project = roleService.createProject({
+      name: 'Discovered inference project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await roleService.createRun(project.id, { worker: 1, reviewer: 1 });
+    expect(roleService.getRunDetail(created.run.id).configuration.versions[0]?.inference).toEqual(
+      currentInference,
+    );
+
+    await roleService.startRun(created.run.id);
+    roleService.stopRun(created.run.id);
+    currentInference = roleSnapshot('planner-a', null);
+    await createRoleService().resumeRun(created.run.id);
+    let versions = store.listRunConfigVersions(created.run.id);
+    expect(versions.map((version) => version.reason)).toEqual(['run_created']);
+    expect(
+      roleService.getRunDetail(created.run.id).configuration.versions[0]?.inference?.worker,
+    ).toMatchObject({ model: 'worker-a', modelSource: 'discovered' });
+
+    roleService.stopRun(created.run.id);
+    currentInference = roleSnapshot('planner-a', 'worker-b');
+    await createRoleService().resumeRun(created.run.id);
+    versions = store.listRunConfigVersions(created.run.id);
+    expect(versions.map((version) => version.reason)).toEqual(['run_created', 'resume_migration']);
+    expect(versions[1]?.config.inference).toEqual(currentInference);
+  });
+
+  it('does not preserve a discovered model when the role endpoint changes during an outage', async () => {
+    const snapshot = (
+      workerModel: string | null,
+      workerBaseUrl: string,
+      modelSource: 'discovered' | 'unresolved',
+    ) => ({
+      planner: {
+        model: 'planner-a',
+        modelSource: 'discovered' as const,
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+      worker: {
+        model: workerModel,
+        modelSource,
+        baseUrl: workerBaseUrl,
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+    });
+    let currentInference = snapshot('worker-a', 'http://127.0.0.1:8300/v1', 'discovered');
+    const createRoleService = () =>
+      new RunService(
+        store,
+        agentsDir,
+        8,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        async () => currentInference,
+      );
+    const roleService = createRoleService();
+    const project = roleService.createProject({
+      name: 'Endpoint change outage project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await roleService.createRun(project.id, { worker: 1, reviewer: 1 });
+    await roleService.startRun(created.run.id);
+    roleService.stopRun(created.run.id);
+
+    currentInference = snapshot(null, 'http://127.0.0.1:9300/v1', 'unresolved');
+    await createRoleService().resumeRun(created.run.id);
+
+    const versions = store.listRunConfigVersions(created.run.id);
+    expect(versions.map((version) => version.reason)).toEqual(['run_created', 'resume_migration']);
+    expect(versions[1]?.config.inference).toEqual(currentInference);
+  });
+
+  it('does not preserve a configured model when it is removed during an outage', async () => {
+    const snapshot = (workerModel: string | null, modelSource: 'configured' | 'unresolved') => ({
+      planner: {
+        model: 'planner-a',
+        modelSource: 'discovered' as const,
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+      worker: {
+        model: workerModel,
+        modelSource,
+        baseUrl: 'http://127.0.0.1:8300/v1',
+        maxTokens: 16_384,
+        timeoutMs: 300_000,
+      },
+    });
+    let currentInference = snapshot('worker-configured', 'configured');
+    const createRoleService = () =>
+      new RunService(
+        store,
+        agentsDir,
+        8,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        async () => currentInference,
+      );
+    const roleService = createRoleService();
+    const project = roleService.createProject({
+      name: 'Model removal outage project',
+      prdMarkdown: '# PRD',
+      repoUrl: 'https://github.com/example/spec-lathe.git',
+      baseBranch: 'main',
+      repoAccess: 'read',
+    });
+    const created = await roleService.createRun(project.id, { worker: 1, reviewer: 1 });
+    await roleService.startRun(created.run.id);
+    roleService.stopRun(created.run.id);
+
+    currentInference = snapshot(null, 'unresolved');
+    await createRoleService().resumeRun(created.run.id);
+
+    const versions = store.listRunConfigVersions(created.run.id);
+    expect(versions.map((version) => version.reason)).toEqual(['run_created', 'resume_migration']);
+    expect(versions[1]?.config.inference).toEqual(currentInference);
+  });
+
   it('applies draft configuration edits as a new version when the run starts', async () => {
     const project = service.createProject({
       name: 'Draft config project',

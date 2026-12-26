@@ -131,6 +131,18 @@ describe('TensorFoldClient', () => {
     ]);
   });
 
+  it('normalizes the inferd ok/vision health response', async () => {
+    const client = new TensorFoldClient({
+      baseUrl: 'http://127.0.0.1:8300/v1',
+      fetch: async (input) => {
+        expect(requestUrl(input)).toBe('http://127.0.0.1:8300/health');
+        return json({ ok: true, vision: { state: 'off', failed_attempts: 0 } });
+      },
+    });
+
+    await expect(client.health()).resolves.toEqual({ status: 'ok', model: undefined });
+  });
+
   it('serializes structured output and tool selection in the OpenAI wire format', async () => {
     let captured: Record<string, unknown> = {};
     const fetchImpl: FetchLike = async (_input, init) => {

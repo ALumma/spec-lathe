@@ -21,6 +21,7 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Spec Lathe stops the VM on server shutdown, explicit stop, or after a configurable idle timeout when execution is quiescent; it never stops the VM while a VM command is in flight.
 - Live UI updates use Server-Sent Events (SSE) for server-to-browser events and REST for commands.
 - The user remains the final authority on run completion.
+- Inference is configured by deployment role, not per agent: the planner role uses `DeepSeek-V4.1-Flash-1214` (on the existing TensorFold endpoint initially), while workers, testers, reviewers, and context compaction use a smaller task-agent role model, `Qwen4-35B-A3B`, with inferd as the preferred worker serving engine. The split is activated through role environment variables and must be validated on the Mac Studio for memory co-residency, throughput, tool-call behavior, and task quality before the live acceptance pass.
 
 ## Current state
 
@@ -70,7 +71,14 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - Stop/resume lifecycle
 - Execution start/stop/resume controls in the operator UI
 - Deterministic scheduler domain model plus the persisted execution scheduler
-- TensorFold adapter:
+- Role-based inference configuration:
+  - separate planner and worker OpenAI-compatible clients
+  - planner role uses `PLANNER_INFERENCE_*` with legacy `TENSORFOLD_*` aliases; worker role uses `WORKER_INFERENCE_*` and falls back to the planner endpoint/model when `WORKER_INFERENCE_BASE_URL` is unset
+  - workers, testers, reviewers, and context summarization/compaction use the worker client; planner chat, plan synthesis, and planner tools use the planner client
+  - distinct worker endpoints never inherit the planner API key and auto-discover their served model when unset
+  - run configuration snapshots and versions record configured role model/endpoint/timeout/output budget without API keys, including changes applied on resume
+  - benchmark CLI `--role planner|worker` and `npm run benchmark:worker`
+- OpenAI-compatible TensorFold/inferd adapter:
   - health checks
   - model discovery
   - chat
@@ -100,8 +108,8 @@ This is the working roadmap from the current planner-ready foundation to a compl
 - The UI exposes execution start/stop/resume, a task board, selected-agent conversation/tool/terminal/checkpoint/artifact history, context compactions and working notes, agent-to-agent messages, a live configured-vs-active agent graph with edge transcripts, usage totals, integration/PR results including PR feedback remediation status, full PR checks/comments/reviews, task attempts/evidence/diffs, the final run report with explicit completion acceptance, preserved-worktree cleanup confirmations, blocked-integration retry, and SSE-driven live refresh.
 - Broader per-agent resource-access configuration beyond template tools/permissions and shared environment variables/secrets is not implemented. VM connection details remain host-local `.env` settings displayed read-only in the environment UI; VM lifecycle controls, environment variables/secrets, editable communication topology, and messaging are implemented.
 - Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs are not implemented.
-- The current served `DeepSeek-V4.1-Flash-1214` model has a live smoke test but not a fresh full benchmark; the recorded 6/7 benchmark result predates this validation.
-- Native structured output remains unsupported by the served model; the prompt fallback is the normal path.
+- The current served `DeepSeek-V4.1-Flash-1214` planner model has a live smoke test but not a fresh full benchmark; the recorded 6/7 benchmark result predates this validation. The planned `Qwen4-35B-A3B` worker endpoint on inferd also needs live role benchmarks, memory co-residency verification, and an A/B task-quality check.
+- Native structured output remains unsupported by the current planner model; the prompt fallback is the normal path. Worker models served by inferd can support strict structured output and tool calls, but plan synthesis stays on the planner role.
 
 ---
 
@@ -368,7 +376,7 @@ Require explicit confirmation:
 
 ### Agent loop
 
-- call TensorFold
+- call the configured worker inference endpoint (OpenAI-compatible TensorFold/inferd)
 - parse tool calls
 - validate arguments
 - execute tool
@@ -579,7 +587,7 @@ Add:
 - secret-leak and path-escape tests
 - read-only and read-write PAT/deploy-key verification and write tests
 - live crash/restart, inference-outage, and interrupted-push/PR recovery tests
-- full TensorFold benchmark for the current served model/engine configuration
+- full benchmark of both the planner and worker inference roles on the current engine/model configuration (including inferd `Qwen4-35B-A3B` if adopted for task agents)
 - full end-to-end test with a temporary GitHub-backed remote and a local VM workspace
 - auto-merge and review-branch/PR integration tests
 - protected-branch rejection tests
@@ -630,7 +638,7 @@ Final acceptance test:
 7. **Reviewer/tester gates** — evidence, bounded four-round remediation, human-consultation fallback, completion
 8. **Execution/observability UI and SSE streaming** — task board, agent histories/messages, logs, diffs, evidence, usage, PR status, final report, user completion
 9. **Configuration and collaboration** — template/roster/topology/env UI, stop/edit/resume config versioning, agent messaging/topology, context compaction, secret redaction
-10. **Hardening and live E2E** — security, outages, concurrency, current-model benchmark, final acceptance
+10. **Hardening and live E2E** — role-based inference rollout and validation (Qwen4 worker on inferd, memory co-residency, quality A/B), security, outages, concurrency, fresh planner/worker benchmarks, final acceptance
 11. **Deployment/docs** — Tailscale, launchd, runbooks, architecture/security docs
 
 Critical path: **VM environment + repo access → schema → worktree manager → agent tool loop → orchestrator → recovery → review gates → PR automation/cleanup → observability UI → configuration/collaboration → hardening/deployment**.
@@ -673,13 +681,16 @@ Completed in the current foundation pass:
 - VM idle-stop, graceful shutdown, and manual recovery: configurable quiescent idle timeout (default 15 minutes; `0` disables) that waits for inactive runs and polls quiescence, schedules idle stop for running/unhealthy/error VM states so transient health failures do not strand a running VM, idle-generation guards preventing stale timers from stopping after later activity, command activity leases that prevent mid-command stops and reset idle timing, explicit stop/shutdown waiting for in-flight VM commands, `SIGINT`/`SIGTERM` graceful shutdown closing SSE streams before stopping the VM and closing SQLite, `VM_SHUTTING_DOWN` rejection for new work during shutdown, and documented manual `tart clone` snapshot/restore.
 - PR feedback remediation: PR check/review/comment analysis, structured `pr_remediation` tasks, dedupe/round-bounds, scheduler continuation and integration-retry execution restart, remediation status/events in API/report/UI, and regression coverage.
 - Context management: token-based context sizing for task agents and planner chat/plan synthesis with configurable token triggers; automatic summarization/compaction retaining a pinned system prompt and recent message tail; durable `context_compactions` records (migration 13) with source message ids/token counts/summaries and `context.compacted` events while original conversations, planner messages, tool calls, and results remain stored; persistent `working_notes` with `context_note`/`context_recall` tools (planner template-gated), automatic note injection into prompts, redacted historical retrieval across notes/messages/tool calls/agent messages/evidence/compaction summaries; `/api/runs/:id/compactions` and `/api/runs/:id/working-notes` (plus `/notes` alias), execution-history exposure, and observability UI rendering.
+- Role-based inference configuration: planner and worker OpenAI-compatible clients with `PLANNER_INFERENCE_*` (legacy `TENSORFOLD_*` aliases) and `WORKER_INFERENCE_*` settings, worker fallback to the planner endpoint when unset, worker API-key isolation, resolved auto-discovered models recorded in snapshots, role-specific base URL validation, injected-client env isolation, run snapshot/versioning of role configuration without keys, inference details in configuration history API/UI and `run.configuration.versioned` events, and role-aware benchmark CLI.
+- Live role split bring-up and hardening smokes on the Mac Studio: TensorFold `DeepSeek-V4.1-Flash-1214` planner and inferd `qwen4-35b-a3b` worker (`UD-IQ4_XS` GGUF + `q4-dflash-inco`, inferd 0.8.1 on macOS 27.2.1) co-resident with the Tart VM and no swap; planner benchmark passed 6/7 (strict structured JSON unsupported as expected) and worker benchmark passed 7/7 including structured JSON, tool calling, and 8 concurrent sessions. Temporary-database live smokes passed planner repository inspection/chat, `SIGKILL` crash/restart reconciliation (`run.recovery.reconciled`, run returned to `approved`, interrupted task/attempt/session/agent reset), rerun execution through worker/tester/reviewer tasks using `qwen4-35b-a3b` to the completion gate, stopped-worker outage handling (bounded 3 attempts, blocked dependent, visible pause), and a 7-concurrent-task-agent run (5 workers + tester + reviewer, planner idle = 8-agent ceiling; all succeeded in 17.2 s); integration stopped only at the expected read-only gate. A simple same-task A/B favored Qwen4 (12 calls / 31k tokens / ~21 s vs DeepSeek 22 calls / 71k tokens / ~88 s; both passed gates). Inferd 0.8.2's macOS 27.3-built kernels fail on 27.2.1 and are documented in `docs/MAC_STUDIO.md`.
 
 Next:
 
-1. Run live crash/restart, inference-outage, 8-agent concurrency, full current-model TensorFold benchmark, and final acceptance tests.
-2. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, and architecture/security docs.
-3. Harden stop semantics for in-flight inference (VM commands are lease-protected and awaited by stop/shutdown; run stop still waits for turn boundaries).
-4. Add broader per-agent resource-access configuration if needed beyond template tools/permissions and shared env/secrets.
+1. Run a representative-task quality A/B (not just the trivial smoke) across worker/tester/reviewer outcomes before making the split topology the acceptance default.
+2. Run the final write/PAT end-to-end acceptance pass: temporary GitHub repository with write access, push/PR finalization, review-branch policy, protected-branch rejection, remediation loop, and explicit completion acceptance.
+3. Add Tailscale-only serving, `launchd` deployment, backup/migration/recovery runbooks, workspace retention policy, and architecture/security docs.
+4. Harden stop semantics for in-flight inference (VM commands are lease-protected and awaited by stop/shutdown; run stop still waits for turn boundaries).
+5. Add broader per-agent resource-access configuration if needed beyond template tools/permissions and shared env/secrets.
 
 ---
 
@@ -697,5 +708,6 @@ Next:
 10. **VM snapshots/recovery:** no automatic per-run VM snapshots in v1; preserve VM disk/workspaces/worktrees and document manual `tart clone` snapshot/restore. Git state and startup reconciliation are the primary recovery mechanisms.
 11. **VM stop policy:** start programmatically before the first VM command; stop on server shutdown, explicit stop, or after a configurable idle timeout (default 15 minutes; `0` disables) once execution is quiescent; never stop while a VM command is in flight.
 12. **Real-time transport:** SSE for server-to-browser event streaming; REST for user commands. WebSocket is deferred unless bidirectional real-time needs emerge.
+13. **Inference topology:** deployment-level role split — planner uses `DeepSeek-V4.1-Flash-1214`; task agents (workers/tester/reviewer) and context compaction use `Qwen4-35B-A3B` with inferd as the preferred serving engine. No user-facing per-agent model overrides. The original single-endpoint setup remains the fallback until the split passes Mac Studio memory, benchmark, and task-quality validation.
 
 The remaining VM contract details are the VM name/image, SSH user and key, workspace root, and idle timeout value; they are deployment configuration rather than open product decisions.

@@ -2,7 +2,7 @@
 
 Spec Lathe is a local-first workbench for planning and executing software projects with a small roster of AI agents. It is designed for a single operator on a private machine, with remote access intended to be exposed through Tailscale rather than a public listener.
 
-This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and a TensorFold-backed planner that can chat and synthesize reviewable plans. The agent runtime is wired to persisted dispatch, deterministic task-branch integration, orchestrator-owned PR finalization, live observability, and final-report acceptance when a VM is configured. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
+This repository currently contains the **control-plane foundation, the planner inference path, the durable execution schema, the Tart VM lifecycle adapter, repository credential verification, run-workspace provisioning, and persisted task dispatch**: project intake, versioned agent templates, plan validation and traceability, forward SQLite migrations, project repository metadata, VM-held deploy keys, target repository cloning, isolated worktrees, a one-task agent runtime, a run lifecycle, a persisted scheduler, an event log, a React operator UI, and role-configured OpenAI-compatible inference: a planner that can chat and synthesize reviewable plans (recommended `DeepSeek-V4.1-Flash-1214`), with task agents, testers, reviewers, and context compaction able to run against a separate smaller worker model (recommended `Qwen4-35B-A3B` via inferd). The agent runtime is wired to persisted dispatch, deterministic task-branch integration, orchestrator-owned PR finalization, live observability, and final-report acceptance when a VM is configured. The Tart lifecycle, SSH path, and repository credential flow have been smoke-tested on the Mac Studio.
 
 ## Current status
 
@@ -52,6 +52,14 @@ Implemented:
   - worker, tester, and reviewer tasks through persisted dispatch with `DeepSeek-V4.1-Flash-1214`
   - task evidence, reviewer pass verdict, integration merge commit, completion gate, and usage ledger verified
   - inference tool names use underscore form (`repo_read`, `repo_write`, `tests_run`, `task_complete`, etc.) because TensorFold rejects dotted function names; dotted template tool names are normalized
+- Role-based inference configuration:
+  - the planner client is configured separately from task-agent clients; planner chat and plan synthesis use the planner role, while workers, testers, reviewers, and context summarization/compaction use the worker role
+  - the planner role uses `PLANNER_INFERENCE_*` with the original `TENSORFOLD_*` variables accepted as legacy aliases; the worker role uses `WORKER_INFERENCE_*` and falls back to the planner endpoint and model when `WORKER_INFERENCE_BASE_URL` is unset, preserving the original single-endpoint setup
+  - a distinct worker endpoint never inherits the planner API key, and auto-discovers its served model when `WORKER_INFERENCE_MODEL` is unset
+  - run configuration snapshots record each role's model, endpoint, timeout, and output budget (never API keys); auto-discovered models are resolved and recorded when the endpoint answers, while failed discovery is recorded as unresolved
+  - resume records a new configuration version when host inference configuration or the resolved auto-discovered model changes; an outage during resume preserves the last discovered model only when the role endpoint is unchanged, and inference snapshots appear in configuration history API/UI and `run.configuration.versioned` audit events
+  - malformed role base URLs are rejected with role-specific environment variable names; injected-test/embedding clients bypass role environment parsing and do not snapshot unrelated process env config; partial role-client injection requires explicit `inferenceConfigs`
+  - the benchmark CLI accepts `--role planner|worker` (plus `npm run benchmark:worker`) for separate role validation
 - Persisted execution scheduler:
   - dispatches dependency-ready tasks up to the eight-agent ceiling
   - blocks overlapping file scopes and respects idle-agent role availability; unscoped tasks serialize against any running task
@@ -89,13 +97,13 @@ Implemented:
 - Stop and resume of planning/approved runs
 - Versioned plan history and append-only event log
 - Deterministic task dispatcher with dependency and concurrency tests
-- TensorFold OpenAI-compatible adapter with health, model discovery, chat, tool calls, usage accounting, and typed errors
+- OpenAI-compatible inference adapter (TensorFold and inferd) with health, model discovery, chat, tool calls, usage accounting, and typed errors
 - Persisted freeform planner chat
 - Separate plan synthesis:
   - native JSON schema enforcement when the model reports structured-output support
   - prompt-validated JSON fallback with JSON extraction and bounded repair turns
   - schema and roster validation before a plan version is stored
-- TensorFold benchmark CLI for health, discovery, chat, structured output, tools, concurrency, and usage
+- Role-aware inference benchmark CLI for health, discovery, chat, structured output, tools, concurrency, and usage (`--role planner|worker`)
 - Tart VM lifecycle adapter:
   - typed VM configuration with dev-mode disablement when no VM is configured
   - programmatic start, stop, IP wait, and SSH health checks
@@ -177,7 +185,16 @@ Implemented:
   - `GET /api/runs/:id/compactions`, `GET /api/runs/:id/working-notes` (with `/notes` alias), execution-history exposure, and observability-panel rendering for compactions and working notes
 - React UI for project intake, repository credential setup, environment/VM/secret configuration, roster setup, agent template editing, run configuration editing, communication topology editing, live agent graph and edge message transcript, planner chat, plan drafting, traceability review, approval, execution start/stop/resume, workspace status, task attempts/evidence/diffs, context compactions and working notes, final report, acceptance, recovery controls, and event inspection
 
-The currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log.
+The planner's currently served DeepSeek model does not support native `response_format`, so plan synthesis uses the prompt-validated fallback by default. Native mode is used automatically when `/v1/models` reports `capabilities.structures: true`; if the engine rejects it anyway, the service falls back and records the degradation in the event log. A worker model served by inferd (such as `Qwen4-35B-A3B`) supports tool calls and strict structured output, but plan synthesis still runs on the planner role, so the planner fallback remains the normal path until a planner-capable model/engine advertises native structured output and is benchmarked.
+
+Recommended deployment split on the Mac Studio:
+
+- **Planner:** `DeepSeek-V4.1-Flash-1214` on the existing TensorFold endpoint (or another OpenAI-compatible endpoint via `PLANNER_INFERENCE_*`). It is used for planner chat, plan synthesis, and planner tool loops.
+- **Task agents:** `Qwen4-35B-A3B` on a second OpenAI-compatible endpoint served by inferd, using the Unsloth `UD-IQ4_XS` GGUF. Workers, testers, reviewers, and context compaction use this role. Inferd serves one model per process; verify memory co-residency with the DeepSeek planner and the Tart VM before running acceptance (see [docs/MAC_STUDIO.md](docs/MAC_STUDIO.md)).
+
+Leaving `WORKER_INFERENCE_BASE_URL` unset keeps the original single-endpoint behavior.
+
+On the Mac Studio (macOS 27.2.1), inferd 0.8.1 with the Unsloth `UD-IQ4_XS` GGUF and `q4-dflash-inco` drafter passed all 7 role benchmark checks (including strict structured JSON, tool calling, and 8 concurrent sessions) alongside the TensorFold planner; the planner passed 6/7 with only strict structured JSON unsupported, as expected. Temporary-database live smokes also passed planner chat (`DeepSeek-V4.1-Flash-1214`), `SIGKILL` crash/restart reconciliation, a complete worker/tester/reviewer execution through the `qwen4-35b-a3b` role, a stopped-worker outage with bounded retries and visible pause, and a 7-concurrent-task-agent run (5 workers + tester + reviewer, planner idle = 8-agent ceiling), all stopping integration only at the expected read-only gate. Inferd 0.8.2's prebuilt binary does not load its M5 tensor-unit kernels on macOS 27.2.1 (see [docs/MAC_STUDIO.md](docs/MAC_STUDIO.md)). Representative-task quality A/B and write/PAT final acceptance are still pending.
 
 Not implemented yet:
 
@@ -210,7 +227,9 @@ Live VM work runs on the Mac Studio. Move code there with Git; do not copy `.env
 ```bash
 npm install
 cp .env.example .env
-# Set TENSORFOLD_BASE_URL, TENSORFOLD_MODEL, and TENSORFOLD_API_KEY in .env.
+# Set PLANNER_INFERENCE_BASE_URL/MODEL/API_KEY (legacy TENSORFOLD_* names still work).
+# Optionally set WORKER_INFERENCE_BASE_URL/MODEL/API_KEY for a separate task-agent endpoint;
+# leave WORKER_INFERENCE_BASE_URL empty to reuse the planner endpoint and model.
 npm run dev
 ```
 
@@ -229,20 +248,37 @@ The built server serves the UI and API from `http://127.0.0.1:4310`.
 
 Environment variables:
 
-| Variable                | Default                 | Purpose                                                           |
-| ----------------------- | ----------------------- | ----------------------------------------------------------------- |
-| `HOST`                  | `127.0.0.1`             | API bind address                                                  |
-| `PORT`                  | `4310`                  | API port                                                          |
-| `SPEC_LATHE_DB_PATH`    | `data/spec-lathe.db`    | SQLite database path                                              |
-| `SPEC_LATHE_AGENTS_DIR` | `agents`                | Agent template directory                                          |
-| `SPEC_LATHE_STATIC_DIR` | `dist/client`           | Built UI directory                                                |
-| `TENSORFOLD_BASE_URL`   | `http://127.0.0.1:8080` | TensorFold server root; `/v1` is appended when absent             |
-| `TENSORFOLD_MODEL`      | first served model      | Model ID used for planner chat and plan synthesis                 |
-| `TENSORFOLD_API_KEY`    | none                    | Bearer token for TensorFold; required when the server enforces it |
-| `TENSORFOLD_TIMEOUT_MS` | `300000`                | Per-request inference timeout                                     |
-| `TENSORFOLD_MAX_TOKENS` | `16384`                 | Output-token headroom; reasoning models need a meaningful budget  |
+| Variable                | Default              | Purpose                  |
+| ----------------------- | -------------------- | ------------------------ |
+| `HOST`                  | `127.0.0.1`          | API bind address         |
+| `PORT`                  | `4310`               | API port                 |
+| `SPEC_LATHE_DB_PATH`    | `data/spec-lathe.db` | SQLite database path     |
+| `SPEC_LATHE_AGENTS_DIR` | `agents`             | Agent template directory |
+| `SPEC_LATHE_STATIC_DIR` | `dist/client`        | Built UI directory       |
 
-Context management variables (estimated input context sizing, not per-task token budgets):
+Planner inference variables (`PLANNER_INFERENCE_*` take precedence; legacy `TENSORFOLD_*` names are accepted as aliases):
+
+| Variable                       | Default                 | Purpose                                                            |
+| ------------------------------ | ----------------------- | ------------------------------------------------------------------ |
+| `PLANNER_INFERENCE_BASE_URL`   | `http://127.0.0.1:8080` | Planner server root; `/v1` is appended when absent                 |
+| `PLANNER_INFERENCE_MODEL`      | first served model      | Planner model ID used for planner chat, plan synthesis, and tools  |
+| `PLANNER_INFERENCE_API_KEY`    | none                    | Bearer token for the planner endpoint; never written to reports    |
+| `PLANNER_INFERENCE_TIMEOUT_MS` | `300000`                | Per-request planner inference timeout                              |
+| `PLANNER_INFERENCE_MAX_TOKENS` | `16384`                 | Planner output-token headroom; reasoning models need a real budget |
+
+Worker inference variables (used by workers, testers, reviewers, and context summarization/compaction):
+
+| Variable                      | Default                                                   | Purpose                                                                      |
+| ----------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `WORKER_INFERENCE_BASE_URL`   | planner base URL                                          | Worker endpoint root (for example inferd at `http://127.0.0.1:8300`)         |
+| `WORKER_INFERENCE_MODEL`      | planner model on shared endpoint, else first served model | Worker model ID (for example `Qwen4-35B-A3B`)                                |
+| `WORKER_INFERENCE_API_KEY`    | none                                                      | Worker bearer token; never inherited from the planner on a distinct endpoint |
+| `WORKER_INFERENCE_TIMEOUT_MS` | planner timeout                                           | Per-request worker inference timeout                                         |
+| `WORKER_INFERENCE_MAX_TOKENS` | planner max tokens                                        | Worker output-token headroom                                                 |
+
+When `WORKER_INFERENCE_BASE_URL` is unset, workers use the planner endpoint and model. A distinct worker endpoint auto-discovers its first served model when `WORKER_INFERENCE_MODEL` is unset and does not inherit the planner API key. Both roles are recorded (without API keys) in versioned run configuration snapshots and shown in the configuration version history; to keep model versioning explicit, set `PLANNER_INFERENCE_MODEL` and `WORKER_INFERENCE_MODEL` rather than relying on auto-discovery. When a model is auto-discovered, the resolved model ID is recorded at run creation/resume if the endpoint answers; failed discovery is stored as unresolved, and a resume during an outage preserves the previously discovered model only when the endpoint is unchanged. Changing host inference configuration or the resolved model and resuming a stopped run records a new configuration version.
+
+Context management variables (estimated input context sizing, not per-task token budgets; compaction/summarization calls use the worker role):
 
 | Variable                                | Default | Purpose                                                          |
 | --------------------------------------- | ------- | ---------------------------------------------------------------- |
@@ -276,15 +312,18 @@ Tart VM variables (Mac Studio execution host only; VM features are disabled when
 
 The default bind address is loopback-only. Use `tailscale serve` or another private Tailscale path for remote access. Do not expose the listener publicly.
 
-## TensorFold validation
+## Inference validation
 
-Run the capability benchmark against the configured server:
+Run the capability benchmark against each configured role:
 
 ```bash
-npm run benchmark:tensorfold -- --out benchmark-results/tensorfold.json
+npm run benchmark:tensorfold -- --role planner --out benchmark-results/planner.json
+npm run benchmark:tensorfold -- --role worker --out benchmark-results/worker.json
+# Worker alias:
+# npm run benchmark:worker -- --out benchmark-results/worker.json
 ```
 
-The benchmark checks health, model discovery, basic chat, native structured JSON, tool calling, eight concurrent sessions, and token usage. The API key is read from `.env` and is never written to the report.
+The benchmark checks health, model discovery, basic chat, native structured JSON, tool calling, eight concurrent sessions, and token usage. The planner role reads `PLANNER_INFERENCE_*` (with legacy `TENSORFOLD_*` aliases); the worker role reads `WORKER_INFERENCE_*`. API keys are read from `.env` and are never written to the report. For the recommended split, benchmark the DeepSeek planner endpoint and the inferd `Qwen4-35B-A3B` worker endpoint separately before running live hardening and acceptance.
 
 ## Tart VM validation
 
@@ -347,7 +386,7 @@ Current coverage is focused on:
 - scheduler concurrency, dependencies, role matching, and failure propagation
 - the API lifecycle from project creation through approval
 - single-active-run enforcement
-- TensorFold client protocol handling, typed errors, and configuration loading
+- OpenAI-compatible client protocol handling, typed errors, role-based configuration loading, worker-endpoint isolation, inference snapshot/versioning, and planner/worker client routing
 - planner chat persistence, plan synthesis, JSON repair, and fail-closed behavior
 - repository credential generation, access verification, and repository settings editing
 - VM/environment/secret configuration, VM lifecycle controls, active-run edit freezes, secret storage over stdin, and redaction patterns/object-key hardening
@@ -427,7 +466,7 @@ The planner chat produces this artifact through the **Draft plan** action. A JSO
 
 ## Target repository and VM model
 
-Execution targets an existing GitHub repository rather than a host-local path. Repository metadata, the per-run snapshot, deploy-key provisioning, `git ls-remote` access verification, and run-workspace cloning are implemented. Planner repository inspection, worktrees, and integration are still planned.
+Execution targets an existing GitHub repository rather than a host-local path. Repository metadata, the per-run snapshot, deploy-key and PAT provisioning, `git ls-remote` access verification, run-workspace cloning, planner repository inspection, per-task worktrees, and deterministic task integration are implemented.
 
 - `repoUrl` — GitHub remote URL
 - `baseBranch` — branch to start from, default `main`
@@ -468,7 +507,8 @@ The plan artifact will record an integration policy derived from the PRD:
 - **The planner is not configurable through the normal UI.** Only a direct file edit can violate the template invariant, and the loader rejects an unlocked or missing planner.
 - **Plans are validated before storage.** A planner cannot bypass traceability, role availability, or dependency checks.
 - **Structured output degrades explicitly.** Native `response_format` is preferred when advertised. Otherwise the planner uses prompt-validated JSON with bounded repair attempts and records the degradation in the event log.
-- **Configuration is snapshotted.** Roster and template versions are frozen at run creation.
+- **Inference is role-based, not per-agent.** Deployment configuration selects one planner model/endpoint and one task-agent model/endpoint; workers, testers, reviewers, and context compaction share the task-agent role. There are no user-facing per-agent model overrides.
+- **Configuration is snapshotted.** Roster, template, environment, and inference-role versions are frozen at run creation and versioned on stop/edit/resume.
 - **One active run globally.** Draft runs can exist, but starting another run while one is active returns a conflict.
 - **Execution happens in a local Tart VM.** Target repositories are cloned inside the VM, and Spec Lathe owns the VM lifecycle. The host keeps only repository metadata and workspace references.
 - **Git writes follow the approved integration policy.** The deterministic orchestrator integrates task branches and performs pushes and merges. `auto-merge` is the default; a PRD can require a review branch. Force-push and branch deletion never happen automatically.
@@ -481,7 +521,7 @@ The plan artifact will record an integration policy derived from the PRD:
 agents/                 Editable Markdown agent templates
 src/shared/             Plan schemas, statuses, repository validation, shared API types
 src/server/domain/      Plan validation, templates, roster, scheduler
-src/server/inference/   TensorFold adapter, config, and benchmark CLI
+src/server/inference/   OpenAI-compatible adapter (TensorFold/inferd), role config, and benchmark CLI
 src/server/persistence/ SQLite schema and store
 src/server/services/    Run lifecycle, approval, planner, repository credential, and workspace services
 src/server/vm/          Tart lifecycle, command runner, SSH executor, and smoke CLI
@@ -491,18 +531,9 @@ src/test/               Client test setup and Playwright E2E tests
 playwright.config.ts    Browser E2E server and test configuration
 ```
 
-## Open design work
+## Next steps
 
-The next engineering pass should resolve and implement:
-
-1. Agent runtime and per-agent TensorFold session management
-2. Scheduler-to-runtime integration, retries, and task evidence
-3. Reviewer gate, remediation limits, and escalation rules
-4. Stop/edit/resume migration for changed templates and rosters
-5. Communication topology: advisory messaging versus control-plane delegation
-6. Tart VM lifecycle details: image, SSH contract, workspace root, and idle stop policy
-7. GitHub repository provisioning, credential flow, worktree creation, and push/merge idempotency
-8. Real-time event streaming and log redaction
-9. Tailscale-only deployment packaging
-10. Durable planner context budgeting by tokens rather than character caps
-11. GitHub pull-request automation, if deploy keys are replaced by a token or GitHub App
+1. **Role-based inference validation on the Mac Studio:** stand up `Qwen4-35B-A3B` on inferd as the worker endpoint alongside the `DeepSeek-V4.1-Flash-1214` planner endpoint, verify 512 GB memory co-residency with the Tart VM, benchmark both roles, and A/B worker task quality before making the split the acceptance default.
+2. **Live hardening and acceptance:** crash/restart recovery, inference-outage recovery, 8-agent concurrency (at most seven task agents plus the idle planner), fresh role benchmarks, and the final end-to-end acceptance pass.
+3. **Deployment and operations docs:** Tailscale-only serving, `launchd` packaging, workspace retention policy, and backup/recovery/architecture/security runbooks.
+4. **Deferred v1 items:** plan-version diff review and broader per-agent resource-access configuration if needed.

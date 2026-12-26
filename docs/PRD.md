@@ -59,24 +59,28 @@ The platform runs on a Mac Studio with:
 - 36 CPU cores
 - 80 GPU cores
 - 512 GB unified memory
-- TensorFold inference engine
+- Private inference endpoints: planner (`DeepSeek-V4.1-Flash-1214`, initially on TensorFold) and task agents (`Qwen4-35B-A3B` on inferd)
 - Tailscale for remote access
 
-### 4.2 TensorFold
+### 4.2 Inference roles (TensorFold and inferd)
 
-TensorFold provides one private inference endpoint used by all agents.
+Spec Lathe uses private, OpenAI-compatible inference endpoints configured by deployment role:
+
+- **Planner role:** planner chat, plan synthesis, and planner repository tools. Recommended model: `DeepSeek-V4.1-Flash-1214` on the existing TensorFold endpoint.
+- **Task-agent role:** workers, testers, reviewers, and context summarization/compaction. Recommended model: `Qwen4-35B-A3B`, served by inferd on a second endpoint.
 
 Requirements:
 
 - OpenAI-compatible chat interface
 - Tool calling
-- Structured JSON output for machine-consumed artifacts
+- Structured JSON output for machine-consumed artifacts where supported
 - Token-usage reporting
-- At least eight concurrent sessions
-- One common standard inference configuration for every agent
-- No user-facing per-agent model or inference-parameter overrides
+- At least eight concurrent sessions at the engine/host level (Spec Lathe's product ceiling remains eight agents including the planner, so at most seven task agents run concurrently)
+- Role-level deployment inference configuration; no user-facing per-agent model or inference-parameter overrides
+- Distinct role endpoints must not share planner credentials implicitly
+- Model/engine concurrency and memory co-residency (including the Tart VM) must be validated on the Mac Studio before relying on a multi-endpoint split
 
-Native structured-output enforcement is preferred. If the served engine does not support it, Spec Lathe must use prompt-validated JSON with bounded repair attempts and expose the degraded mode.
+Native structured-output enforcement is preferred. If the served engine does not support it, Spec Lathe must use prompt-validated JSON with bounded repair attempts and expose the degraded mode. The planner's DeepSeek model currently uses the prompt fallback; worker models served by inferd can support strict structured output and tool calls, but plan synthesis remains on the planner role.
 
 ### 4.3 Benchmarking
 
@@ -607,7 +611,7 @@ Persistence remains subject to credential redaction.
 ## 11. Security
 
 - All remote access occurs through Tailscale.
-- The TensorFold endpoint remains private.
+- All inference endpoints (planner and worker, TensorFold and inferd) remain private.
 - The platform is single-user.
 - Multi-user accounts and per-project authorization are outside the initial scope.
 - Tailscale provides network access control, not application-level authorization or secret isolation.
@@ -657,7 +661,7 @@ The initial release is accepted when:
 14. The user retains final authority to declare a project complete.
 15. Credentials, including fine-grained GitHub PATs, are redacted and host credentials remain inaccessible to the guest.
 16. Remote access is Tailscale-only.
-17. TensorFold capabilities are benchmarked before reliance on a new model or engine configuration.
+17. Planner and worker inference capabilities are benchmarked before reliance on a new model, role split, or engine configuration.
 18. Plan artifacts remain structured and traceable even when native structured output is unavailable.
 19. The user can grant repository access as read-only or read-write; repository credentials (fine-grained PAT or optional deploy key) are held in the VM rather than application storage.
 20. The approved integration policy is respected: auto-merge after tests and reviewer sign-off, or a pushed review branch/PR that waits for user action. PR creation and handling are orchestrator-owned. Force-push, remote branch deletion, and integration/base branch deletion never occur automatically; local merged-task cleanup is the only automatic branch deletion, and branch protection/PR rules are never bypassed.
@@ -670,6 +674,7 @@ The initial release is accepted when:
 These notes reflect the current implementation and benchmark state; they do not reduce the product requirements.
 
 - Planner chat, bounded read-only repository inspection, tool-driven read-only planner file inspection (`repo_list`, `repo_read`, `repo_search`), structured blocking-question `awaiting_answers` handling with explicit answers/overrides, and separate plan synthesis are implemented; planner chat and plan synthesis are live-validated against TensorFold.
+- Role-based inference configuration is implemented: separate planner and task-agent OpenAI-compatible clients (`PLANNER_INFERENCE_*` with legacy `TENSORFOLD_*` aliases; `WORKER_INFERENCE_*` with planner fallback when no worker endpoint is set), worker API-key isolation, resolved model discovery in versioned snapshots with outage preservation, role-specific URL validation, injected-client env isolation, inference details in configuration history API/UI and audit events, and role-aware benchmark CLI. Live Mac Studio bring-up validated memory co-residency and role benchmarks for `DeepSeek-V4.1-Flash-1214` (TensorFold, 6/7 checks; strict structured JSON expected unsupported) plus `qwen4-35b-a3b` (`UD-IQ4_XS` GGUF + `q4-dflash-inco`, inferd 0.8.1, 7/7 checks). Temporary-database live smokes passed planner tools/chat, `SIGKILL` crash/restart reconciliation, bounded worker-outage pause behavior, 7 concurrent task agents at the 8-agent ceiling, and worker/tester/reviewer completion gates (integration blocked only by the read-only smoke repo). Representative-task quality A/B and write/PAT end-to-end acceptance remain pending.
 - Context management is implemented: token-based context sizing, automatic task/planner context compaction with durable `context_compactions` records and `context.compacted` events, persisted original conversations/tool results, persistent `working_notes` with `context_note`/`context_recall` tools, automatic note injection into prompts, redacted historical retrieval, and API/UI exposure.
 - Tart VM lifecycle, programmatic start/stop, SSH execution, quiescent idle-stop enforcement, command activity leases, graceful shutdown, manual `tart clone` snapshot/restore documentation, repository deploy-key generation/verification, fine-grained PAT storage/verification, run-workspace cloning, and bounded planner inspection are implemented and unit/smoke-tested (PAT storage/verification and finalization are unit-tested; live GitHub-backed validation remains).
 - Durable execution tables, task materialization, per-task worktrees/topic branches, the one-task agent runtime and real tool loop, persisted scheduler dispatch/retries, deterministic task-branch integration, immediate merged-task worktree/local-branch cleanup, tester/reviewer completion contracts, the completion gate, bounded four-round reviewer remediation with human-consultation fallback, an explicit post-exhaustion human decision to proceed without auto-merge (commit atomically with its audit event, move waiting runs back to approved so execution can be started explicitly, expose the forced review policy, and keep auto-merge disabled), orchestrator-owned PAT-authenticated push/PR creation/update/feedback/merge finalization with idempotent Git/PR side-effect records and remote-state recovery, PR feedback remediation (failing checks, change-requested reviews, and actionable comments converted into deduplicated bounded `pr_remediation` tasks with scheduler execution continuation, retry-finalization execution restart, and bounded exhaustion blocking), startup reconciliation, redacted execution observability persistence with SSE streaming and task-board/agent-history UI, the deterministic final run report with explicit completion acceptance (including task attempts/evidence/diff viewers and full PR checks/comments/reviews), recovery/cleanup controls (durable confirmations for preserved failed/blocked worktree cleanup and explicit blocked-integration retry), agent template editing (validated create/update APIs, atomic Markdown writes, planner/locked-template inspection-only, and UI editor forms), configuration versioning/stop-edit-resume migration (versioned effective snapshots, staged roster edits while draft/stopped, frozen template edits during active runs, identity/history preservation, retired removed slots, and configuration history UI), VM/environment/secrets configuration with broader secret-redaction hardening (migration 10 environment tables, VM status/lifecycle controls, non-secret variables, VM-stored chmod-600 secret files written over stdin with metadata-only SQLite rows, active-run edit freezes, injected agent command environment, environment configuration in run snapshots, environment UI, and expanded recursive redaction patterns/object keys/tool outputs/errors/logs), and agent-to-agent messaging with editable/enforced communication topology (migration 12 `agent_messages`, versioned directed roster-slot edges frozen while active, `agent_message` tool enforcement in runtime and planner, redacted persistence and delivery into recipient contexts, message API/history/observability, live configured-vs-active graph edges with edge transcripts, and topology editor UI) are implemented.
@@ -677,14 +682,16 @@ These notes reflect the current implementation and benchmark state; they do not 
 - Not yet implemented:
   - Tailscale/launchd deployment automation and browser editing of host-local VM connection settings (VM connection details intentionally remain host-local `.env` settings shown read-only)
   - live GitHub-backed crash/restart, inference-outage, 8-agent concurrency, and protected-branch end-to-end tests
-- The current served model does not support native `response_format` or forced tool choice.
+- The current planner model does not support native `response_format` or forced tool choice.
   - Tool calling is verified with `tool_choice: "auto"`.
   - Plan artifacts use prompt-validated JSON with bounded repair attempts.
   - Degraded mode must remain visible.
+  - Worker models served by inferd can support strict structured output and tool calls; plan synthesis still uses the planner role.
 - Current inference defaults are:
-  - `TENSORFOLD_MAX_TOKENS=16384`
-  - `TENSORFOLD_TIMEOUT_MS=300000`
-- The latest recorded capability benchmark passed 6 of 7 checks; the only failure was native structured JSON. A full benchmark should be repeated before relying on a new model/engine configuration; the current live smoke covers one small execution only.
+  - `PLANNER_INFERENCE_MAX_TOKENS=16384` (legacy `TENSORFOLD_MAX_TOKENS`)
+  - `PLANNER_INFERENCE_TIMEOUT_MS=300000` (legacy `TENSORFOLD_TIMEOUT_MS`)
+  - `WORKER_INFERENCE_MAX_TOKENS` and `WORKER_INFERENCE_TIMEOUT_MS` default to the planner values
+- The latest recorded capability benchmarks passed 6 of 7 checks on the DeepSeek planner (only native structured JSON failed, as expected) and 7 of 7 on the inferd Qwen4 worker (including strict structured JSON, tool calling, and 8 concurrent sessions). Full role benchmarks should be repeated before relying on a new model/engine configuration; the current live smoke covers one small execution only.
 - The repository now implements a substantial part of the execution platform, but the gaps above mean the v1 acceptance criteria are not yet fully met.
 
 ---

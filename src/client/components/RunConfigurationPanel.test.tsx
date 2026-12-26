@@ -46,6 +46,22 @@ function configuration(overrides: Partial<RunConfigurationState> = {}): RunConfi
         agentCounts: { worker: 1 },
         templateHashes: { planner: 'p'.repeat(64), worker: 'w'.repeat(64) },
         communicationTopology: [],
+        inference: {
+          planner: {
+            model: 'DeepSeek-V4.1-Flash-1214',
+            modelSource: 'configured',
+            baseUrl: 'http://127.0.0.1:8890/v1',
+            timeoutMs: 300_000,
+            maxTokens: 16_384,
+          },
+          worker: {
+            model: 'qwen4-35b-a3b',
+            modelSource: 'discovered',
+            baseUrl: 'http://127.0.0.1:8300/v1',
+            timeoutMs: 300_000,
+            maxTokens: 16_384,
+          },
+        },
         environment: { variables: ['API_BASE_URL'], secrets: ['DEPLOY_TOKEN'] },
         createdAt: '2026-12-21T00:00:00.000Z',
       },
@@ -74,6 +90,16 @@ describe('RunConfigurationPanel', () => {
     expect(screen.getByText('Configuration versions (1)')).toBeInTheDocument();
     expect(screen.getByText(/Environment variables: API_BASE_URL/)).toBeInTheDocument();
     expect(screen.getByText(/Secrets: DEPLOY_TOKEN/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Planner: DeepSeek-V4.1-Flash-1214 · http://127.0.0.1:8890/v1 · timeout 300000ms · max 16384 tokens',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Worker: qwen4-35b-a3b (auto-discovered) · http://127.0.0.1:8300/v1 · timeout 300000ms · max 16384 tokens',
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save configuration' })).toBeDisabled();
 
     const workerInput = screen.getByLabelText('Worker instances');

@@ -154,7 +154,7 @@ export async function runTensorFoldBenchmark(
       models = await client.listModels();
       model = model ?? models[0]?.id ?? null;
       if (!model) {
-        throw new Error('TensorFold returned no served models');
+        throw new Error('Inference server returned no served models');
       }
       if (!models.some((entry) => entry.id === model)) {
         throw new Error(`Configured model "${model}" is not listed by /v1/models`);
@@ -332,7 +332,7 @@ export async function runTensorFoldBenchmark(
   checks.push(
     await runCheck('usage', 'Token usage accounting', async () => {
       if (usage.totalTokens <= 0) {
-        throw new Error('No token usage was reported by TensorFold');
+        throw new Error('No token usage was reported by the inference server');
       }
       if (usage.inputTokens <= 0 || usage.outputTokens <= 0) {
         throw new Error(
@@ -361,7 +361,7 @@ export async function runTensorFoldBenchmark(
 
 export function formatBenchmarkReport(report: TensorFoldBenchmarkReport): string {
   const lines = [
-    'Spec Lathe TensorFold benchmark',
+    'Spec Lathe inference benchmark',
     `Target: ${report.target}`,
     `Model: ${report.model ?? 'unknown'}`,
     `Concurrency: ${report.concurrency}`,

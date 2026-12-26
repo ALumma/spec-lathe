@@ -528,12 +528,26 @@ export interface RemediationExhaustion {
   issues: string[];
 }
 
+export interface RoleInferenceSnapshot {
+  model: string | null;
+  baseUrl: string;
+  maxTokens: number;
+  timeoutMs: number;
+  modelSource?: 'configured' | 'discovered' | 'unresolved';
+}
+
+export interface InferenceSnapshot {
+  planner: RoleInferenceSnapshot;
+  worker: RoleInferenceSnapshot;
+}
+
 export interface RunConfigVersionSummary {
   version: number;
   reason: string;
   agentCounts: Record<string, number>;
   templateHashes: Record<string, string>;
   communicationTopology: CommunicationEdge[];
+  inference?: InferenceSnapshot;
   environment?: {
     variables: string[];
     secrets: string[];

@@ -267,6 +267,313 @@ describe('planner chat and plan synthesis', () => {
     return inspectedApp;
   }
 
+  it('routes planner chat and plan synthesis to the planner inference client', async () => {
+    const plannerInference = new FakeInferenceClient();
+    plannerInference.responses.push(chatResponse('Planner-only reply.'));
+    const workerInference = new FakeInferenceClient();
+    const roleApp = await buildApp({
+      dbPath: ':memory:',
+      agentsDir,
+      logger: false,
+      plannerInferenceClient: plannerInference,
+      workerInferenceClient: workerInference,
+    });
+    await roleApp.ready();
+    try {
+      const runId = await startRun(roleApp);
+      const response = await roleApp.inject({
+        method: 'POST',
+        url: `/api/runs/${runId}/planner/messages`,
+        payload: { message: 'Hello planner' },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(plannerInference.requests).toHaveLength(1);
+      expect(workerInference.requests).toHaveLength(0);
+    } finally {
+      await roleApp.close();
+    }
+  });
+
+  it('ignores malformed inference environment when clients are injected', async () => {
+    vi.stubEnv('PLANNER_INFERENCE_BASE_URL', 'not-a-url');
+    vi.stubEnv('PLANNER_INFERENCE_TIMEOUT_MS', 'not-a-number');
+    vi.stubEnv('WORKER_INFERENCE_BASE_URL', 'ftp://127.0.0.1:8300/v1');
+    vi.stubEnv('WORKER_INFERENCE_TIMEOUT_MS', '0');
+    try {
+      const legacyInference = new FakeInferenceClient();
+      legacyInference.responses.push(chatResponse('Legacy injected reply.'));
+      const legacyApp = await buildApp({
+        dbPath: ':memory:',
+        agentsDir,
+        logger: false,
+        inferenceClient: legacyInference,
+      });
+      await legacyApp.ready();
+      try {
+        const runId = await startRun(legacyApp);
+        const response = await legacyApp.inject({
+          method: 'POST',
+          url: `/api/runs/${runId}/planner/messages`,
+          payload: { message: 'Hello legacy client' },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(legacyInference.requests).toHaveLength(1);
+      } finally {
+        await legacyApp.close();
+      }
+
+      const plannerInference = new FakeInferenceClient();
+      plannerInference.responses.push(chatResponse('Role client reply.'));
+      const workerInference = new FakeInferenceClient();
+      const roleApp = await buildApp({
+        dbPath: ':memory:',
+        agentsDir,
+        logger: false,
+        plannerInferenceClient: plannerInference,
+        workerInferenceClient: workerInference,
+      });
+      await roleApp.ready();
+      try {
+        const runId = await startRun(roleApp);
+        const response = await roleApp.inject({
+          method: 'POST',
+          url: `/api/runs/${runId}/planner/messages`,
+          payload: { message: 'Hello role clients' },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(plannerInference.requests).toHaveLength(1);
+        expect(workerInference.requests).toHaveLength(0);
+      } finally {
+        await roleApp.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not snapshot process env inference when clients are injected without configs', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'spec-lathe-injected-inference-'));
+    vi.stubEnv('PLANNER_INFERENCE_BASE_URL', 'http://127.0.0.1:9999/v1');
+    vi.stubEnv('PLANNER_INFERENCE_MODEL', 'env-planner-model');
+    vi.stubEnv('WORKER_INFERENCE_BASE_URL', 'http://127.0.0.1:9998/v1');
+    vi.stubEnv('WORKER_INFERENCE_MODEL', 'env-worker-model');
+    try {
+      const injectedApp = await buildApp({
+        dbPath: join(tempDir, 'injected.db'),
+        agentsDir,
+        logger: false,
+        plannerInferenceClient: new FakeInferenceClient(),
+        workerInferenceClient: new FakeInferenceClient(),
+      });
+      await injectedApp.ready();
+      try {
+        const projectResponse = await injectedApp.inject({
+          method: 'POST',
+          url: '/api/projects',
+          payload: {
+            name: 'Injected snapshot project',
+            prdMarkdown: '# PRD',
+            repoUrl: 'git@github.com:example/injected-snapshot.git',
+          },
+        });
+        const project = projectResponse.json().project as { id: string };
+        const runResponse = await injectedApp.inject({
+          method: 'POST',
+          url: `/api/projects/${project.id}/runs`,
+          payload: { agentCounts: { worker: 1, reviewer: 1 } },
+        });
+        const run = runResponse.json().run as { id: string };
+        const detailResponse = await injectedApp.inject({
+          method: 'GET',
+          url: `/api/runs/${run.id}`,
+        });
+        expect(detailResponse.statusCode).toBe(200);
+        expect(detailResponse.json().configuration.versions[0].inference).toBeUndefined();
+      } finally {
+        await injectedApp.close();
+      }
+
+      const plannerInference = new FakeInferenceClient();
+      const workerInference = new FakeInferenceClient();
+      const explicitApp = await buildApp({
+        dbPath: join(tempDir, 'explicit.db'),
+        agentsDir,
+        logger: false,
+        plannerInferenceClient: plannerInference,
+        workerInferenceClient: workerInference,
+        inferenceConfigs: {
+          planner: {
+            baseUrl: 'http://planner.example/v1',
+            timeoutMs: 1000,
+            maxTokens: 512,
+          },
+          worker: {
+            baseUrl: 'http://worker.example/v1',
+            timeoutMs: 2000,
+            maxTokens: 1024,
+          },
+        },
+      });
+      await explicitApp.ready();
+      try {
+        const projectResponse = await explicitApp.inject({
+          method: 'POST',
+          url: '/api/projects',
+          payload: {
+            name: 'Explicit snapshot project',
+            prdMarkdown: '# PRD',
+            repoUrl: 'git@github.com:example/explicit-snapshot.git',
+          },
+        });
+        const project = projectResponse.json().project as { id: string };
+        const runResponse = await explicitApp.inject({
+          method: 'POST',
+          url: `/api/projects/${project.id}/runs`,
+          payload: { agentCounts: { worker: 1, reviewer: 1 } },
+        });
+        const run = runResponse.json().run as { id: string };
+        const detailResponse = await explicitApp.inject({
+          method: 'GET',
+          url: `/api/runs/${run.id}`,
+        });
+        expect(detailResponse.json().configuration.versions[0].inference).toEqual({
+          planner: {
+            model: 'fake-model',
+            modelSource: 'discovered',
+            baseUrl: 'http://planner.example/v1',
+            maxTokens: 512,
+            timeoutMs: 1000,
+          },
+          worker: {
+            model: 'fake-model',
+            modelSource: 'discovered',
+            baseUrl: 'http://worker.example/v1',
+            maxTokens: 1024,
+            timeoutMs: 2000,
+          },
+        });
+      } finally {
+        await explicitApp.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires explicit inferenceConfigs for partial role-client injection', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'spec-lathe-partial-injection-'));
+    try {
+      await expect(
+        buildApp({
+          dbPath: join(tempDir, 'planner-only-missing.db'),
+          agentsDir,
+          logger: false,
+          plannerInferenceClient: new FakeInferenceClient(),
+        }),
+      ).rejects.toThrow(
+        'inferenceConfigs is required when injecting only plannerInferenceClient or workerInferenceClient',
+      );
+      await expect(
+        buildApp({
+          dbPath: join(tempDir, 'worker-only-missing.db'),
+          agentsDir,
+          logger: false,
+          workerInferenceClient: new FakeInferenceClient(),
+        }),
+      ).rejects.toThrow(
+        'inferenceConfigs is required when injecting only plannerInferenceClient or workerInferenceClient',
+      );
+
+      vi.stubEnv('PLANNER_INFERENCE_BASE_URL', 'not-a-url');
+      vi.stubEnv('WORKER_INFERENCE_TIMEOUT_MS', 'invalid');
+      const inferenceConfigs = {
+        planner: {
+          baseUrl: 'http://planner.example/v1',
+          model: 'planner-explicit',
+          timeoutMs: 1000,
+          maxTokens: 512,
+        },
+        worker: {
+          baseUrl: 'http://worker.example/v1',
+          model: 'worker-explicit',
+          timeoutMs: 2000,
+          maxTokens: 1024,
+        },
+      };
+      const expectedInference = {
+        planner: {
+          model: 'planner-explicit',
+          modelSource: 'configured',
+          baseUrl: 'http://planner.example/v1',
+          maxTokens: 512,
+          timeoutMs: 1000,
+        },
+        worker: {
+          model: 'worker-explicit',
+          modelSource: 'configured',
+          baseUrl: 'http://worker.example/v1',
+          maxTokens: 1024,
+          timeoutMs: 2000,
+        },
+      };
+      const createRunAndReadInference = async (targetApp: FastifyInstance) => {
+        const projectResponse = await targetApp.inject({
+          method: 'POST',
+          url: '/api/projects',
+          payload: {
+            name: 'Partial injection project',
+            prdMarkdown: '# PRD',
+            repoUrl: 'git@github.com:example/partial-injection.git',
+          },
+        });
+        const project = projectResponse.json().project as { id: string };
+        const runResponse = await targetApp.inject({
+          method: 'POST',
+          url: `/api/projects/${project.id}/runs`,
+          payload: { agentCounts: { worker: 1, reviewer: 1 } },
+        });
+        const run = runResponse.json().run as { id: string };
+        const detailResponse = await targetApp.inject({
+          method: 'GET',
+          url: `/api/runs/${run.id}`,
+        });
+        return detailResponse.json().configuration.versions[0].inference;
+      };
+
+      const plannerOnlyApp = await buildApp({
+        dbPath: join(tempDir, 'planner-only.db'),
+        agentsDir,
+        logger: false,
+        plannerInferenceClient: new FakeInferenceClient(),
+        inferenceConfigs,
+      });
+      await plannerOnlyApp.ready();
+      try {
+        expect(await createRunAndReadInference(plannerOnlyApp)).toEqual(expectedInference);
+      } finally {
+        await plannerOnlyApp.close();
+      }
+
+      const workerOnlyApp = await buildApp({
+        dbPath: join(tempDir, 'worker-only.db'),
+        agentsDir,
+        logger: false,
+        workerInferenceClient: new FakeInferenceClient(),
+        inferenceConfigs,
+      });
+      await workerOnlyApp.ready();
+      try {
+        expect(await createRunAndReadInference(workerOnlyApp)).toEqual(expectedInference);
+      } finally {
+        await workerOnlyApp.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps planner chat freeform and includes the PRD and roster in context', async () => {
     const runId = await startRun();
     inference.responses.push(chatResponse('What authentication provider should we use?'));

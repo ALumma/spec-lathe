@@ -61,7 +61,7 @@ npm run format:check
 - The deterministic orchestrator may push and merge automatically under the approved integration policy. Individual task agents do not push or merge.
 - The PRD may require a review branch; the planner records the integration policy in the plan artifact, and the user approves it with the design.
 - Force-push and automatic branch deletion are prohibited. Branch protection is never bypassed.
-- Store the TensorFold API key only in `.env`. The user considers it safe and does not want it rotated.
+- Store inference API keys (TensorFold and inferd) only in `.env`. The user considers the TensorFold API key safe and does not want it rotated.
 - Treat `.env` as gitignored and never write secrets into tracked files, logs, reports, or commits.
 
 ## Agent and plan design
@@ -76,18 +76,20 @@ npm run format:check
 - Keep the JSON plan-import bridge available as a fallback.
 - Plan synthesis should prefer native structured output when the model advertises support.
 - Otherwise use prompt-validated JSON with bounded repair attempts and make the degraded mode visible.
-- The currently served TensorFold model does not support native structured output or forced tool choice. The prompt fallback is the normal path.
+- The currently served planner TensorFold model does not support native structured output or forced tool choice. The prompt fallback is the normal path.
 
 ## Inference
 
-- Use the OpenAI-compatible TensorFold adapter with:
+- Use the OpenAI-compatible adapter (TensorFold and inferd) with:
   - automatic model discovery
   - structured output support when available
   - tool calling
   - token-usage accounting
   - typed errors
-- Benchmark TensorFold before relying on new runtime capabilities.
-- Reasoning models need generous output and timeout budgets. Current defaults are `TENSORFOLD_MAX_TOKENS=16384` and `TENSORFOLD_TIMEOUT_MS=300000`.
+- Inference is configured by deployment role: planner (`PLANNER_INFERENCE_*`, legacy `TENSORFOLD_*` aliases) uses `DeepSeek-V4.1-Flash-1214`; task agents and context compaction (`WORKER_INFERENCE_*`) use `Qwen4-35B-A3B`, preferably on inferd. Leaving `WORKER_INFERENCE_BASE_URL` unset preserves the single-endpoint behavior.
+- Keep planner and worker clients separate; do not expose user-facing per-agent model overrides.
+- Benchmark each inference role before relying on new runtime capabilities (including worker quality, not just decode speed).
+- Reasoning models need generous output and timeout budgets. Current defaults are `PLANNER_INFERENCE_MAX_TOKENS=16384` and `PLANNER_INFERENCE_TIMEOUT_MS=300000` (legacy `TENSORFOLD_*` aliases; worker defaults to planner values unless overridden).
 - Do not hide truncated or degraded inference results.
 
 ## Safety and tool use

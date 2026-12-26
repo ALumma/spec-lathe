@@ -47,6 +47,11 @@ import {
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../../shared/templates';
 import { AppError, conflict, notFound, unprocessable } from '../errors';
 import {
+  parseStoredInferenceSnapshot,
+  sameInferenceEndpoint,
+  type InferenceSnapshot,
+} from '../inference/config';
+import {
   buildRoster,
   createAgentTemplate,
   loadAgentTemplates,
@@ -118,7 +123,7 @@ interface RunConfigurationSnapshot {
   agentCounts: Record<string, number>;
   templateHashes: Record<string, string>;
   templates: Record<string, EffectiveTemplateSnapshot>;
-  inference: string;
+  inference: string | InferenceSnapshot;
   repository: RunRepositorySnapshot | null;
   environment: RunEnvironmentSnapshot;
   communicationTopology: CommunicationEdge[];
@@ -126,6 +131,43 @@ interface RunConfigurationSnapshot {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function storedInferenceSnapshot(value: unknown): string | InferenceSnapshot {
+  if (typeof value === 'string') {
+    return value;
+  }
+  return parseStoredInferenceSnapshot(value) ?? 'standard';
+}
+
+function preserveResolvedModelsOnOutage(
+  resolved: InferenceSnapshot,
+  storedValue: unknown,
+): InferenceSnapshot {
+  const stored = parseStoredInferenceSnapshot(storedValue);
+  if (!stored) return resolved;
+  const preserveRole = (
+    resolvedRole: InferenceSnapshot['planner'],
+    storedRole: InferenceSnapshot['planner'],
+  ): InferenceSnapshot['planner'] => {
+    if (
+      resolvedRole.modelSource !== 'unresolved' ||
+      storedRole.modelSource !== 'discovered' ||
+      !storedRole.model ||
+      !sameInferenceEndpoint(storedRole.baseUrl, resolvedRole.baseUrl)
+    ) {
+      return resolvedRole;
+    }
+    return {
+      ...resolvedRole,
+      model: storedRole.model,
+      modelSource: storedRole.modelSource,
+    };
+  };
+  return {
+    planner: preserveRole(resolved.planner, stored.planner),
+    worker: preserveRole(resolved.worker, stored.worker),
+  };
 }
 
 function normalizeAgentCounts(
@@ -159,7 +201,7 @@ function buildRunConfigurationSnapshot(input: {
   maxAgents: number;
   templates: AgentTemplate[];
   agentCounts: Record<string, number>;
-  inference: string;
+  inference: string | InferenceSnapshot;
   repository: RunRepositorySnapshot | null;
   environment: RunEnvironmentSnapshot;
   communicationTopology: CommunicationEdge[];
@@ -307,6 +349,7 @@ export class RunService {
     private readonly configurationLock: ConfigurationLock = defaultConfigurationLock,
     private readonly contextMaxTokens: number = DEFAULT_CONTEXT_MANAGEMENT_CONFIG.maxTokens,
     private readonly plannerRepositoryToolsEnabled = false,
+    private readonly inferenceSnapshot?: () => InferenceSnapshot | Promise<InferenceSnapshot>,
   ) {}
 
   private effectiveToolSchemas(agent: { role: string; tools: string[] }): InferenceFunctionTool[] {
@@ -583,12 +626,13 @@ export class RunService {
       repoAccess: project.repoAccess,
       credentialRef: project.credentialRef,
     };
+    const inference = this.inferenceSnapshot ? await this.inferenceSnapshot() : 'standard';
     const config = redactRunConfigurationValue(
       buildRunConfigurationSnapshot({
         maxAgents: this.maxAgents,
         templates,
         agentCounts,
-        inference: 'standard',
+        inference,
         repository,
         environment: buildEnvironmentSnapshot(this.store),
         communicationTopology: topology,
@@ -678,6 +722,7 @@ export class RunService {
       communicationTopology: stagedTopology,
       appliedCommunicationTopology: appliedTopology,
       versions: versions.map<RunConfigVersionSummary>((version) => {
+        const inference = parseStoredInferenceSnapshot(version.config.inference);
         const environment = environmentSummary(version.config.environment);
         return {
           version: version.version,
@@ -687,6 +732,7 @@ export class RunService {
           communicationTopology: parseStoredCommunicationTopology(
             version.config.communicationTopology,
           ),
+          ...(inference ? { inference } : {}),
           ...(environment ? { environment } : {}),
           createdAt: version.createdAt,
         };
@@ -790,12 +836,16 @@ export class RunService {
     const topology = parseStoredCommunicationTopology(config.communicationTopology);
     assertTopologyFitsRoster(topology, templates, normalizedCounts);
     const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
+    const resolvedInference = this.inferenceSnapshot ? await this.inferenceSnapshot() : undefined;
+    const inference = resolvedInference
+      ? preserveResolvedModelsOnOutage(resolvedInference, config.inference)
+      : storedInferenceSnapshot(config.inference);
     const snapshot = redactRunConfigurationValue(
       buildRunConfigurationSnapshot({
         maxAgents: this.maxAgents,
         templates,
         agentCounts: normalizedCounts,
-        inference: typeof config.inference === 'string' ? config.inference : 'standard',
+        inference,
         repository: repository as RunRepositorySnapshot | null,
         environment: buildEnvironmentSnapshot(this.store),
         communicationTopology: topology,
@@ -852,6 +902,7 @@ export class RunService {
         retiredAgents: applied.retired,
         agentCounts: snapshot.agentCounts,
         templateHashes: snapshot.templateHashes,
+        inference: snapshot.inference,
         communicationEdgeCount: snapshot.communicationTopology.length,
       },
     });
