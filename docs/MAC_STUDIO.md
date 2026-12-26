@@ -129,7 +129,7 @@ WORKER_INFERENCE_TIMEOUT_MS=300000
 WORKER_INFERENCE_MAX_TOKENS=16384
 ```
 
-Set `PLANNER_INFERENCE_MODEL` and `WORKER_INFERENCE_MODEL` explicitly for predictable versioned role configuration. Leaving them empty uses the first model listed by that endpoint: the resolved model ID is recorded in the run snapshot when the endpoint answers, failed discovery is shown as unresolved, and resuming during an outage preserves the last resolved model. Leaving `WORKER_INFERENCE_BASE_URL` empty keeps the original single-endpoint behavior. A distinct worker endpoint never receives the planner API key unless `WORKER_INFERENCE_API_KEY` is set. Role inference configuration, including model/endpoint/timeout/output budget, is visible in the run configuration version history and `run.configuration.versioned` events without API keys.
+Set `PLANNER_INFERENCE_MODEL` and `WORKER_INFERENCE_MODEL` explicitly for predictable versioned role configuration. Leaving them empty uses the first model listed by that endpoint: the resolved model ID is recorded in the run snapshot when the endpoint answers, failed discovery is shown as unresolved, and resuming during an outage preserves the last discovered model only when the role endpoint is unchanged. Leaving `WORKER_INFERENCE_BASE_URL` empty keeps the original single-endpoint behavior. A distinct worker endpoint never receives the planner API key unless `WORKER_INFERENCE_API_KEY` is set. Role inference configuration, including model/endpoint/timeout/output budget, is visible in the run configuration version history and `run.configuration.versioned` events without API keys.
 
 Operational notes and risks to verify on this host before acceptance:
 

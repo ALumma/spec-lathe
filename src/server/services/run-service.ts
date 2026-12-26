@@ -46,7 +46,11 @@ import {
 } from '../../shared/topology';
 import type { AgentTemplateInput, CreateAgentTemplateInput } from '../../shared/templates';
 import { AppError, conflict, notFound, unprocessable } from '../errors';
-import { parseStoredInferenceSnapshot, type InferenceSnapshot } from '../inference/config';
+import {
+  parseStoredInferenceSnapshot,
+  sameInferenceEndpoint,
+  type InferenceSnapshot,
+} from '../inference/config';
 import {
   buildRoster,
   createAgentTemplate,
@@ -146,7 +150,14 @@ function preserveResolvedModelsOnOutage(
     resolvedRole: InferenceSnapshot['planner'],
     storedRole: InferenceSnapshot['planner'],
   ): InferenceSnapshot['planner'] => {
-    if (resolvedRole.modelSource !== 'unresolved' || !storedRole.model) return resolvedRole;
+    if (
+      resolvedRole.modelSource !== 'unresolved' ||
+      storedRole.modelSource !== 'discovered' ||
+      !storedRole.model ||
+      !sameInferenceEndpoint(storedRole.baseUrl, resolvedRole.baseUrl)
+    ) {
+      return resolvedRole;
+    }
     return {
       ...resolvedRole,
       model: storedRole.model,

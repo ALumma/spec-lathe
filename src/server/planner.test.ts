@@ -461,6 +461,119 @@ describe('planner chat and plan synthesis', () => {
     }
   });
 
+  it('requires explicit inferenceConfigs for partial role-client injection', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'spec-lathe-partial-injection-'));
+    try {
+      await expect(
+        buildApp({
+          dbPath: join(tempDir, 'planner-only-missing.db'),
+          agentsDir,
+          logger: false,
+          plannerInferenceClient: new FakeInferenceClient(),
+        }),
+      ).rejects.toThrow(
+        'inferenceConfigs is required when injecting only plannerInferenceClient or workerInferenceClient',
+      );
+      await expect(
+        buildApp({
+          dbPath: join(tempDir, 'worker-only-missing.db'),
+          agentsDir,
+          logger: false,
+          workerInferenceClient: new FakeInferenceClient(),
+        }),
+      ).rejects.toThrow(
+        'inferenceConfigs is required when injecting only plannerInferenceClient or workerInferenceClient',
+      );
+
+      vi.stubEnv('PLANNER_INFERENCE_BASE_URL', 'not-a-url');
+      vi.stubEnv('WORKER_INFERENCE_TIMEOUT_MS', 'invalid');
+      const inferenceConfigs = {
+        planner: {
+          baseUrl: 'http://planner.example/v1',
+          model: 'planner-explicit',
+          timeoutMs: 1000,
+          maxTokens: 512,
+        },
+        worker: {
+          baseUrl: 'http://worker.example/v1',
+          model: 'worker-explicit',
+          timeoutMs: 2000,
+          maxTokens: 1024,
+        },
+      };
+      const expectedInference = {
+        planner: {
+          model: 'planner-explicit',
+          modelSource: 'configured',
+          baseUrl: 'http://planner.example/v1',
+          maxTokens: 512,
+          timeoutMs: 1000,
+        },
+        worker: {
+          model: 'worker-explicit',
+          modelSource: 'configured',
+          baseUrl: 'http://worker.example/v1',
+          maxTokens: 1024,
+          timeoutMs: 2000,
+        },
+      };
+      const createRunAndReadInference = async (targetApp: FastifyInstance) => {
+        const projectResponse = await targetApp.inject({
+          method: 'POST',
+          url: '/api/projects',
+          payload: {
+            name: 'Partial injection project',
+            prdMarkdown: '# PRD',
+            repoUrl: 'git@github.com:example/partial-injection.git',
+          },
+        });
+        const project = projectResponse.json().project as { id: string };
+        const runResponse = await targetApp.inject({
+          method: 'POST',
+          url: `/api/projects/${project.id}/runs`,
+          payload: { agentCounts: { worker: 1, reviewer: 1 } },
+        });
+        const run = runResponse.json().run as { id: string };
+        const detailResponse = await targetApp.inject({
+          method: 'GET',
+          url: `/api/runs/${run.id}`,
+        });
+        return detailResponse.json().configuration.versions[0].inference;
+      };
+
+      const plannerOnlyApp = await buildApp({
+        dbPath: join(tempDir, 'planner-only.db'),
+        agentsDir,
+        logger: false,
+        plannerInferenceClient: new FakeInferenceClient(),
+        inferenceConfigs,
+      });
+      await plannerOnlyApp.ready();
+      try {
+        expect(await createRunAndReadInference(plannerOnlyApp)).toEqual(expectedInference);
+      } finally {
+        await plannerOnlyApp.close();
+      }
+
+      const workerOnlyApp = await buildApp({
+        dbPath: join(tempDir, 'worker-only.db'),
+        agentsDir,
+        logger: false,
+        workerInferenceClient: new FakeInferenceClient(),
+        inferenceConfigs,
+      });
+      await workerOnlyApp.ready();
+      try {
+        expect(await createRunAndReadInference(workerOnlyApp)).toEqual(expectedInference);
+      } finally {
+        await workerOnlyApp.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps planner chat freeform and includes the PRD and roster in context', async () => {
     const runId = await startRun();
     inference.responses.push(chatResponse('What authentication provider should we use?'));

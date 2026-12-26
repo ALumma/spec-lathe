@@ -134,6 +134,10 @@ function comparableBaseUrl(value: string): string {
   }
 }
 
+export function sameInferenceEndpoint(a: string, b: string): boolean {
+  return comparableBaseUrl(a) === comparableBaseUrl(b);
+}
+
 /**
  * Loads the planner inference configuration.
  *
@@ -201,9 +205,7 @@ export function loadWorkerInferenceConfig(
     : envBaseUrl
       ? validateInferenceBaseUrl(envBaseUrl, 'WORKER_INFERENCE_BASE_URL')
       : (planner?.baseUrl ?? DEFAULT_TENSORFOLD_BASE_URL);
-  const sameEndpoint = planner
-    ? comparableBaseUrl(baseUrl) === comparableBaseUrl(planner.baseUrl)
-    : false;
+  const sameEndpoint = planner ? sameInferenceEndpoint(baseUrl, planner.baseUrl) : false;
   return {
     baseUrl,
     apiKey:
@@ -337,7 +339,7 @@ export function parseStoredInferenceSnapshot(value: unknown): InferenceSnapshot 
 
 export function inferenceConfigsEqual(a: TensorFoldConfig, b: TensorFoldConfig): boolean {
   return (
-    comparableBaseUrl(a.baseUrl) === comparableBaseUrl(b.baseUrl) &&
+    sameInferenceEndpoint(a.baseUrl, b.baseUrl) &&
     (a.apiKey ?? '') === (b.apiKey ?? '') &&
     (a.model ?? '') === (b.model ?? '') &&
     a.timeoutMs === b.timeoutMs &&

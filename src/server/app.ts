@@ -67,12 +67,20 @@ export interface BuildAppOptions {
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
-  const database = openDatabase(options.dbPath);
-  const store = new Store(database);
-  const configurationLock = new ConfigurationLock();
   const legacyInjectedClient = options.inferenceClient;
   const injectedPlannerClient = options.plannerInferenceClient ?? legacyInjectedClient;
   const injectedWorkerClient = options.workerInferenceClient ?? legacyInjectedClient;
+  const partiallyInjected =
+    Boolean(options.plannerInferenceClient || options.workerInferenceClient) &&
+    (!injectedPlannerClient || !injectedWorkerClient);
+  if (partiallyInjected && !options.inferenceConfigs) {
+    throw new Error(
+      'inferenceConfigs is required when injecting only plannerInferenceClient or workerInferenceClient',
+    );
+  }
+  const database = openDatabase(options.dbPath);
+  const store = new Store(database);
+  const configurationLock = new ConfigurationLock();
   let plannerConfig = options.inferenceConfigs?.planner;
   let workerConfig = options.inferenceConfigs?.worker;
   if (!options.inferenceConfigs) {
