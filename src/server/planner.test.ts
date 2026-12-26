@@ -9,7 +9,7 @@ import { openDatabase } from './persistence/database';
 import { Store } from './persistence/store';
 import { PlannerService } from './services/planner-service';
 import { RunService } from './services/run-service';
-import { estimateRequestTokens } from './services/context-manager';
+import { ContextManager, estimateRequestTokens } from './services/context-manager';
 import { sendAgentMessage } from './services/communication-topology';
 import { InferenceError } from './inference/errors';
 import type { RepositoryInspector } from './services/repository-inspector';
@@ -1429,6 +1429,114 @@ describe('planner chat and plan synthesis', () => {
     } finally {
       db.close();
       await rm(messagingDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists pending planner messages before compaction summaries and tracks request source IDs', async () => {
+    const orderingDir = await mkdtemp(join(tmpdir(), 'spec-lathe-planner-ordering-'));
+    await Promise.all([
+      writeFile(
+        join(orderingDir, 'planner.md'),
+        templateMarkdown({
+          key: 'planner',
+          name: 'Planner',
+          role: 'planner',
+          locked: true,
+          tools: ['shell', 'agent_message'],
+        }),
+      ),
+      writeFile(
+        join(orderingDir, 'worker.md'),
+        templateMarkdown({ key: 'worker', name: 'Worker', role: 'worker' }),
+      ),
+    ]);
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    try {
+      const localInference = new FakeInferenceClient();
+      const runService = new RunService(store, orderingDir);
+      const contextManager = new ContextManager({
+        store,
+        inference: localInference,
+        config: {
+          maxTokens: 5000,
+          compactionTriggerTokens: 500,
+          recentTokens: 40,
+          summaryTokens: 80,
+          toolOutputTokens: 150,
+          notesTokens: 60,
+        },
+      });
+      const plannerService = new PlannerService(
+        store,
+        runService,
+        localInference,
+        undefined,
+        contextManager,
+      );
+      const project = runService.createProject({
+        name: 'Planner ordering project',
+        prdMarkdown: '# PRD\n\nCoordinate pending agent updates.',
+        repoUrl: 'git@github.com:example/planner-ordering.git',
+      });
+      const created = await runService.createRun(project.id, { worker: 1 }, [
+        { source: 'worker:1', target: 'planner:1' },
+      ]);
+      const runId = created.run.id;
+      await runService.startRun(runId);
+      const roster = store.listRunAgents(runId);
+      const planner = roster.find((agent) => agent.role === 'planner')!;
+      const worker = roster.find((agent) => agent.role === 'worker')!;
+      for (const index of [1, 2]) {
+        const sent = sendAgentMessage({
+          store,
+          runId,
+          sender: worker,
+          recipientRef: 'planner:1',
+          content: `Pending update ${index}: ${'u'.repeat(2000)}`,
+        });
+        expect(sent.ok).toBe(true);
+      }
+      localInference.responses.push(
+        chatResponse('Pending summary.'),
+        chatResponse('Handled pending updates.'),
+      );
+
+      await plannerService.chat(runId, 'Coordinate the pending updates.');
+
+      const rows = store.listConversationMessages(runId, { agentId: planner.id });
+      const summaryIndex = rows.findIndex((message) =>
+        message.content?.includes('Pending summary.'),
+      );
+      const agentRows = rows
+        .map((message, index) => ({ message, index }))
+        .filter(({ message }) => message.content?.includes('Agent message from Worker 1'));
+      expect(agentRows).toHaveLength(2);
+      expect(summaryIndex).toBeGreaterThan(agentRows[1]!.index);
+      expect(rows[0]?.role).toBe('system');
+      expect(rows[0]!.id).toBeLessThan(rows[1]!.id);
+      expect(rows[1]!.id).toBeLessThan(agentRows[0]!.message.id);
+      expect(agentRows[0]!.message.id).toBeLessThan(agentRows[1]!.message.id);
+      expect(agentRows[1]!.message.id).toBeLessThan(rows[summaryIndex]!.id);
+
+      const compactions = store.listContextCompactions(runId);
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        scope: 'planner',
+        metadata: expect.objectContaining({ kind: 'planner_request_summary' }),
+      });
+      expect(compactions[0]!.compactedMessageCount).toBeGreaterThan(0);
+      expect(compactions[0]!.sourceMessageIds).toEqual(
+        expect.arrayContaining([agentRows[0]!.message.id, agentRows[1]!.message.id]),
+      );
+      for (const request of localInference.requests) {
+        expect(estimateRequestTokens(request.messages, request.tools ?? [])).toBeLessThanOrEqual(
+          5000,
+        );
+      }
+    } finally {
+      db.close();
+      await rm(orderingDir, { recursive: true, force: true });
     }
   });
 });

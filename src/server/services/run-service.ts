@@ -20,6 +20,7 @@ import type {
   RepoCredential,
   Run,
   RunAgent,
+  RunAgentConfig,
   RunArtifactRecord,
   RunCheckpointRecord,
   RunConfigVersionSummary,
@@ -55,9 +56,20 @@ import {
 import { validatePlanAgainstRoster } from '../domain/roster-plan';
 import type { Store } from '../persistence/store';
 import { redactRunConfigurationValue } from '../redaction';
+import { availableTools } from './agent-runtime';
+import { agentMessageToolDefinition, agentToolIsEnabled } from './communication-topology';
 import { CompletionGate, MAX_REVIEW_REMEDIATION_ROUNDS } from './completion-gate';
 import { ConfigurationLock, defaultConfigurationLock } from './configuration-lock';
+import {
+  DEFAULT_CONTEXT_MANAGEMENT_CONFIG,
+  contextNoteToolDefinition,
+  contextRecallToolDefinition,
+  contextToolsFitBudget,
+  estimateToolsTokens,
+} from './context-manager';
+import { plannerRepositoryToolDefinitions } from './repository-inspector';
 import type { RunFinalizer } from './run-finalization-service';
+import type { InferenceFunctionTool } from '../inference/types';
 import { buildRunReport, resolveIntegrationResult } from './run-report';
 import type { RunWorkspaceProvisioner } from './run-workspace-service';
 import type { TaskWorktreeCleanupResult } from './worktree-service';
@@ -293,7 +305,88 @@ export class RunService {
     private readonly execution?: ExecutionStarter,
     private readonly finalizer?: RunFinalizer,
     private readonly configurationLock: ConfigurationLock = defaultConfigurationLock,
+    private readonly contextMaxTokens: number = DEFAULT_CONTEXT_MANAGEMENT_CONFIG.maxTokens,
+    private readonly plannerRepositoryToolsEnabled = false,
   ) {}
+
+  private effectiveToolSchemas(agent: { role: string; tools: string[] }): InferenceFunctionTool[] {
+    if (agent.role !== 'planner') {
+      return availableTools(agent.tools);
+    }
+    const tools: InferenceFunctionTool[] = [];
+    if (this.plannerRepositoryToolsEnabled) {
+      tools.push(...plannerRepositoryToolDefinitions());
+    }
+    if (agentToolIsEnabled(agent.tools, 'agent_message')) {
+      tools.push(agentMessageToolDefinition);
+    }
+    if (agentToolIsEnabled(agent.tools, 'context_note')) {
+      tools.push(contextNoteToolDefinition);
+    }
+    if (agentToolIsEnabled(agent.tools, 'context_recall')) {
+      tools.push(contextRecallToolDefinition);
+    }
+    return tools;
+  }
+
+  private validateToolSchemasForAgents(
+    agents: Array<{
+      id?: string;
+      name: string;
+      role: string;
+      templateKey: string;
+      tools: string[];
+    }>,
+    runId?: string,
+  ): void {
+    for (const agent of agents) {
+      const tools = this.effectiveToolSchemas(agent);
+      if (contextToolsFitBudget(tools, this.contextMaxTokens)) continue;
+      const toolsTokens = estimateToolsTokens(tools);
+      const details = {
+        agentId: agent.id ?? null,
+        templateKey: agent.templateKey,
+        role: agent.role,
+        tools: agent.tools,
+        toolsTokens,
+        maxTokens: this.contextMaxTokens,
+      };
+      if (runId) {
+        this.store.appendEvent({
+          runId,
+          type: 'run.context_tool_budget_invalid',
+          agentId: agent.id ?? null,
+          payload: details,
+        });
+      }
+      throw unprocessable(
+        'CONTEXT_TOOL_SCHEMA_TOO_LARGE',
+        `Agent ${agent.name} (${agent.role}) active tool schemas require about ${toolsTokens} tokens, exceeding the context maxTokens budget of ${this.contextMaxTokens} tokens`,
+        details,
+      );
+    }
+  }
+
+  private validateStoredRunToolSchemas(runId: string, configs?: RunAgentConfig[]): void {
+    const agents = this.store.listRunAgents(runId).filter((agent) => agent.status !== 'retired');
+    const resolved = configs
+      ? agents
+          .map((agent) => configs.find((candidate) => candidate.id === agent.id))
+          .filter((agent): agent is RunAgentConfig => agent !== undefined)
+      : agents
+          .map((agent) => this.store.getRunAgentConfig(runId, agent.id))
+          .filter((agent): agent is RunAgentConfig => agent !== null);
+    this.validateToolSchemasForAgents(
+      resolved.map((agent) => ({
+        id: agent.id,
+        name: agent.name,
+        role: agent.role,
+        templateKey: agent.templateKey,
+        tools: agent.tools,
+      })),
+      runId,
+    );
+  }
 
   private assertRunActionAvailable(runId: string, action: string): void {
     const activeAction = this.runActionLocks.get(runId);
@@ -472,6 +565,15 @@ export class RunService {
 
     const templates = await loadAgentTemplates(this.agentsDir);
     const roster = buildRoster(templates, agentCounts, { maxAgents: this.maxAgents });
+    this.validateToolSchemasForAgents(
+      roster.map((agent) => ({
+        id: agent.id,
+        name: agent.displayName,
+        role: agent.role,
+        templateKey: agent.templateKey,
+        tools: agent.tools,
+      })),
+    );
     const topology = normalizeTopologyInput(communicationTopology);
     assertTopologyFitsRoster(topology, templates, agentCounts);
     const runId = randomUUID();
@@ -635,6 +737,27 @@ export class RunService {
     });
   }
 
+  private async validateEffectiveConfigurationToolSchemas(runId: string): Promise<void> {
+    const run = this.requireRun(runId);
+    const config = this.store.getRunConfig(runId) ?? {};
+    const templates = await loadAgentTemplates(this.agentsDir);
+    const normalizedCounts = normalizeAgentCounts(templates, numericRecord(config.agentCounts));
+    const desiredBase = buildRoster(templates, normalizedCounts, {
+      maxAgents: this.maxAgents,
+      idFactory: () => randomUUID(),
+    });
+    this.validateToolSchemasForAgents(
+      desiredBase.map((agent) => ({
+        id: agent.id,
+        name: agent.displayName,
+        role: agent.role,
+        templateKey: agent.templateKey,
+        tools: agent.tools,
+      })),
+      run.id,
+    );
+  }
+
   async applyEffectiveConfiguration(
     runId: string,
     reason: 'start' | 'resume',
@@ -654,6 +777,16 @@ export class RunService {
       maxAgents: this.maxAgents,
       idFactory: () => randomUUID(),
     });
+    this.validateToolSchemasForAgents(
+      desiredBase.map((agent) => ({
+        id: agent.id,
+        name: agent.displayName,
+        role: agent.role,
+        templateKey: agent.templateKey,
+        tools: agent.tools,
+      })),
+      runId,
+    );
     const topology = parseStoredCommunicationTopology(config.communicationTopology);
     assertTopologyFitsRoster(topology, templates, normalizedCounts);
     const repository = run.repository ?? (isRecord(config.repository) ? config.repository : null);
@@ -1421,6 +1554,7 @@ export class RunService {
           throw conflict('RUN_NOT_DRAFT', `Run ${runId} cannot start from status ${run.status}`);
         }
         this.assertNoOtherActiveRun(runId);
+        await this.validateEffectiveConfigurationToolSchemas(runId);
 
         const workspace = this.workspaces ? await this.workspaces.provision(runId) : null;
         const migration = await this.applyEffectiveConfiguration(runId, 'start');
@@ -1751,6 +1885,7 @@ export class RunService {
           throw conflict('RUN_NOT_STOPPED', `Run ${runId} is not stopped`);
         }
         this.assertNoOtherActiveRun(runId);
+        await this.validateEffectiveConfigurationToolSchemas(runId);
 
         const migration = await this.applyEffectiveConfiguration(runId, 'resume');
         const plan = this.store.getPlan(runId);
@@ -1859,6 +1994,8 @@ export class RunService {
           { approvedPlanVersion: plan.version },
         );
       }
+
+      this.validateStoredRunToolSchemas(runId);
 
       // Create the integration worktree before flipping the run to executing.
       // A failure here leaves the run approved and safe to retry.

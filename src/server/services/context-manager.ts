@@ -13,6 +13,7 @@ import type {
   InferenceClient,
   InferenceFunctionTool,
   InferenceMessage,
+  InferenceToolCall,
 } from '../inference/types';
 import type { Store } from '../persistence/store';
 import { errorMessage } from '../vm/errors';
@@ -165,6 +166,13 @@ export function estimateTextTokens(text: string | null | undefined): number {
   return Math.ceil(text.length / CHARS_PER_TOKEN);
 }
 
+function toolCallArgumentsText(call: InferenceToolCall): string {
+  if (typeof call.argumentsText === 'string' && call.argumentsText.length > 0) {
+    return call.argumentsText;
+  }
+  return JSON.stringify(call.arguments ?? {});
+}
+
 export function estimateMessageTokens(message: InferenceMessage): number {
   let tokens = MESSAGE_OVERHEAD_TOKENS + estimateTextTokens(message.content);
   if (message.name) tokens += estimateTextTokens(message.name);
@@ -175,7 +183,7 @@ export function estimateMessageTokens(message: InferenceMessage): number {
         message.toolCalls.map((call) => ({
           id: call.id,
           name: call.name,
-          arguments: call.arguments ?? call.argumentsText,
+          arguments: toolCallArgumentsText(call),
         })),
       ),
     );
@@ -197,6 +205,13 @@ export function estimateRequestTokens(
   tools: readonly InferenceFunctionTool[] = [],
 ): number {
   return estimateMessagesTokens(messages) + estimateToolsTokens(tools);
+}
+
+export function contextToolsFitBudget(
+  tools: readonly InferenceFunctionTool[] | undefined,
+  maxTokens: number,
+): boolean {
+  return estimateToolsTokens(tools) + MESSAGE_OVERHEAD_TOKENS <= maxTokens;
 }
 
 /**
@@ -244,6 +259,17 @@ function splitTextByTokenBudget(text: string, maxTokens: number): string[] {
   return chunks.filter((chunk) => chunk.length > 0);
 }
 
+function consumeTextChunk(text: string, maxTokens: number): { chunk: string; rest: string } {
+  const maxChars = Math.max(1, maxTokens * CHARS_PER_TOKEN);
+  if (text.length <= maxChars) return { chunk: text, rest: '' };
+  const slice = text.slice(0, maxChars);
+  const lastNewline = slice.lastIndexOf('\n');
+  const cut = lastNewline >= Math.floor(maxChars * 0.5) ? lastNewline : maxChars;
+  const chunk = text.slice(0, Math.max(1, cut));
+  const rest = text.slice(Math.max(1, cut)).replace(/^\n+/, '');
+  return { chunk, rest };
+}
+
 function collectStringTargets(
   value: unknown,
   path: (string | number)[],
@@ -278,10 +304,59 @@ function setValueAtPath(root: unknown, path: (string | number)[], value: unknown
   }
 }
 
+function dropOneJsonMember(root: unknown): boolean {
+  interface Candidate {
+    parent: Record<string, unknown> | unknown[];
+    key: string | number;
+    size: number;
+    essential: boolean;
+  }
+  const candidates: Candidate[] = [];
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => {
+        if (item !== null && typeof item === 'object') visit(item);
+        candidates.push({
+          parent: node,
+          key: index,
+          size: JSON.stringify(item).length,
+          essential: false,
+        });
+      });
+      return;
+    }
+    if (node && typeof node === 'object') {
+      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+        candidates.push({
+          parent: node as Record<string, unknown>,
+          key,
+          size: JSON.stringify(child).length,
+          essential: key === 'ok',
+        });
+        if (child !== null && typeof child === 'object') visit(child);
+      }
+    }
+  };
+  visit(root);
+  if (candidates.length === 0) return false;
+  const nonEssential = candidates.filter((candidate) => !candidate.essential);
+  const pool = nonEssential.length > 0 ? nonEssential : candidates;
+  pool.sort((left, right) => right.size - left.size);
+  const chosen = pool[0]!;
+  if (Array.isArray(chosen.parent)) {
+    chosen.parent.splice(chosen.key as number, 1);
+  } else {
+    delete chosen.parent[String(chosen.key)];
+  }
+  return true;
+}
+
 /**
  * Serializes a JSON-compatible value and enforces the token budget on the
  * final serialized JSON (including escaping and wrapper overhead). It keeps
- * valid JSON by shrinking the largest string leaves first.
+ * valid JSON by shrinking or dropping string leaves, then progressively
+ * dropping optional fields/array items if the JSON skeleton itself is too
+ * large for the budget.
  */
 export function serializeValueWithinTokenBudget(
   value: unknown,
@@ -295,43 +370,40 @@ export function serializeValueWithinTokenBudget(
   try {
     parsed = JSON.parse(initial) as unknown;
   } catch {
-    return truncateToTokenBudget(initial, maxTokens);
+    parsed = null;
   }
-  for (let iteration = 0; iteration < 500; iteration += 1) {
+  for (let iteration = 0; iteration < 2000; iteration += 1) {
     const serialized = JSON.stringify(parsed);
     if (serialized.length <= maxChars) return serialized;
     const strings: Array<{ path: (string | number)[]; value: string }> = [];
     collectStringTargets(parsed, [], strings);
     strings.sort((left, right) => right.value.length - left.value.length);
-    const target = strings[0];
-    if (!target || target.value.length === 0) break;
-    const overflow = serialized.length - maxChars;
-    const withMarkerLength = Math.max(
-      0,
-      target.value.length - overflow - Math.min(marker.length, target.value.length),
-    );
-    const nextValue =
-      withMarkerLength > 0
-        ? `${target.value.slice(0, withMarkerLength).trimEnd()}${marker}`
-        : target.value.slice(0, Math.max(0, target.value.length - overflow));
-    if (nextValue.length >= target.value.length) {
-      if (target.value.length <= 1) {
-        setValueAtPath(parsed, target.path, '');
+    const target = strings.find((entry) => entry.value.length > 0);
+    if (target) {
+      const overflow = serialized.length - maxChars;
+      const withMarkerLength = Math.max(
+        0,
+        target.value.length - overflow - Math.min(marker.length, target.value.length),
+      );
+      let nextValue: string;
+      if (withMarkerLength > 0) {
+        nextValue = `${target.value.slice(0, withMarkerLength).trimEnd()}${marker}`;
       } else {
-        setValueAtPath(
-          parsed,
-          target.path,
-          target.value.slice(0, Math.max(0, target.value.length - Math.max(1, overflow))),
-        );
+        nextValue = target.value.slice(0, Math.max(0, target.value.length - Math.max(1, overflow)));
       }
-    } else {
+      if (nextValue.length >= target.value.length) {
+        nextValue = target.value.length <= 1 ? '' : target.value.slice(0, target.value.length - 1);
+      }
       setValueAtPath(parsed, target.path, nextValue);
+      continue;
     }
+    if (!dropOneJsonMember(parsed)) break;
   }
-  const finalSerialized = JSON.stringify(parsed);
-  return finalSerialized.length <= maxChars
-    ? finalSerialized
-    : truncateToTokenBudget(finalSerialized, maxTokens);
+  let serialized = JSON.stringify(parsed);
+  if (serialized.length > maxChars && (parsed === null || typeof parsed !== 'object')) {
+    serialized = 'null';
+  }
+  return serialized.length <= maxChars ? serialized : '{}';
 }
 
 const TASK_COMPACTION_HEADER = '[Context compaction summary]';
@@ -406,19 +478,93 @@ function nonContentTokens(message: InferenceMessage): number {
   return estimateMessageTokens(message) - estimateTextTokens(message.content);
 }
 
-function trimMessageContentToTokens(
+function minimalMessageTokens(message: InferenceMessage): number {
+  return estimateMessageTokens({
+    ...message,
+    content: '',
+    toolCalls: message.toolCalls?.map((call) => ({
+      ...call,
+      argumentsText: '{}',
+      arguments: {},
+    })),
+  });
+}
+
+function reducibleTokens(message: InferenceMessage): number {
+  return Math.max(0, estimateMessageTokens(message) - minimalMessageTokens(message));
+}
+
+function trimToolCallsToTokens(
   message: InferenceMessage,
   targetTotalTokens: number,
 ): InferenceMessage {
+  if (!message.toolCalls || message.toolCalls.length === 0) return message;
+  let working: InferenceMessage = {
+    ...message,
+    toolCalls: message.toolCalls.map((call) => ({ ...call })),
+  };
+  for (let iteration = 0; iteration < message.toolCalls.length * 25 + 25; iteration += 1) {
+    const currentTokens = estimateMessageTokens(working);
+    if (currentTokens <= targetTotalTokens) break;
+    const calls = working.toolCalls!;
+    const candidates = calls
+      .map((call, index) => ({
+        index,
+        raw: toolCallArgumentsText(call),
+      }))
+      .filter((entry) => entry.raw.length > 2)
+      .sort((left, right) => right.raw.length - left.raw.length);
+    const candidate = candidates[0];
+    if (!candidate) break;
+    const overflowChars = Math.max(
+      CHARS_PER_TOKEN,
+      (currentTokens - targetTotalTokens) * CHARS_PER_TOKEN,
+    );
+    const wrapperReserve = 40;
+    const previewLength = Math.max(0, candidate.raw.length - overflowChars - wrapperReserve);
+    const placeholderObject =
+      previewLength > 0
+        ? { _truncated: true, preview: candidate.raw.slice(0, previewLength) }
+        : { _truncated: true };
+    let nextText = JSON.stringify(placeholderObject);
+    if (nextText.length >= candidate.raw.length) {
+      nextText = '{}';
+    }
+    const call = calls[candidate.index]!;
+    call.argumentsText = nextText;
+    try {
+      call.arguments = JSON.parse(nextText) as unknown;
+    } catch {
+      call.arguments = { _truncated: true };
+    }
+    if (nextText === '{}' && candidate.raw.length <= 2) break;
+  }
+  return working;
+}
+
+function trimMessageToTokens(
+  message: InferenceMessage,
+  targetTotalTokens: number,
+): InferenceMessage {
+  if (estimateMessageTokens(message) <= targetTotalTokens) return message;
+  let working: InferenceMessage = { ...message };
   const content = message.content ?? '';
-  if (contentTokens(message) === 0) return message;
-  const contentBudget = Math.max(0, targetTotalTokens - nonContentTokens(message));
-  const nextContent = contentBudget > 0 ? truncateToTokenBudget(content, contentBudget) : '';
-  return { ...message, content: nextContent };
+  if (content.length > 0) {
+    const fixedWithCalls = estimateMessageTokens({ ...working, content: '' });
+    const contentBudget = Math.max(0, targetTotalTokens - fixedWithCalls);
+    working = {
+      ...working,
+      content: contentBudget > 0 ? truncateToTokenBudget(content, contentBudget) : '',
+    };
+  }
+  if (estimateMessageTokens(working) > targetTotalTokens && working.toolCalls?.length) {
+    working = trimToolCallsToTokens(working, targetTotalTokens);
+  }
+  return working;
 }
 
 function contentTokens(message: InferenceMessage): number {
-  return estimateTextTokens(message.content);
+  return reducibleTokens(message);
 }
 
 interface BudgetEntry {
@@ -427,24 +573,36 @@ interface BudgetEntry {
 }
 
 /**
- * Hard request-budget fallback: deterministically trims message content and,
- * if necessary, drops the oldest non-pinned message groups so the final
- * request fits the configured maximum token budget.
+ * Hard request-budget fallback: deterministically trims message content and
+ * tool-call arguments and, if necessary, drops oldest non-pinned message
+ * groups so the final request fits the configured maximum token budget.
  */
 function enforceEntriesToBudget(
   entries: readonly BudgetEntry[],
   tools: readonly InferenceFunctionTool[],
   maxTokens: number,
   pinnedCount: number,
-): { entries: BudgetEntry[]; trimmed: boolean; trimmedSourceIds: number[] } {
-  const working: BudgetEntry[] = entries.map((entry) => ({
+): {
+  entries: BudgetEntry[];
+  trimmed: boolean;
+  trimmedSourceIds: number[];
+  modifiedCount: number;
+} {
+  interface InternalEntry {
+    sourceId: number | null;
+    message: InferenceMessage;
+    token: number;
+  }
+  const working: InternalEntry[] = entries.map((entry, index) => ({
     sourceId: entry.sourceId,
     message: cloneInferenceMessage(entry.message),
+    token: index,
   }));
   const toolsTokens = estimateToolsTokens(tools);
   const targetMessageTokens = Math.max(MESSAGE_OVERHEAD_TOKENS, maxTokens - toolsTokens);
   const totalTokens = () => estimateMessagesTokens(working.map((entry) => entry.message));
-  const trimmedSourceIds = new Set<number>();
+  const modifiedTokens = new Set<number>();
+  const droppedTokens = new Set<number>();
   let trimmed = false;
   const attemptedContent = new Set<number>();
 
@@ -462,17 +620,19 @@ function enforceEntriesToBudget(
     const choice = pool[0]!;
     const overflow = totalTokens() - targetMessageTokens;
     const currentMessageTokens = estimateMessageTokens(working[choice.index]!.message);
-    const target = Math.max(MESSAGE_OVERHEAD_TOKENS, currentMessageTokens - overflow);
-    const nextMessage = trimMessageContentToTokens(working[choice.index]!.message, target);
+    const target = Math.max(
+      minimalMessageTokens(working[choice.index]!.message),
+      currentMessageTokens - overflow,
+    );
+    const nextMessage = trimMessageToTokens(working[choice.index]!.message, target);
     const nextTokens = estimateMessageTokens(nextMessage);
     if (nextTokens < currentMessageTokens) {
       working[choice.index] = {
-        sourceId: working[choice.index]!.sourceId,
+        ...working[choice.index]!,
         message: nextMessage,
       };
+      modifiedTokens.add(working[choice.index]!.token);
       trimmed = true;
-      const sourceId = working[choice.index]!.sourceId;
-      if (sourceId !== null) trimmedSourceIds.add(sourceId);
     } else {
       attemptedContent.add(choice.index);
     }
@@ -480,29 +640,46 @@ function enforceEntriesToBudget(
 
   while (totalTokens() > targetMessageTokens) {
     const compactable = working.slice(pinnedCount);
-    if (compactable.length <= 1) break;
+    if (compactable.length === 0) break;
     const groups = groupMessagesForCompaction(
       compactable.map((entry) => ({ message: entry.message, sourceId: entry.sourceId })),
     );
-    if (groups.length <= 1) break;
+    if (groups.length === 0) break;
     const oldest = groups[0]!;
     const removeCount = oldest.messages.length;
-    if (removeCount <= 0 || removeCount >= working.length - pinnedCount) break;
+    if (removeCount <= 0) break;
+    if (pinnedCount === 0 && working.length <= removeCount) break;
     const removed = working.splice(pinnedCount, removeCount);
     trimmed = true;
-    for (const entry of removed) {
-      if (entry.sourceId !== null) trimmedSourceIds.add(entry.sourceId);
-    }
+    for (const entry of removed) droppedTokens.add(entry.token);
   }
 
-  return { entries: working, trimmed, trimmedSourceIds: [...trimmedSourceIds] };
+  const affectedTokens = new Set<number>([...modifiedTokens, ...droppedTokens]);
+  const trimmedSourceIds = new Set<number>();
+  for (const entry of working) {
+    if (modifiedTokens.has(entry.token) && entry.sourceId !== null) {
+      trimmedSourceIds.add(entry.sourceId);
+    }
+  }
+  entries.forEach((entry, index) => {
+    if (droppedTokens.has(index) && entry.sourceId !== null) {
+      trimmedSourceIds.add(entry.sourceId);
+    }
+  });
+  return {
+    entries: working.map((entry) => ({ sourceId: entry.sourceId, message: entry.message })),
+    trimmed,
+    trimmedSourceIds: [...trimmedSourceIds],
+    modifiedCount: affectedTokens.size,
+  };
 }
-
 function trimGroupContentToBudget(
   group: MessageGroup,
   maxTokens: number,
-): { group: MessageGroup; trimmedSourceIds: number[] } {
-  if (group.tokens <= maxTokens) return { group, trimmedSourceIds: [] };
+): { group: MessageGroup; trimmedSourceIds: number[]; trimmedMessageCount: number } {
+  if (group.tokens <= maxTokens) {
+    return { group, trimmedSourceIds: [], trimmedMessageCount: 0 };
+  }
   const entries: BudgetEntry[] = group.messages.map((message, index) => ({
     message,
     sourceId: group.sourceIds[index] ?? null,
@@ -516,6 +693,7 @@ function trimGroupContentToBudget(
       tokens: estimateMessagesTokens(messages),
     },
     trimmedSourceIds: enforced.trimmedSourceIds,
+    trimmedMessageCount: enforced.modifiedCount,
   };
 }
 
@@ -675,6 +853,7 @@ export interface PlannerRequestCompactionInput {
   agentId: string;
   purpose: 'planner_chat' | 'planner_plan';
   messages: InferenceMessage[];
+  messageIds?: (number | null)[];
   pinnedCount: number;
   tools: InferenceFunctionTool[];
   contextRecallEnabled?: boolean;
@@ -682,6 +861,7 @@ export interface PlannerRequestCompactionInput {
 
 export interface PlannerRequestCompactionResult {
   messages: InferenceMessage[];
+  messageIds: (number | null)[];
   compacted: boolean;
   compaction: ContextCompactionRecord | null;
   usage: TaskUsage;
@@ -739,19 +919,28 @@ function selectTrailingGroups(
   compacted: MessageGroup[];
   tailTrimmed: boolean;
   tailTrimmedSourceIds: number[];
+  tailTrimmedMessageCount: number;
 } {
   if (groups.length <= 1) {
-    return { tail: groups, compacted: [], tailTrimmed: false, tailTrimmedSourceIds: [] };
+    return {
+      tail: groups,
+      compacted: [],
+      tailTrimmed: false,
+      tailTrimmedSourceIds: [],
+      tailTrimmedMessageCount: 0,
+    };
   }
   const normalized = [...groups];
   const lastIndex = normalized.length - 1;
   const last = normalized[lastIndex]!;
   let tailTrimmed = false;
   let tailTrimmedSourceIds: number[] = [];
+  let tailTrimmedMessageCount = 0;
   if (last.tokens > recentTokens) {
     const trimmed = trimGroupContentToBudget(last, recentTokens);
     tailTrimmed = trimmed.group.tokens < last.tokens;
     tailTrimmedSourceIds = trimmed.trimmedSourceIds;
+    tailTrimmedMessageCount = trimmed.trimmedMessageCount;
     normalized[lastIndex] = trimmed.group;
   }
   const tail: MessageGroup[] = [];
@@ -775,6 +964,7 @@ function selectTrailingGroups(
     compacted: normalized.slice(0, normalized.length - tail.length),
     tailTrimmed,
     tailTrimmedSourceIds,
+    tailTrimmedMessageCount,
   };
 }
 
@@ -1236,9 +1426,60 @@ export class ContextManager {
     return result;
   }
 
+  private assertRequestBudget(input: {
+    runId: string;
+    agentId?: string | null;
+    taskId?: string | null;
+    tokensAfter: number;
+    maxTokens: number;
+    stage: string;
+    reason: string;
+    details?: Record<string, unknown>;
+  }): void {
+    if (input.tokensAfter <= input.maxTokens) return;
+    this.store.appendEvent({
+      runId: input.runId,
+      type: 'context.budget_exceeded',
+      agentId: input.agentId ?? null,
+      taskId: input.taskId ?? null,
+      payload: {
+        stage: input.stage,
+        reason: input.reason,
+        tokensAfter: input.tokensAfter,
+        maxTokens: input.maxTokens,
+        ...(input.details ?? {}),
+      },
+    });
+    throw new AppError(
+      422,
+      'CONTEXT_BUDGET_EXCEEDED',
+      `Context ${input.stage} could not be fitted within maxTokens (${input.tokensAfter} > ${input.maxTokens})`,
+      {
+        stage: input.stage,
+        reason: input.reason,
+        tokensAfter: input.tokensAfter,
+        maxTokens: input.maxTokens,
+        ...(input.details ?? {}),
+      },
+    );
+  }
+
   async maybeCompactTaskContext(input: TaskCompactionInput): Promise<TaskCompactionResult> {
     const config = this.resolvedConfig;
-    const tokensBefore = estimateRequestTokens(input.messages, input.tools);
+    const toolsTokens = estimateToolsTokens(input.tools);
+    if (toolsTokens + MESSAGE_OVERHEAD_TOKENS > config.maxTokens) {
+      this.assertRequestBudget({
+        runId: input.runId,
+        agentId: input.agentId,
+        taskId: input.taskId,
+        tokensAfter: toolsTokens + MESSAGE_OVERHEAD_TOKENS,
+        maxTokens: config.maxTokens,
+        stage: 'task_tools',
+        reason: 'tool_schema_exceeds_budget',
+        details: { toolsTokens },
+      });
+    }
+    const tokensBefore = toolsTokens + estimateMessagesTokens(input.messages);
     if (tokensBefore <= config.compactionTriggerTokens) {
       return {
         messages: input.messages,
@@ -1374,6 +1615,15 @@ export class ContextManager {
     const finalMessages = finalEntries.map((entry) => entry.message);
     const finalMessageIds = finalEntries.map((entry) => entry.sourceId);
     const tokensAfter = estimateRequestTokens(finalMessages, input.tools);
+    this.assertRequestBudget({
+      runId: input.runId,
+      agentId: input.agentId,
+      taskId: input.taskId,
+      tokensAfter,
+      maxTokens: config.maxTokens,
+      stage: 'task_request',
+      reason: 'unable_to_fit_messages',
+    });
     const modified = acceptedModelCompaction || selection.tailTrimmed || budgetTrimmed;
     if (!modified) {
       return {
@@ -1411,7 +1661,11 @@ export class ContextManager {
         summary: summaryForRecord,
         compactedMessageCount: acceptedModelCompaction
           ? compactedMessages.length
-          : sourceMessageIds.length,
+          : Math.max(
+              sourceMessageIds.length,
+              enforced.modifiedCount +
+                (selection.tailTrimmed ? selection.tailTrimmedMessageCount : 0),
+            ),
         sourceMessageIds,
         tokenCountBefore: tokensBefore,
         tokenCountAfter: tokensAfter,
@@ -1420,6 +1674,7 @@ export class ContextManager {
           kind: acceptedModelCompaction ? 'summary' : 'budget_trim',
           pinnedMessages: pinnedCount,
           retainedMessages: finalEntries.length - pinnedCount,
+          modifiedMessages: enforced.modifiedCount,
           budgetTrimmed,
         },
       });
@@ -1608,6 +1863,14 @@ export class ContextManager {
           input.fixedTokens +
           estimateMessageTokens(acceptedSummaryMessage) +
           estimateMessagesTokens(fittedTail.map(toInferenceMessage));
+        this.assertRequestBudget({
+          runId: input.runId,
+          agentId: input.agentId,
+          tokensAfter,
+          maxTokens: config.maxTokens,
+          stage: 'planner_history',
+          reason: 'unable_to_fit_messages',
+        });
         const throughMessageId = compactedSourceIds.at(-1) ?? throughId;
         const compaction = this.store.appendContextCompaction({
           runId: input.runId,
@@ -1668,6 +1931,95 @@ export class ContextManager {
       input.fixedTokens +
       summaryTokens +
       estimateMessagesTokens(fittedRecent.map(toInferenceMessage));
+    this.assertRequestBudget({
+      runId: input.runId,
+      agentId: input.agentId,
+      tokensAfter,
+      maxTokens: config.maxTokens,
+      stage: 'planner_history',
+      reason: 'unable_to_fit_messages',
+    });
+    const fittedIds = new Set(fittedRecent.map((message) => message.id));
+    const droppedMessages = uncovered.filter((message) => !fittedIds.has(message.id));
+    const trimmedMessages = fittedRecent.filter((fitted) => {
+      const original = uncovered.find((message) => message.id === fitted.id);
+      return original !== undefined && original.content !== fitted.content;
+    });
+    if (droppedMessages.length > 0 || trimmedMessages.length > 0) {
+      const droppedMessageIds = droppedMessages.map((message) => message.id);
+      const trimmedMessageIds = trimmedMessages.map((message) => message.id);
+      const sourceMessageIds = [...new Set([...droppedMessageIds, ...trimmedMessageIds])];
+      const throughMessageId = droppedMessageIds.at(-1) ?? throughId;
+      const deterministicSummary =
+        'Planner history was deterministically trimmed to fit the context budget.';
+      const sameExistingTrim =
+        latest !== null &&
+        latest.metadata.kind === 'planner_history_trim' &&
+        JSON.stringify(latest.sourceMessageIds) === JSON.stringify(sourceMessageIds) &&
+        JSON.stringify(latest.metadata.droppedMessageIds ?? []) ===
+          JSON.stringify(droppedMessageIds) &&
+        JSON.stringify(latest.metadata.trimmedMessageIds ?? []) ===
+          JSON.stringify(trimmedMessageIds) &&
+        latest.metadata.historyBudgetTokens === historyBudget;
+      if (sameExistingTrim) {
+        return {
+          summary: priorSummaryDisplay,
+          summaryMessage: priorSummaryMessage,
+          recentPlannerMessages: fittedRecent,
+          compacted: true,
+          compaction: latest,
+          tokensBefore,
+          tokensAfter,
+        };
+      }
+      const compaction = this.store.appendContextCompaction({
+        runId: input.runId,
+        agentId: input.agentId,
+        scope: 'planner',
+        summary: deterministicSummary,
+        compactedMessageCount: sourceMessageIds.length,
+        sourceMessageIds,
+        tokenCountBefore: tokensBefore,
+        tokenCountAfter: tokensAfter,
+        metadata: {
+          purpose: input.purpose,
+          kind: 'planner_history_trim',
+          throughMessageId,
+          droppedMessageIds,
+          trimmedMessageIds,
+          retainedMessages: fittedRecent.length,
+          historyBudgetTokens: historyBudget,
+          previousCompactionId: latest?.id ?? null,
+        },
+      });
+      this.store.appendEvent({
+        runId: input.runId,
+        type: 'context.compacted',
+        agentId: input.agentId,
+        payload: {
+          compactionId: compaction.id,
+          scope: 'planner',
+          kind: 'budget_trim',
+          purpose: input.purpose,
+          compactedMessages: sourceMessageIds.length,
+          droppedMessages: droppedMessageIds.length,
+          trimmedMessages: trimmedMessageIds.length,
+          retainedMessages: fittedRecent.length,
+          throughMessageId,
+          tokensBefore,
+          tokensAfter,
+        },
+      });
+      return {
+        summary: priorSummaryDisplay,
+        summaryMessage: priorSummaryMessage,
+        recentPlannerMessages: fittedRecent,
+        compacted: true,
+        compaction,
+        tokensBefore,
+        tokensAfter,
+      };
+    }
     return {
       summary: priorSummaryDisplay,
       summaryMessage: priorSummaryMessage,
@@ -1683,10 +2035,25 @@ export class ContextManager {
     input: PlannerRequestCompactionInput,
   ): Promise<PlannerRequestCompactionResult> {
     const config = this.resolvedConfig;
-    const tokensBefore = estimateRequestTokens(input.messages, input.tools);
+    const toolsTokens = estimateToolsTokens(input.tools);
+    if (toolsTokens + MESSAGE_OVERHEAD_TOKENS > config.maxTokens) {
+      this.assertRequestBudget({
+        runId: input.runId,
+        agentId: input.agentId,
+        tokensAfter: toolsTokens + MESSAGE_OVERHEAD_TOKENS,
+        maxTokens: config.maxTokens,
+        stage: 'planner_request_tools',
+        reason: 'tool_schema_exceeds_budget',
+        details: { toolsTokens },
+      });
+    }
+    const tokensBefore = toolsTokens + estimateMessagesTokens(input.messages);
+    const currentMessageIds = () =>
+      input.messages.map((_, index) => input.messageIds?.[index] ?? null);
     if (tokensBefore <= config.compactionTriggerTokens) {
       return {
         messages: input.messages,
+        messageIds: currentMessageIds(),
         compacted: false,
         compaction: null,
         usage: emptyTaskUsage(),
@@ -1694,20 +2061,27 @@ export class ContextManager {
       };
     }
     const pinnedCount = Math.min(Math.max(input.pinnedCount, 0), input.messages.length);
+    const sourceIdAt = (index: number) => input.messageIds?.[index] ?? null;
     const pinnedEntries: BudgetEntry[] = input.messages
       .slice(0, pinnedCount)
-      .map((message) => ({ message, sourceId: null }));
+      .map((message, index) => ({ message, sourceId: sourceIdAt(index) }));
     const compactableEntries: BudgetEntry[] = input.messages
       .slice(pinnedCount)
-      .map((message) => ({ message, sourceId: null }));
+      .map((message, index) => ({ message, sourceId: sourceIdAt(pinnedCount + index) }));
     const recallEnabled =
       input.contextRecallEnabled ??
       input.tools.some((tool) => tool.function.name === 'context_recall');
     const groups = groupMessagesForCompaction(compactableEntries);
     const selection = selectTrailingGroups(groups, config.recentTokens);
     const compactedMessages = selection.compacted.flatMap((group) => group.messages);
+    const compactedSourceIds = selection.compacted
+      .flatMap((group) => group.sourceIds)
+      .filter((id): id is number => typeof id === 'number');
     const tailEntries: BudgetEntry[] = selection.tail.flatMap((group) =>
-      group.messages.map((message) => ({ message, sourceId: null })),
+      group.messages.map((message, index) => ({
+        message,
+        sourceId: group.sourceIds[index] ?? null,
+      })),
     );
     const tailMessages = tailEntries.map((entry) => entry.message);
     const compactedOnlySummaries =
@@ -1758,7 +2132,7 @@ export class ContextManager {
       if (isMaterialReduction(nonPinnedBefore, nonPinnedAfter)) {
         acceptedModelCompaction = true;
         modelSummary = summarized.summary;
-        this.store.appendConversationMessage({
+        const summaryRecord = this.store.appendConversationMessage({
           runId: input.runId,
           agentId: input.agentId,
           role: 'user',
@@ -1766,7 +2140,7 @@ export class ContextManager {
         });
         workingEntries = [
           ...pinnedEntries,
-          { message: candidateSummaryMessage, sourceId: null },
+          { message: candidateSummaryMessage, sourceId: summaryRecord.id },
           ...tailEntries,
         ];
       } else {
@@ -1791,13 +2165,24 @@ export class ContextManager {
       pinnedCount,
     );
     const budgetTrimmed = enforced.trimmed;
-    const finalMessages = enforced.entries.map((entry) => entry.message);
-    const tokensAfter = estimateRequestTokens(finalMessages, input.tools);
+    const finalEntries = enforced.entries;
+    const finalMessages = finalEntries.map((entry) => entry.message);
+    const finalMessageIds = finalEntries.map((entry) => entry.sourceId);
+    const tokensAfter = toolsTokens + estimateMessagesTokens(finalMessages);
+    this.assertRequestBudget({
+      runId: input.runId,
+      agentId: input.agentId,
+      tokensAfter,
+      maxTokens: config.maxTokens,
+      stage: 'planner_request',
+      reason: 'unable_to_fit_messages',
+    });
     const trimmed = selection.tailTrimmed || budgetTrimmed;
     const modified = acceptedModelCompaction || trimmed;
     if (!modified) {
       return {
         messages: input.messages,
+        messageIds: currentMessageIds(),
         compacted: false,
         compaction: null,
         usage,
@@ -1806,6 +2191,20 @@ export class ContextManager {
     }
     let compaction: ContextCompactionRecord | null = null;
     if (tokensAfter < tokensBefore) {
+      const trimSourceIds = [
+        ...enforced.trimmedSourceIds,
+        ...(selection.tailTrimmed ? selection.tailTrimmedSourceIds : []),
+      ];
+      const sourceMessageIds = acceptedModelCompaction
+        ? [...new Set([...compactedSourceIds, ...trimSourceIds])]
+        : [...new Set(trimSourceIds)];
+      const modifiedMessageCount = acceptedModelCompaction
+        ? compactedMessages.length
+        : Math.max(
+            sourceMessageIds.length,
+            enforced.modifiedCount +
+              (selection.tailTrimmed ? selection.tailTrimmedMessageCount : 0),
+          );
       const summaryForRecord =
         modelSummary ??
         'Context was deterministically trimmed to fit the configured maximum context budget.';
@@ -1814,10 +2213,8 @@ export class ContextManager {
         agentId: input.agentId,
         scope: 'planner',
         summary: summaryForRecord,
-        compactedMessageCount: acceptedModelCompaction
-          ? compactedMessages.length
-          : enforced.trimmedSourceIds.length,
-        sourceMessageIds: enforced.trimmedSourceIds,
+        compactedMessageCount: modifiedMessageCount,
+        sourceMessageIds,
         tokenCountBefore: tokensBefore,
         tokenCountAfter: tokensAfter,
         metadata: {
@@ -1825,6 +2222,8 @@ export class ContextManager {
           kind: acceptedModelCompaction ? 'planner_request_summary' : 'budget_trim',
           pinnedMessages: pinnedCount,
           retainedMessages: finalMessages.length - pinnedCount,
+          modifiedMessages: enforced.modifiedCount,
+          tailTrimmedMessages: selection.tailTrimmedMessageCount,
           budgetTrimmed,
         },
       });
@@ -1846,6 +2245,7 @@ export class ContextManager {
     }
     return {
       messages: finalMessages,
+      messageIds: finalMessageIds,
       compacted: true,
       compaction,
       usage,
@@ -1865,33 +2265,64 @@ export class ContextManager {
     recallEnabled: boolean;
     messageBudgetTokens: number;
   }): Promise<{ summary: string; usage: TaskUsage }> {
-    const transcript = formatTranscriptForSummary(input.messages);
-    const chunkTokens = Math.max(32, Math.floor(this.resolvedConfig.maxTokens * 0.55));
-    const chunks = splitTextByTokenBudget(transcript || '(no compactable content)', chunkTokens);
-    let runningSummary = input.priorSummary?.trim() ?? '';
-    let totalUsage = emptyTaskUsage();
+    const maxTokens = this.resolvedConfig.maxTokens;
+    const transcript = formatTranscriptForSummary(input.messages) || '(no compactable content)';
+    let remainingTranscript = transcript;
     const summaryTextLimit = summaryTextBudget(
       input.scope,
       Math.max(MESSAGE_OVERHEAD_TOKENS, input.messageBudgetTokens),
       input.recallEnabled,
     );
-    for (const chunk of chunks) {
+    let runningSummary = truncateToTokenBudget(input.priorSummary?.trim() ?? '', summaryTextLimit);
+    let totalUsage = emptyTaskUsage();
+    const fullSystemPrompt = summarySystemPrompt(summaryTextLimit);
+    const systemBudget = Math.max(
+      16,
+      Math.min(estimateTextTokens(fullSystemPrompt), Math.floor(maxTokens * 0.25)),
+    );
+    const systemMessage: InferenceMessage = {
+      role: 'system',
+      content: truncateToTokenBudget(fullSystemPrompt, systemBudget),
+    };
+    const systemTokens = estimateMessageTokens(systemMessage);
+
+    while (remainingTranscript.length > 0) {
+      runningSummary = truncateToTokenBudget(runningSummary, summaryTextLimit);
+      const promptSummary = truncateToTokenBudget(
+        runningSummary,
+        Math.max(0, Math.min(summaryTextLimit, Math.floor(maxTokens * 0.35))),
+      );
+      const previousText = promptSummary
+        ? `Previous summary:\n${promptSummary}`
+        : 'Previous summary: none.';
+      const prefix = [previousText, '', 'New conversation/tool history to incorporate:', ''].join(
+        '\n',
+      );
+      const prefixTokens = MESSAGE_OVERHEAD_TOKENS + estimateTextTokens(prefix);
+      const availableChunkTokens = maxTokens - systemTokens - prefixTokens - 4;
+      const chunkBudget = Math.max(1, Math.min(Math.floor(maxTokens * 0.55), availableChunkTokens));
+      const consumed = consumeTextChunk(remainingTranscript, chunkBudget);
+      remainingTranscript = consumed.rest;
       const requestMessages: InferenceMessage[] = [
-        { role: 'system', content: summarySystemPrompt(summaryTextLimit) },
+        systemMessage,
         {
           role: 'user',
-          content: [
-            runningSummary ? `Previous summary:\n${runningSummary}` : 'Previous summary: none.',
-            '',
-            'New conversation/tool history to incorporate:',
-            chunk,
-          ].join('\n'),
+          content: `${prefix}${consumed.chunk}`,
         },
       ];
       const request: InferenceChatRequest = {
         messages: requestMessages,
         temperature: 0,
       };
+      this.assertRequestBudget({
+        runId: input.runId,
+        agentId: input.agentId ?? null,
+        taskId: input.taskId ?? null,
+        tokensAfter: estimateRequestTokens(requestMessages, []),
+        maxTokens,
+        stage: 'context_summarization',
+        reason: 'unable_to_fit_summary_request',
+      });
       const requestRecord = this.store.beginInferenceRequest({
         runId: input.runId,
         agentId: input.agentId ?? null,
@@ -1987,7 +2418,7 @@ export class ContextManager {
         usage,
         requestDurationMs: durationMs,
       });
-      runningSummary = summaryText;
+      runningSummary = truncateToTokenBudget(summaryText, summaryTextLimit);
     }
     return {
       summary: truncateToTokenBudget(runningSummary, summaryTextLimit),

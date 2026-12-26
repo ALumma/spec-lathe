@@ -3142,6 +3142,21 @@ export class Store {
     return mapConversationMessage(row);
   }
 
+  updateConversationMessagesInferenceRequest(
+    ids: readonly number[],
+    inferenceRequestId: number,
+  ): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(
+        `UPDATE conversation_messages SET inference_request_id = ?
+         WHERE inference_request_id IS NULL AND id IN (${placeholders})`,
+      )
+      .run(inferenceRequestId, ...ids);
+    return result.changes;
+  }
+
   listConversationMessages(
     runId: string,
     filter: RunHistoryFilter = {},

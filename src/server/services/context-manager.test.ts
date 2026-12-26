@@ -1178,4 +1178,396 @@ describe('context management', () => {
     expect(result.messages[1]).toEqual({ role: 'user', content: 'Current chat header.' });
     expect(inference.requests).toHaveLength(0);
   });
+
+  it('trims oversized tool-call arguments and results within the hard maxTokens bound', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 300,
+        compactionTriggerTokens: 200,
+        recentTokens: 30,
+        summaryTokens: 32,
+        toolOutputTokens: 50,
+        notesTokens: 20,
+      },
+    });
+    const hugeArguments = { path: 'README.md', content: 'z'.repeat(4000) };
+    const assistantMessage = {
+      role: 'assistant' as const,
+      content: '',
+      toolCalls: [
+        {
+          id: 'call-write',
+          name: 'repo_write',
+          argumentsText: JSON.stringify(hugeArguments),
+          arguments: hugeArguments,
+          argumentsError: null,
+        },
+      ],
+    };
+    const result = await manager.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages: [
+        { role: 'system', content: 'You are a worker.' },
+        assistantMessage,
+        {
+          role: 'tool',
+          name: 'repo_write',
+          toolCallId: 'call-write',
+          content: 'w'.repeat(2000),
+        },
+      ],
+      messageIds: [null, null, null],
+      tools: [],
+    });
+    expect(result.compacted).toBe(true);
+    expect(result.compaction).toMatchObject({
+      scope: 'task',
+      metadata: expect.objectContaining({ kind: 'budget_trim' }),
+    });
+    expect(result.compaction!.tokenCountAfter).toBeLessThanOrEqual(300);
+    expect(estimateRequestTokens(result.messages, [])).toBeLessThanOrEqual(300);
+    expect(result.compaction!.compactedMessageCount).toBeGreaterThan(0);
+    const trimmedAssistant = result.messages.find((message) => message.role === 'assistant');
+    expect(trimmedAssistant?.toolCalls?.[0]?.argumentsText?.length).toBeLessThan(
+      assistantMessage.toolCalls[0]!.argumentsText.length,
+    );
+    expect(() => JSON.parse(trimmedAssistant!.toolCalls![0]!.argumentsText)).not.toThrow();
+  });
+
+  it('fails visibly when active tool schemas cannot fit the maxTokens budget', async () => {
+    const { run, worker, planner } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 128,
+        compactionTriggerTokens: 96,
+        recentTokens: 32,
+        summaryTokens: 32,
+        toolOutputTokens: 5,
+        notesTokens: 10,
+      },
+    });
+    const hugeTools = [
+      {
+        type: 'function' as const,
+        function: {
+          name: 'huge_tool',
+          description: 'x'.repeat(1000),
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+    ];
+    await expect(
+      manager.maybeCompactTaskContext({
+        runId: run.id,
+        agentId: worker.id,
+        taskId: task.id,
+        attemptId: attempt.id,
+        sessionId: session.id,
+        messages: [{ role: 'system', content: 'system' }],
+        messageIds: [null],
+        tools: hugeTools,
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONTEXT_BUDGET_EXCEEDED',
+      details: expect.objectContaining({ reason: 'tool_schema_exceeds_budget' }),
+    });
+    await expect(
+      manager.maybeCompactPlannerRequestContext({
+        runId: run.id,
+        agentId: planner.id,
+        purpose: 'planner_chat',
+        messages: [
+          { role: 'system', content: 'system' },
+          { role: 'user', content: 'user' },
+        ],
+        pinnedCount: 2,
+        tools: hugeTools,
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONTEXT_BUDGET_EXCEEDED',
+      details: expect.objectContaining({ reason: 'tool_schema_exceeds_budget' }),
+    });
+    const exceededEvents = store
+      .listEvents(run.id)
+      .filter((event) => event.type === 'context.budget_exceeded');
+    expect(exceededEvents.map((event) => (event.payload as { stage?: string }).stage)).toEqual(
+      expect.arrayContaining(['task_tools', 'planner_request_tools']),
+    );
+  });
+
+  it('serializes valid JSON within very small tool-output budgets', () => {
+    const outcome = {
+      ok: true,
+      output: 'x'.repeat(200),
+      exitCode: 0,
+      test: {
+        command: 'npm test',
+        exitCode: 0,
+        stdout: 'y'.repeat(200),
+        stderr: 'z'.repeat(200),
+      },
+    };
+    for (const budget of [1, 2, 5, 10, 25]) {
+      const serialized = serializeValueWithinTokenBudget(outcome, budget);
+      expect(estimateTextTokens(serialized)).toBeLessThanOrEqual(budget);
+      expect(() => JSON.parse(serialized)).not.toThrow();
+    }
+    const derived = loadContextManagementConfig({ SPEC_LATHE_CONTEXT_MAX_TOKENS: '128' });
+    const serialized = serializeValueWithinTokenBudget(outcome, derived.toolOutputTokens);
+    expect(estimateTextTokens(serialized)).toBeLessThanOrEqual(derived.toolOutputTokens);
+    expect(() => JSON.parse(serialized)).not.toThrow();
+
+    const completionOutcome = {
+      ok: true,
+      completion: {
+        summary: 'Implemented the task. '.repeat(200),
+        acceptanceCriteria: [
+          { criterion: 'Criterion one', evidence: 'Evidence '.repeat(200) },
+          { criterion: 'Criterion two', evidence: 'More evidence '.repeat(200) },
+        ],
+        tests: [{ command: 'npm test', exitCode: 0, summary: 'Tests passed. '.repeat(100) }],
+        unresolvedIssues: ['Issue '.repeat(100)],
+        review: {
+          verdict: 'pass',
+          findings: ['Finding '.repeat(100)],
+          requiredChanges: [],
+        },
+      },
+    };
+    for (const budget of [1, 5, 20, 50]) {
+      const completionSerialized = serializeValueWithinTokenBudget(completionOutcome, budget);
+      expect(estimateTextTokens(completionSerialized)).toBeLessThanOrEqual(budget);
+      expect(() => JSON.parse(completionSerialized)).not.toThrow();
+    }
+  });
+
+  it('records planner history fallback trims with source IDs and advances dropped history', async () => {
+    const { run, planner } = createRun();
+    const oldMessage = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'old',
+    });
+    const newestMessage = store.appendPlannerMessage({
+      runId: run.id,
+      role: 'user',
+      content: 'n'.repeat(4000),
+    });
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 4000,
+        compactionTriggerTokens: 200,
+        recentTokens: 30,
+        summaryTokens: 40,
+        toolOutputTokens: 100,
+        notesTokens: 40,
+      },
+    });
+    const first = await manager.preparePlannerContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_plan',
+      history: store.listPlannerMessages(run.id),
+      fixedTokens: 1000,
+      historyBudgetTokens: 100,
+    });
+    expect(first.compacted).toBe(true);
+    expect(first.compaction).toMatchObject({
+      scope: 'planner',
+      compactedMessageCount: 2,
+      sourceMessageIds: [oldMessage.id, newestMessage.id],
+      metadata: expect.objectContaining({
+        kind: 'planner_history_trim',
+        droppedMessageIds: [oldMessage.id],
+        trimmedMessageIds: [newestMessage.id],
+        throughMessageId: oldMessage.id,
+        historyBudgetTokens: 100,
+      }),
+    });
+    expect(first.compaction!.tokenCountBefore).toBeGreaterThan(first.compaction!.tokenCountAfter);
+    expect(first.tokensAfter).toBeLessThanOrEqual(1100);
+    expect(first.recentPlannerMessages.map((message) => message.id)).toEqual([newestMessage.id]);
+    expect(
+      store
+        .listEvents(run.id)
+        .some(
+          (event) =>
+            event.type === 'context.compacted' &&
+            (event.payload as { compactionId?: number }).compactionId === first.compaction!.id,
+        ),
+    ).toBe(true);
+    expect(inference.requests).toHaveLength(0);
+
+    const second = await manager.preparePlannerContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_plan',
+      history: store.listPlannerMessages(run.id),
+      fixedTokens: 1000,
+      historyBudgetTokens: 100,
+    });
+    expect(second.compacted).toBe(true);
+    expect(second.compaction?.metadata).toMatchObject({
+      kind: 'planner_history_trim',
+      droppedMessageIds: [],
+      trimmedMessageIds: [newestMessage.id],
+      throughMessageId: oldMessage.id,
+    });
+    const recordsAfterSecond = store.listContextCompactions(run.id).length;
+    const third = await manager.preparePlannerContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_plan',
+      history: store.listPlannerMessages(run.id),
+      fixedTokens: 1000,
+      historyBudgetTokens: 100,
+    });
+    expect(third.compacted).toBe(true);
+    expect(third.recentPlannerMessages.map((message) => message.id)).toEqual([newestMessage.id]);
+    expect(store.listContextCompactions(run.id).length).toBe(recordsAfterSecond);
+  });
+
+  it('records source IDs and trim counts for planner request compactions', async () => {
+    const { run, planner } = createRun();
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 300,
+        compactionTriggerTokens: 200,
+        recentTokens: 30,
+        summaryTokens: 32,
+        toolOutputTokens: 50,
+        notesTokens: 20,
+      },
+    });
+    const pendingRecord = store.appendConversationMessage({
+      runId: run.id,
+      agentId: planner.id,
+      role: 'user',
+      content: 'pending '.repeat(600),
+    });
+    const trimmed = await manager.maybeCompactPlannerRequestContext({
+      runId: run.id,
+      agentId: planner.id,
+      purpose: 'planner_chat',
+      messages: [
+        { role: 'system', content: 'You are the planner.' },
+        { role: 'user', content: 'Current chat header.' },
+        { role: 'user', content: pendingRecord.content ?? '' },
+      ],
+      messageIds: [101, 102, pendingRecord.id],
+      pinnedCount: 2,
+      tools: [],
+      contextRecallEnabled: false,
+    });
+    expect(trimmed.compacted).toBe(true);
+    expect(trimmed.compaction).toMatchObject({
+      scope: 'planner',
+      compactedMessageCount: 1,
+      sourceMessageIds: [pendingRecord.id],
+      metadata: expect.objectContaining({ kind: 'budget_trim' }),
+    });
+    expect(trimmed.compaction!.tokenCountAfter).toBeLessThanOrEqual(300);
+    expect(estimateRequestTokens(trimmed.messages, [])).toBeLessThanOrEqual(300);
+    expect(trimmed.messageIds).toEqual([101, 102, pendingRecord.id]);
+
+    const summaryRun = createRun();
+    const summaryManager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 1000,
+        compactionTriggerTokens: 200,
+        recentTokens: 20,
+        summaryTokens: 60,
+        toolOutputTokens: 120,
+        notesTokens: 40,
+      },
+    });
+    inference.responses.push(chatResponse('S'));
+    const summarized = await summaryManager.maybeCompactPlannerRequestContext({
+      runId: summaryRun.run.id,
+      agentId: summaryRun.planner.id,
+      purpose: 'planner_chat',
+      messages: [
+        { role: 'system', content: 'You are the planner.' },
+        { role: 'user', content: 'Header.' },
+        { role: 'assistant', content: 'old '.repeat(200) },
+        { role: 'assistant', content: 'older '.repeat(200) },
+        { role: 'assistant', content: 'tail' },
+      ],
+      messageIds: [201, 202, 203, 204, 205],
+      pinnedCount: 2,
+      tools: [],
+      contextRecallEnabled: false,
+    });
+    expect(summarized.compacted).toBe(true);
+    expect(summarized.compaction).toMatchObject({
+      scope: 'planner',
+      compactedMessageCount: 2,
+      sourceMessageIds: [203, 204],
+      metadata: expect.objectContaining({ kind: 'planner_request_summary' }),
+    });
+    expect(summarized.messageIds[0]).toBe(201);
+    expect(summarized.messageIds[1]).toBe(202);
+    expect(typeof summarized.messageIds[2]).toBe('number');
+    expect(summarized.messageIds[3]).toBe(205);
+  });
+
+  it('keeps every chunked summarization request within maxTokens', async () => {
+    const { run, worker } = createRun();
+    const { task, attempt, session } = createAttemptContext(run.id, worker.id);
+    const manager = new ContextManager({
+      store,
+      inference,
+      config: {
+        maxTokens: 600,
+        compactionTriggerTokens: 200,
+        recentTokens: 10,
+        summaryTokens: 32,
+        toolOutputTokens: 50,
+        notesTokens: 20,
+      },
+    });
+    inference.responses.push(chatResponse('A'.repeat(4000)));
+    for (let index = 0; index < 20; index += 1) {
+      inference.responses.push(chatResponse('S'));
+    }
+    const result = await manager.maybeCompactTaskContext({
+      runId: run.id,
+      agentId: worker.id,
+      taskId: task.id,
+      attemptId: attempt.id,
+      sessionId: session.id,
+      messages: [
+        { role: 'system', content: 'You are a worker.' },
+        { role: 'user', content: 'old '.repeat(2000) },
+        { role: 'assistant', content: 'recent reply' },
+      ],
+      messageIds: [null, null, null],
+      tools: [],
+    });
+    expect(result.compacted).toBe(true);
+    expect(inference.requests.length).toBeGreaterThan(2);
+    for (const request of inference.requests) {
+      expect(estimateRequestTokens(request.messages, request.tools ?? [])).toBeLessThanOrEqual(600);
+    }
+    const secondRequest = inference.requests[1]!;
+    expect(secondRequest.messages[1]?.content).not.toContain('A'.repeat(1000));
+    expect(result.compaction!.tokenCountAfter).toBeLessThanOrEqual(600);
+  });
 });

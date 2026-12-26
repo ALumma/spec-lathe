@@ -184,16 +184,6 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           finalizer: finalizer ?? undefined,
         })
       : null);
-  const service = new RunService(
-    store,
-    options.agentsDir,
-    8,
-    runWorkspaceService ?? undefined,
-    worktreeService ?? undefined,
-    executionScheduler ?? undefined,
-    finalizer ?? undefined,
-    configurationLock,
-  );
   const repositoryInspector =
     options.repositoryInspector ??
     (vmCommandExecutor && options.vmConfig
@@ -203,6 +193,18 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           workspaceRoot: options.vmConfig.workspaceRoot,
         })
       : null);
+  const service = new RunService(
+    store,
+    options.agentsDir,
+    8,
+    runWorkspaceService ?? undefined,
+    worktreeService ?? undefined,
+    executionScheduler ?? undefined,
+    finalizer ?? undefined,
+    configurationLock,
+    contextManager.config.maxTokens,
+    typeof repositoryInspector?.runTool === 'function',
+  );
   const plannerService = new PlannerService(
     store,
     service,

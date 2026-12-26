@@ -377,6 +377,7 @@ export class PlannerService {
           content: message.content,
         })),
       ];
+      const messageIds: (number | null)[] = messages.map(() => null);
       const conversation = { pending: [] as InferenceMessage[] };
       if (!this.plannerHasSystemMessage(runId, planner.agent.id)) {
         conversation.pending.push(messages[0]!);
@@ -390,11 +391,13 @@ export class PlannerService {
         messages,
         conversation,
       );
+      messageIds.push(...messages.slice(messageIds.length).map(() => null));
       const response = await this.requestWithPlannerTools({
         runId,
         agentId: planner.agent.id,
         purpose: 'planner_chat',
         messages,
+        messageIds,
         conversation,
         pendingAgentMessages,
         tools,
@@ -558,6 +561,7 @@ export class PlannerService {
       { role: 'system', content: planSystemContent! },
       { role: 'user', content: userContent },
     ];
+    const messageIds: (number | null)[] = messages.map(() => null);
     const conversation = { pending: [] as InferenceMessage[] };
     if (!this.plannerHasSystemMessage(runId, planner.agent.id)) {
       conversation.pending.push(messages[0]!);
@@ -569,6 +573,7 @@ export class PlannerService {
       messages,
       conversation,
     );
+    messageIds.push(...messages.slice(messageIds.length).map(() => null));
     const turns = { count: 0 };
     const maxTurns = this.plannerMaxTurns(runId, planner.agent.id);
     let nativeStructuredOutput = await this.detectNativeStructuredOutput();
@@ -594,6 +599,7 @@ export class PlannerService {
           agentId: planner.agent.id,
           purpose: 'planner_plan',
           messages,
+          messageIds,
           conversation,
           pendingAgentMessages,
           // Some OpenAI-compatible servers reject tools alongside a strict
@@ -1056,13 +1062,16 @@ export class PlannerService {
     input: {
       runId: string;
       agentId: string;
+      messages: InferenceMessage[];
+      messageIds: (number | null)[];
       conversation: { pending: InferenceMessage[] };
     },
-    inferenceRequestId: number,
-  ): void {
+    inferenceRequestId: number | null,
+  ): number[] {
     const pending = input.conversation.pending.splice(0);
+    const ids: number[] = [];
     for (const message of pending) {
-      this.store.appendConversationMessage({
+      const record = this.store.appendConversationMessage({
         runId: input.runId,
         agentId: input.agentId,
         inferenceRequestId,
@@ -1072,7 +1081,11 @@ export class PlannerService {
         toolCallId: message.toolCallId ?? null,
         toolCalls: message.toolCalls ?? [],
       });
+      ids.push(record.id);
+      const index = input.messages.indexOf(message);
+      if (index >= 0) input.messageIds[index] = record.id;
     }
+    return ids;
   }
 
   private async requestWithPlannerTools(input: {
@@ -1080,6 +1093,7 @@ export class PlannerService {
     agentId: string;
     purpose: string;
     messages: InferenceMessage[];
+    messageIds: (number | null)[];
     conversation: { pending: InferenceMessage[] };
     pendingAgentMessages: AgentMessage[];
     tools: InferenceFunctionTool[];
@@ -1102,18 +1116,23 @@ export class PlannerService {
         );
       }
 
+      // Persist pending messages before compaction so conversation history
+      // keeps original message rows before any compaction summary row.
+      const pendingIds = this.persistPendingPlannerMessages(input, null);
       input.refreshPrompt?.(input.messages);
       const compaction = await this.contextManager.maybeCompactPlannerRequestContext({
         runId: input.runId,
         agentId: input.agentId,
         purpose: input.purpose === 'planner_plan' ? 'planner_plan' : 'planner_chat',
         messages: input.messages,
+        messageIds: input.messageIds,
         pinnedCount: input.pinnedHeaderCount,
         tools: input.tools,
         contextRecallEnabled: input.contextRecallEnabled,
       });
       if (compaction.compacted) {
         input.messages.splice(0, input.messages.length, ...compaction.messages);
+        input.messageIds.splice(0, input.messageIds.length, ...compaction.messageIds);
       }
       const request: InferenceChatRequest = {
         messages: [...input.messages],
@@ -1127,7 +1146,9 @@ export class PlannerService {
         purpose: input.purpose,
         request,
       });
-      this.persistPendingPlannerMessages(input, requestRecord.id);
+      if (pendingIds.length > 0) {
+        this.store.updateConversationMessagesInferenceRequest(pendingIds, requestRecord.id);
+      }
       const startedAt = Date.now();
       let response: InferenceChatResponse;
       try {
@@ -1201,6 +1222,7 @@ export class PlannerService {
         toolCalls: response.toolCalls,
       };
       input.messages.push(assistantMessage);
+      input.messageIds.push(null);
       input.conversation.pending.push(assistantMessage);
       this.persistPendingPlannerMessages(input, requestRecord.id);
       if (input.pendingAgentMessages.length > 0) {
@@ -1251,6 +1273,7 @@ export class PlannerService {
           content: this.serializePlannerToolOutcome(outcome),
         };
         input.messages.push(toolMessage);
+        input.messageIds.push(null);
         input.conversation.pending.push(toolMessage);
         this.persistPendingPlannerMessages(input, requestRecord.id);
         const checkpoint = this.store.appendCheckpoint({
