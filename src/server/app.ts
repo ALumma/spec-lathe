@@ -3,7 +3,14 @@ import { resolve } from 'node:path';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { AppError } from './errors';
-import { loadTensorFoldConfig } from './inference/config';
+import type { InferenceSnapshot } from '../shared/types';
+import {
+  inferenceConfigsEqual,
+  loadPlannerInferenceConfig,
+  loadWorkerInferenceConfig,
+  resolveInferenceSnapshot,
+  type RoleInferenceConfigs,
+} from './inference/config';
 import { TensorFoldClient } from './inference/tensorfold';
 import type { InferenceClient } from './inference/types';
 import { openDatabase } from './persistence/database';
@@ -40,6 +47,9 @@ export interface BuildAppOptions {
   staticDir?: string;
   logger?: boolean;
   inferenceClient?: InferenceClient;
+  plannerInferenceClient?: InferenceClient;
+  workerInferenceClient?: InferenceClient;
+  inferenceConfigs?: RoleInferenceConfigs;
   vmConfig?: VmConfig | null;
   vmService?: VmService;
   repoCredentialService?: RepoCredentialService;
@@ -60,11 +70,46 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const database = openDatabase(options.dbPath);
   const store = new Store(database);
   const configurationLock = new ConfigurationLock();
-  const inferenceClient =
-    options.inferenceClient ??
+  const legacyInjectedClient = options.inferenceClient;
+  const injectedPlannerClient = options.plannerInferenceClient ?? legacyInjectedClient;
+  const injectedWorkerClient = options.workerInferenceClient ?? legacyInjectedClient;
+  let plannerConfig = options.inferenceConfigs?.planner;
+  let workerConfig = options.inferenceConfigs?.worker;
+  if (!options.inferenceConfigs) {
+    if (!injectedPlannerClient) {
+      plannerConfig = loadPlannerInferenceConfig(process.env);
+    }
+    if (!injectedWorkerClient) {
+      workerConfig = loadWorkerInferenceConfig(process.env, plannerConfig);
+    }
+  }
+  const plannerInferenceClient =
+    injectedPlannerClient ??
     new TensorFoldClient({
-      ...loadTensorFoldConfig(process.env),
+      ...plannerConfig!,
     });
+  const shareWorkerClient =
+    !injectedPlannerClient &&
+    !injectedWorkerClient &&
+    plannerConfig !== undefined &&
+    workerConfig !== undefined &&
+    inferenceConfigsEqual(workerConfig, plannerConfig);
+  const workerInferenceClient =
+    injectedWorkerClient ??
+    (shareWorkerClient
+      ? plannerInferenceClient
+      : new TensorFoldClient({
+          ...workerConfig!,
+        }));
+  const snapshotConfigs: RoleInferenceConfigs | undefined =
+    plannerConfig && workerConfig ? { planner: plannerConfig, worker: workerConfig } : undefined;
+  const inferenceSnapshotProvider: (() => Promise<InferenceSnapshot>) | undefined = snapshotConfigs
+    ? () =>
+        resolveInferenceSnapshot(snapshotConfigs, {
+          planner: plannerInferenceClient,
+          worker: workerInferenceClient,
+        })
+    : undefined;
   const app = Fastify({
     logger: options.logger
       ? {
@@ -140,7 +185,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     options.contextManager ??
     new ContextManager({
       store,
-      inference: inferenceClient,
+      inference: workerInferenceClient,
       config: loadContextManagementConfig(process.env, options.contextConfig),
     });
   const agentRuntime =
@@ -148,7 +193,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     (realWorktrees && vmCommandExecutor
       ? new AgentRuntime({
           store,
-          inference: inferenceClient,
+          inference: workerInferenceClient,
           vm: vmCommandExecutor,
           worktrees: realWorktrees,
           contextManager,
@@ -204,11 +249,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     configurationLock,
     contextManager.config.maxTokens,
     typeof repositoryInspector?.runTool === 'function',
+    inferenceSnapshotProvider,
   );
   const plannerService = new PlannerService(
     store,
     service,
-    inferenceClient,
+    plannerInferenceClient,
     repositoryInspector ?? undefined,
     contextManager,
   );

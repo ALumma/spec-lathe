@@ -87,6 +87,7 @@ export interface InferenceClient {
   readonly baseUrl: string;
   readonly defaultModel?: string;
   health(): Promise<InferenceHealth>;
-  listModels(): Promise<InferenceModel[]>;
+  listModels(timeoutMs?: number): Promise<InferenceModel[]>;
+  resolveModel?(options?: { timeoutMs?: number }): Promise<string>;
   chat(request: InferenceChatRequest): Promise<InferenceChatResponse>;
 }

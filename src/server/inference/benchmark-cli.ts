@@ -3,24 +3,29 @@ import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadLocalEnv } from '../env';
 import { formatBenchmarkReport, runTensorFoldBenchmark } from './benchmark';
-import { loadTensorFoldConfig } from './config';
+import { loadRoleInferenceConfigs, type InferenceRole } from './config';
 import { TensorFoldClient } from './tensorfold';
 
-const HELP = `Spec Lathe TensorFold benchmark
+const HELP = `Spec Lathe inference benchmark (OpenAI-compatible)
 
 Usage:
   npm run benchmark:tensorfold -- [options]
+  npm run benchmark:worker -- [options]
 
 Options:
-  --base-url URL      TensorFold server URL (default: TENSORFOLD_BASE_URL or http://127.0.0.1:8080/v1)
-  --model ID          Served model name (default: TENSORFOLD_MODEL or first model listed)
+  --role ROLE         Inference role to test: planner or worker (default: planner)
+  --base-url URL      Server URL (default: role base URL; planner falls back to
+                      http://127.0.0.1:8080/v1, worker falls back to planner)
+  --model ID          Served model name (default: role model or first model listed)
   --concurrency N     Concurrent sessions to verify, 1-8 (default: 8)
-  --timeout MS        Request timeout in milliseconds (default: TENSORFOLD_TIMEOUT_MS or 300000)
+  --timeout MS        Request timeout in milliseconds (default: role timeout or 300000)
   --out PATH          Write the full JSON report to a file
   --json              Print the JSON report instead of the human-readable summary
   --help              Show this help
 
-The API key is read from TENSORFOLD_API_KEY and is never written to the report.
+The planner role uses PLANNER_INFERENCE_* with legacy TENSORFOLD_* variables accepted.
+The worker role uses WORKER_INFERENCE_* and falls back to the planner configuration when
+WORKER_INFERENCE_BASE_URL is unset. API keys are never written to the report.
 `;
 
 function positiveInteger(value: string | undefined, name: string): number | undefined {
@@ -34,9 +39,20 @@ function positiveInteger(value: string | undefined, name: string): number | unde
   return parsed;
 }
 
+function parseRole(value: string | undefined): InferenceRole {
+  if (value === undefined || value === 'planner') {
+    return 'planner';
+  }
+  if (value === 'worker') {
+    return 'worker';
+  }
+  throw new Error('--role must be either planner or worker');
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
+      role: { type: 'string' },
       'base-url': { type: 'string' },
       model: { type: 'string' },
       concurrency: { type: 'string' },
@@ -55,11 +71,17 @@ async function main(): Promise<void> {
 
   loadLocalEnv();
 
-  const config = loadTensorFoldConfig(process.env, {
+  const role = parseRole(values.role);
+  const overrides = {
     baseUrl: values['base-url'],
     model: values.model,
     timeoutMs: positiveInteger(values.timeout, '--timeout'),
-  });
+  };
+  const configs = loadRoleInferenceConfigs(
+    process.env,
+    role === 'worker' ? { worker: overrides } : { planner: overrides },
+  );
+  const config = configs[role];
 
   const client = new TensorFoldClient({
     baseUrl: config.baseUrl,

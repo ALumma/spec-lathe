@@ -5,7 +5,11 @@ import {
   topologySlotsForCounts,
   type CommunicationEdge,
 } from '../../shared/topology';
-import type { AgentTemplateSummary, RunConfigurationState } from '../../shared/types';
+import type {
+  AgentTemplateSummary,
+  RoleInferenceSnapshot,
+  RunConfigurationState,
+} from '../../shared/types';
 import { RosterBuilder } from './RosterBuilder';
 import { TopologyEditor } from './TopologyEditor';
 
@@ -18,6 +22,13 @@ interface RunConfigurationPanelProps {
     agentCounts: Record<string, number>,
     communicationTopology: CommunicationEdge[],
   ) => Promise<void> | void;
+}
+
+function formatInferenceRole(role: RoleInferenceSnapshot): string {
+  const model = role.model
+    ? `${role.model}${role.modelSource === 'discovered' ? ' (auto-discovered)' : ''}`
+    : 'auto (unresolved)';
+  return `${model} · ${role.baseUrl} · timeout ${role.timeoutMs}ms · max ${role.maxTokens} tokens`;
 }
 
 export function RunConfigurationPanel({
@@ -183,6 +194,12 @@ export function RunConfigurationPanel({
                 <p className="fine-print">
                   Communication edges: {version.communicationTopology.length}
                 </p>
+                {version.inference ? (
+                  <div className="fine-print">
+                    <p>Planner: {formatInferenceRole(version.inference.planner)}</p>
+                    <p>Worker: {formatInferenceRole(version.inference.worker)}</p>
+                  </div>
+                ) : null}
                 {version.environment &&
                 (version.environment.variables.length > 0 ||
                   version.environment.secrets.length > 0) ? (

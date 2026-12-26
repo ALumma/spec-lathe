@@ -102,6 +102,7 @@ const modelListSchema = z
 const healthSchema = z
   .object({
     status: z.string().optional(),
+    ok: z.boolean().optional(),
     model: z.string().optional(),
   })
   .passthrough();
@@ -214,7 +215,7 @@ function normalizeToolCall(
 
 function normalizeUsage(raw: z.infer<typeof usageSchema> | undefined): InferenceUsage {
   if (!raw) {
-    throw new InferenceError('TensorFold response did not include token usage', {
+    throw new InferenceError('Inference response did not include token usage', {
       code: 'TENSORFOLD_PROTOCOL_ERROR',
     });
   }
@@ -222,7 +223,7 @@ function normalizeUsage(raw: z.infer<typeof usageSchema> | undefined): Inference
   const inputTokens = raw.prompt_tokens ?? raw.input_tokens;
   const outputTokens = raw.completion_tokens ?? raw.output_tokens;
   if (inputTokens === undefined || outputTokens === undefined) {
-    throw new InferenceError('TensorFold response included incomplete token usage', {
+    throw new InferenceError('Inference response included incomplete token usage', {
       code: 'TENSORFOLD_PROTOCOL_ERROR',
     });
   }
@@ -300,22 +301,25 @@ export class TensorFoldClient implements InferenceClient {
     const body = await this.requestJson(this.healthUrl());
     const parsed = healthSchema.safeParse(body);
     if (!parsed.success) {
-      throw new InferenceError('TensorFold returned an invalid health response', {
+      throw new InferenceError('Inference server returned an invalid health response', {
         code: 'TENSORFOLD_PROTOCOL_ERROR',
         details: parsed.error.issues,
       });
     }
+    const status =
+      parsed.data.status ??
+      (parsed.data.ok === true ? 'ok' : parsed.data.ok === false ? 'error' : 'unknown');
     return {
-      status: parsed.data.status ?? 'unknown',
+      status,
       model: parsed.data.model,
     };
   }
 
-  async listModels(): Promise<InferenceModel[]> {
-    const body = await this.requestJson(this.endpoint('/models'));
+  async listModels(timeoutMs?: number): Promise<InferenceModel[]> {
+    const body = await this.requestJson(this.endpoint('/models'), {}, timeoutMs);
     const parsed = modelListSchema.safeParse(body);
     if (!parsed.success) {
-      throw new InferenceError('TensorFold returned an invalid model list', {
+      throw new InferenceError('Inference server returned an invalid model list', {
         code: 'TENSORFOLD_PROTOCOL_ERROR',
         details: parsed.error.issues,
       });
@@ -375,7 +379,7 @@ export class TensorFoldClient implements InferenceClient {
     });
     const parsed = chatResponseSchema.safeParse(body);
     if (!parsed.success) {
-      throw new InferenceError('TensorFold returned an invalid chat response', {
+      throw new InferenceError('Inference server returned an invalid chat response', {
         code: 'TENSORFOLD_PROTOCOL_ERROR',
         details: parsed.error.issues,
       });
@@ -383,7 +387,7 @@ export class TensorFoldClient implements InferenceClient {
 
     const choice = parsed.data.choices[0];
     if (!choice) {
-      throw new InferenceError('TensorFold returned no choices', {
+      throw new InferenceError('Inference server returned no choices', {
         code: 'TENSORFOLD_PROTOCOL_ERROR',
       });
     }
@@ -399,24 +403,27 @@ export class TensorFoldClient implements InferenceClient {
     };
   }
 
-  private async resolveModel(): Promise<string> {
+  async resolveModel(options: { timeoutMs?: number } = {}): Promise<string> {
     if (this.defaultModel) {
       return this.defaultModel;
     }
     if (!this.modelPromise) {
-      this.modelPromise = this.discoverModel().catch((error: unknown) => {
-        this.modelPromise = undefined;
+      const pending = this.discoverModel(options.timeoutMs);
+      let tracked: Promise<string>;
+      tracked = pending.catch((error: unknown) => {
+        if (this.modelPromise === tracked) this.modelPromise = undefined;
         throw error;
       });
+      this.modelPromise = tracked;
     }
     return this.modelPromise;
   }
 
-  private async discoverModel(): Promise<string> {
-    const models = await this.listModels();
+  private async discoverModel(timeoutMs?: number): Promise<string> {
+    const models = await this.listModels(timeoutMs);
     const first = models[0];
     if (!first) {
-      throw new InferenceError('TensorFold is not serving any models', {
+      throw new InferenceError('Inference server is not serving any models', {
         code: 'TENSORFOLD_MODEL_NOT_FOUND',
       });
     }
@@ -434,9 +441,13 @@ export class TensorFoldClient implements InferenceClient {
     return url.toString();
   }
 
-  private async requestJson(url: string, init: RequestInit = {}): Promise<unknown> {
+  private async requestJson(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = this.timeoutMs,
+  ): Promise<unknown> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
 
     try {
@@ -451,12 +462,12 @@ export class TensorFoldClient implements InferenceClient {
       });
     } catch (error) {
       if (controller.signal.aborted) {
-        throw new InferenceError(`TensorFold request timed out after ${this.timeoutMs}ms`, {
+        throw new InferenceError(`Inference request timed out after ${timeoutMs}ms`, {
           code: 'TENSORFOLD_TIMEOUT',
           cause: error,
         });
       }
-      throw new InferenceError('Could not reach TensorFold', {
+      throw new InferenceError('Could not reach inference server', {
         code: 'TENSORFOLD_UNAVAILABLE',
         cause: error,
       });
@@ -471,7 +482,7 @@ export class TensorFoldClient implements InferenceClient {
         body = JSON.parse(text);
       } catch {
         if (response.ok) {
-          throw new InferenceError('TensorFold returned invalid JSON', {
+          throw new InferenceError('Inference server returned invalid JSON', {
             code: 'TENSORFOLD_PROTOCOL_ERROR',
           });
         }
@@ -482,7 +493,7 @@ export class TensorFoldClient implements InferenceClient {
       const parsedError = errorBodySchema.safeParse(body);
       const serverMessage = parsedError.success ? parsedError.data.error.message : undefined;
       throw new InferenceError(
-        serverMessage ?? `TensorFold request failed with status ${response.status}`,
+        serverMessage ?? `Inference request failed with status ${response.status}`,
         {
           code: 'TENSORFOLD_HTTP_ERROR',
           status: response.status,
@@ -492,7 +503,7 @@ export class TensorFoldClient implements InferenceClient {
     }
 
     if (body === null) {
-      throw new InferenceError('TensorFold returned an empty response', {
+      throw new InferenceError('Inference server returned an empty response', {
         code: 'TENSORFOLD_PROTOCOL_ERROR',
       });
     }

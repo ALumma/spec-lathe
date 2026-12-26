@@ -102,9 +102,55 @@ SPEC_LATHE_VM_SSH_KNOWN_HOSTS_PATH=~/.ssh/spec-lathe-known_hosts
 SPEC_LATHE_VM_WORKSPACE_ROOT=/Users/admin/spec-lathe
 ```
 
-Also configure the TensorFold variables. Keep `.env` gitignored.
+Also configure the inference endpoints. Keep `.env` gitignored.
 
 The first SSH connection trust-on-first-use writes the guest key to the dedicated known-hosts file. Later connections reject a changed host key.
+
+### 3.1 Role-based inference: planner and worker endpoints
+
+Spec Lathe configures inference by role:
+
+- **Planner role** (`PLANNER_INFERENCE_*`, legacy `TENSORFOLD_*` aliases accepted): planner chat, plan synthesis, and planner repository tools. Recommended model: `DeepSeek-V4.1-Flash-1214` on the existing TensorFold endpoint at `http://127.0.0.1:8080/v1`.
+- **Worker role** (`WORKER_INFERENCE_*`): workers, testers, reviewers, and context summarization/compaction. Recommended model: `Qwen4-35B-A3B` served by inferd on a second OpenAI-compatible endpoint, for example `http://127.0.0.1:8300/v1`.
+
+Example `.env` for the split topology:
+
+```dotenv
+PLANNER_INFERENCE_BASE_URL=http://127.0.0.1:8080/v1
+PLANNER_INFERENCE_MODEL=
+PLANNER_INFERENCE_API_KEY=
+PLANNER_INFERENCE_TIMEOUT_MS=300000
+PLANNER_INFERENCE_MAX_TOKENS=16384
+
+WORKER_INFERENCE_BASE_URL=http://127.0.0.1:8300/v1
+WORKER_INFERENCE_MODEL=
+WORKER_INFERENCE_API_KEY=
+WORKER_INFERENCE_TIMEOUT_MS=300000
+WORKER_INFERENCE_MAX_TOKENS=16384
+```
+
+Set `PLANNER_INFERENCE_MODEL` and `WORKER_INFERENCE_MODEL` explicitly for predictable versioned role configuration. Leaving them empty uses the first model listed by that endpoint: the resolved model ID is recorded in the run snapshot when the endpoint answers, failed discovery is shown as unresolved, and resuming during an outage preserves the last resolved model. Leaving `WORKER_INFERENCE_BASE_URL` empty keeps the original single-endpoint behavior. A distinct worker endpoint never receives the planner API key unless `WORKER_INFERENCE_API_KEY` is set. Role inference configuration, including model/endpoint/timeout/output budget, is visible in the run configuration version history and `run.configuration.versioned` events without API keys.
+
+Operational notes and risks to verify on this host before acceptance:
+
+- **Use the recommended Qwen4 checkpoint:** Unsloth `UD-IQ4_XS` GGUF. Inferd explicitly does not recommend `mlx-community/Qwen4-35B-A3B-4bit` because of its much larger fidelity gap.
+- **Inferd serves one model per server process.** Keep the planner and worker servers on different ports and run both on the Mac Studio if memory allows. See the inferd run guide for the exact `run.sh start --model ... --port 8300` invocation and checkpoint paths.
+- **Verify 512 GB co-residency before committing.** `DeepSeek-V4.1-Flash-1214` oQ4e weights are about 402 GiB; the recommended `Qwen4-35B-A3B` `UD-IQ4_XS` GGUF is about 32 GB plus KV pools. macOS, the 16 GB Tart VM, and both servers must fit together. Measure actual memory and wire limits with both servers running and the VM started; use explicit inferd KV budget flags if needed. With the TensorFold planner resident, inferd's default Studio KV sizing (140 GiB for 8 agents) overcommits memory. The validated worker command on this host is:
+  ```bash
+  ./run.sh start --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS \
+    --agents 8 --context 131072 --agent-context 131072 \
+    --kv 32 --snapshots 8 --port 8300
+  ```
+  This allocates about 69 GiB for the worker (including weights and KV) and additionally writes about 31 GiB of converted GGUF cache on disk. If co-residency is too tight, reduce `--kv`/`--context`; moving the planner to inferd too requires explicit `--kv` budgets because DeepSeek keeps a fixed KV pool.
+- **Check macOS/inferd compatibility.** Inferd 0.8.2's prebuilt Mac binary was built on macOS 27.3; on macOS 27.2.1 its M5 tensor-unit kernels are refused at runtime (`unsupported deferred-static-alloca-size function body` / `pso mlx_qmm_b8_bm64_altrue`; inferd issue #51). Inferd 0.8.1's prebuilt binary works on macOS 27.2.1; use 0.8.1 there or build 0.8.2 from source on 27.2.1. macOS 26 also requires a source build. Pin the inferd release.
+- **Observed role validation (2026-12-25/26, this Mac Studio):** planner TensorFold `DeepSeek-V4.1-Flash-1214` benchmark passed 6/7 checks (only strict structured JSON fails, as expected; prompt fallback remains); worker inferd 0.8.1 `qwen4-35b-a3b` (`UD-IQ4_XS` GGUF + `q4-dflash-inco` drafter) passed 7/7 checks including strict structured JSON, tool calling, and 8 concurrent sessions. Both servers were healthy together with the Tart VM running and no swap in use.
+  - **Crash/restart smoke:** temporary-database run exercised planner repository inspection/chat on `DeepSeek-V4.1-Flash-1214`, killed the server with `SIGKILL` while a worker task was running, verified restart reconciliation to `approved` (`run.recovery.reconciled`, interrupted task/attempt/session/agent reset), reran execution with worker/tester/reviewer tasks using `qwen4-35b-a3b` through the real tool loop and gates, and reached `waiting_for_user` with integration blocked only because the smoke used a read-only repository.
+  - **Outage smoke:** with inferd stopped, a worker task failed after the bounded 3 attempts with a visible inference error, its reviewer became `blocked`, and the run paused at `waiting_for_user` with `run.execution_paused`; inferd restarted healthy afterwards.
+  - **Concurrency smoke:** 5 workers + 1 tester + 1 reviewer ran concurrently (7 task agents, planner idle = 8-agent ceiling); all 7 tasks succeeded in 17.2 s using `qwen4-35b-a3b` (39 succeeded task inference calls); integration again stopped only at the expected read-only gate.
+  - **Simple A/B:** on the same tiny three-task plan, `qwen4-35b-a3b` completed in ~21 s with 12 task inference calls, 31k total tokens, and 14.5 s inference time; `DeepSeek-V4.1-Flash-1214` as worker completed in ~88 s with 22 calls, 71k tokens, and 79 s inference time; both passed worker/tester/reviewer gates. This is a single trivial task, not a broad coding-quality benchmark.
+  - Worker task-quality A/B on representative tasks and the final write/PAT end-to-end acceptance (push/PR, review branch, protected branch, remediation, explicit completion) remain pending.
+- **Do not assume throughput parity or quality:** public inferd numbers for DeepSeek V4.1 Flash 1214 at 8 agents are only modestly above the measured TensorFold rate; the large gain comes from moving task agents to Qwen4-35B-A3B. A/B worker task quality (reviewer pass rate, remediation rounds, test failures, tool-call errors, wall time, token usage) before switching acceptance to the split topology.
+- **Planner structured output:** the planner DeepSeek model still uses prompt-validated JSON fallback. Worker models may support strict structured output, but plan synthesis remains on the planner role.
 
 ## 4. Verify the checkout
 
@@ -122,6 +168,15 @@ npm run test:all
 ```
 
 E2E uses a fake inference server and an in-memory database; it does not touch the Tart VM.
+
+Benchmark both inference roles before relying on the split:
+
+```bash
+npm run benchmark:tensorfold -- --role planner --out benchmark-results/planner.json
+npm run benchmark:worker -- --out benchmark-results/worker.json
+```
+
+Each run checks health, model discovery, chat, structured output, tool calling, eight concurrent sessions, and token usage without writing API keys to the report. Record actual memory use with both inference servers and the Tart VM running alongside the benchmark results.
 
 ## 5. Exercise the VM lifecycle
 
